@@ -94,6 +94,10 @@ type Manager struct {
 	// every restart; never persisted.
 	internalToken string
 
+	// probeTokens are the per-probe bearer tokens our own ffprobe checks
+	// present on the internal WebDAV path (see probe_token.go).
+	probeTokens probeTokenRegistry
+
 	// arrLibraryMap records where each downloaded file was linked into the
 	// library, so an Arr delete/upgrade webhook reporting only the renamed
 	// library file name can still be traced back to its entry.

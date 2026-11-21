@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/sirrobot01/decypharr/internal/config"
@@ -24,7 +25,7 @@ const (
 	splitFileLen = 4321
 )
 
-// newInternalServer serves the real WebDAV routes behind the auth middleware
+// newInternalServer serves the real WebDAV routes, auth middleware included
 // (not the readiness gate: the manager is never started). The store holds a
 // multi-season NZB as it is after a season was split out and completed: the
 // parent under its NZB ID, keeping the files, and the season entry under its
@@ -55,13 +56,8 @@ func newInternalServer(t *testing.T) (*httptest.Server, *manager.Manager) {
 			t.Fatal(err)
 		}
 	}
-	if m.InternalToken() == "" {
-		t.Fatal("test setup: manager has no internal token")
-	}
-
 	h := NewHandler(m)
 	r := chi.NewRouter()
-	r.Use(h.authMiddleware)
 	h.mountRoutes(r)
 	srv := httptest.NewServer(r)
 	t.Cleanup(srv.Close)
@@ -90,13 +86,25 @@ func bearer(token string) func(*http.Request) {
 	return func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+token) }
 }
 
+// probeBearer mints a probe token for one file, as our own ffprobe check
+// does, and returns it as a request option. Revoked at the test's end.
+func probeBearer(t *testing.T, m *manager.Manager, infoHash, file string) func(*http.Request) {
+	t.Helper()
+	tok, revoke := m.MintProbeToken(infoHash, file, time.Minute)
+	if tok == "" {
+		t.Fatal("test setup: no probe token minted")
+	}
+	t.Cleanup(revoke)
+	return bearer(tok)
+}
+
 // A season split's file resolves on the internal path by the NZB ID its
 // files carry, with no folder name in the URL.
 func TestInternalPathResolvesSeasonSplitByInfoHash(t *testing.T) {
 	srv, m := newInternalServer(t)
 
 	for _, hash := range []string{splitNZBID, "season-1-id"} {
-		resp, _ := doReq(t, http.MethodHead, srv.URL+"/__internal__/"+hash+"/"+splitFile, bearer(m.InternalToken()))
+		resp, _ := doReq(t, http.MethodHead, srv.URL+"/__internal__/"+hash+"/"+splitFile, probeBearer(t, m, hash, splitFile))
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("HEAD by %s: status %d, want 200", hash, resp.StatusCode)
 		}
@@ -106,17 +114,15 @@ func TestInternalPathResolvesSeasonSplitByInfoHash(t *testing.T) {
 	}
 	// Folder names are not internal keys.
 	for _, name := range []string{splitParent, splitSeason} {
-		resp, _ := doReq(t, http.MethodHead, srv.URL+"/__internal__/"+name+"/"+splitFile, bearer(m.InternalToken()))
+		resp, _ := doReq(t, http.MethodHead, srv.URL+"/__internal__/"+name+"/"+splitFile, probeBearer(t, m, name, splitFile))
 		if resp.StatusCode != http.StatusNotFound {
 			t.Fatalf("HEAD by folder name %s: status %d, want 404", name, resp.StatusCode)
 		}
 	}
 	// A file another entry holds, an unknown hash, a deleted file: 404.
-	for _, path := range []string{
-		"/__internal__/" + splitNZBID + "/Other.mkv",
-		"/__internal__/0000/" + splitFile,
-	} {
-		resp, _ := doReq(t, http.MethodHead, srv.URL+path, bearer(m.InternalToken()))
+	for _, hf := range [][2]string{{splitNZBID, "Other.mkv"}, {"0000", splitFile}} {
+		path := "/__internal__/" + hf[0] + "/" + hf[1]
+		resp, _ := doReq(t, http.MethodHead, srv.URL+path, probeBearer(t, m, hf[0], hf[1]))
 		if resp.StatusCode != http.StatusNotFound {
 			t.Fatalf("HEAD %s: status %d, want 404", path, resp.StatusCode)
 		}
@@ -129,7 +135,7 @@ func TestInternalPathResolvesSeasonSplitByInfoHash(t *testing.T) {
 	if err := m.Storage().AddOrUpdate(entry); err != nil {
 		t.Fatal(err)
 	}
-	resp, _ := doReq(t, http.MethodHead, srv.URL+"/__internal__/"+splitNZBID+"/"+splitFile, bearer(m.InternalToken()))
+	resp, _ := doReq(t, http.MethodHead, srv.URL+"/__internal__/"+splitNZBID+"/"+splitFile, probeBearer(t, m, splitNZBID, splitFile))
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("HEAD of a deleted file: status %d, want 404", resp.StatusCode)
 	}
@@ -181,9 +187,9 @@ func TestInternalPathRefusedWithoutToken(t *testing.T) {
 // listed anywhere.
 func TestInternalPathIsReadOnlyAndUnlisted(t *testing.T) {
 	srv, m := newInternalServer(t)
-	tok := bearer(m.InternalToken())
+	tok := probeBearer(t, m, splitNZBID, splitFile)
 	// Login off, so the handler's own method check answers, not the login's
-	// refusal of a write (TestWebDAVInternalTokenCannotWrite covers that).
+	// refusal of a write (TestWebDAVProbeTokenOpensNoOrdinaryPath covers that).
 	config.Get().UseAuth = false
 
 	for _, method := range []string{http.MethodDelete, "PROPFIND", "MOVE", http.MethodPut} {
@@ -248,7 +254,7 @@ func TestInternalPathReadIsNotAClientStream(t *testing.T) {
 	}
 	t.Cleanup(func() { streamOpenHook = nil })
 
-	doReq(t, http.MethodGet, srv.URL+"/__internal__/"+splitNZBID+"/"+splitFile, bearer(m.InternalToken()))
+	doReq(t, http.MethodGet, srv.URL+"/__internal__/"+splitNZBID+"/"+splitFile, probeBearer(t, m, splitNZBID, splitFile))
 	if len(got) != 1 {
 		t.Fatalf("internal GET: stream opened %d times, want 1", len(got))
 	}

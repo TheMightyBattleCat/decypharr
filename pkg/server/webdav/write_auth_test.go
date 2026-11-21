@@ -12,7 +12,8 @@ import (
 )
 
 // newWriteAuthServer serves the production middleware chain of Routes()
-// minus the readiness gate and gzip: commonMiddleware, then authMiddleware.
+// minus the readiness gate and gzip: commonMiddleware, then mountRoutes
+// (authMiddleware in front of all but the internal path).
 func newWriteAuthServer(t *testing.T) (*httptest.Server, *manager.Manager) {
 	t.Helper()
 	base, m := newInternalServer(t)
@@ -20,7 +21,6 @@ func newWriteAuthServer(t *testing.T) (*httptest.Server, *manager.Manager) {
 	h := NewHandler(m)
 	r := chi.NewRouter()
 	r.Use(h.commonMiddleware)
-	r.Use(h.authMiddleware)
 	h.mountRoutes(r)
 	srv := httptest.NewServer(r)
 	t.Cleanup(srv.Close)
@@ -103,22 +103,27 @@ func TestWebDAVWritesNeedCredentialsWhileLoginOn(t *testing.T) {
 	}
 }
 
-// The internal token reads (GET, HEAD) and nothing else, even with both
-// toggles on.
-func TestWebDAVInternalTokenCannotWrite(t *testing.T) {
+// Neither a probe token nor the process-wide internal token opens an
+// ordinary path, for reads or writes, with both toggles on. The probe token
+// still opens its own file on the internal path in that same setup.
+func TestWebDAVProbeTokenOpensNoOrdinaryPath(t *testing.T) {
 	srv, m := newWriteAuthServer(t)
 	setLogin(t)
 	config.Get().EnableWebdavAuth = true
 	first := srv.URL + "/__all__/" + splitParent + "/" + splitFile
-	tok := bearer(m.InternalToken())
 
-	if resp, _ := doReq(t, http.MethodHead, first, tok); resp.StatusCode != http.StatusOK {
-		t.Fatalf("HEAD with the internal token: status %d, want 200", resp.StatusCode)
+	if resp, _ := doReq(t, http.MethodHead, srv.URL+"/__internal__/"+splitNZBID+"/"+splitFile, probeBearer(t, m, splitNZBID, splitFile)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD of the internal path with its probe token, both toggles on: status %d, want 200", resp.StatusCode)
 	}
-	for _, method := range []string{http.MethodDelete, "MOVE", PROPFIND} {
-		resp, _ := doReq(t, method, first, tok)
-		if resp.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("%s with the internal token: status %d, want 401", method, resp.StatusCode)
+	for name, tok := range map[string]func(*http.Request){
+		"probe token":    probeBearer(t, m, splitNZBID, splitFile),
+		"internal token": bearer(m.InternalToken()),
+	} {
+		for _, method := range []string{http.MethodHead, http.MethodGet, http.MethodDelete, "MOVE", PROPFIND} {
+			resp, _ := doReq(t, method, first, tok)
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("%s with the %s: status %d, want 401", method, name, resp.StatusCode)
+			}
 		}
 	}
 	if _, err := m.Storage().Get(splitNZBID); err != nil {

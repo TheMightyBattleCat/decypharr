@@ -62,30 +62,35 @@ func (h *Handler) Routes() chi.Router {
 	r.Use(h.readinessMiddleware)
 	r.Use(h.commonMiddleware)
 	r.Use(middleware.AllowContentEncoding("gzip"))
-	// Always install the auth middleware; whether it actually enforces auth is
-	// decided live per-request from config, so toggling UseAuth/EnableWebdavAuth
-	// takes effect without rebuilding the router (no restart).
-	r.Use(h.authMiddleware)
 	h.mountRoutes(r)
 	return r
 }
 
-// mountRoutes registers every WebDAV path on r. Split out of Routes so tests
-// can serve the real routes without the readiness gate.
+// mountRoutes registers every WebDAV path on r, with the auth middleware in
+// front of all but the internal path. Split out of Routes so tests can serve
+// the real routes without the readiness gate.
 func (h *Handler) mountRoutes(r chi.Router) {
 	// The internal path is a static prefix, so chi matches it ahead of the
 	// {group} routes below. Its folder levels answer 404: nothing is ever
-	// listed through it.
+	// listed through it. It sits outside the auth middleware: its file
+	// handler checks a per-probe token itself, whatever the toggles say.
 	internal := "/" + manager.EntryInternalFolder
 	r.HandleFunc(internal, http.NotFound)
 	r.HandleFunc(internal+"/{infohash}", http.NotFound)
 	r.HandleFunc(internal+"/{infohash}/{file}", h.handleInternalFile)
 
-	r.HandleFunc("/", h.handleRoot)
-	r.HandleFunc("/{group}", h.handleGroup)
-	r.HandleFunc("/{group}/{torrent}", h.handleTorrentFolder)
-	r.HandleFunc("/{group}/{torrent}/{file}", h.handleTorrentFile)
-	r.HandleFunc("/stream/{group}/{torrent}/{file}", h.handleTorrentFile)
+	r.Group(func(r chi.Router) {
+		// Always install the auth middleware; whether it actually enforces
+		// auth is decided live per-request from config, so toggling
+		// UseAuth/EnableWebdavAuth takes effect without rebuilding the router
+		// (no restart).
+		r.Use(h.authMiddleware)
+		r.HandleFunc("/", h.handleRoot)
+		r.HandleFunc("/{group}", h.handleGroup)
+		r.HandleFunc("/{group}/{torrent}", h.handleTorrentFolder)
+		r.HandleFunc("/{group}/{torrent}/{file}", h.handleTorrentFile)
+		r.HandleFunc("/stream/{group}/{torrent}/{file}", h.handleTorrentFile)
+	})
 }
 
 func (h *Handler) IsDisabled() bool {
@@ -160,11 +165,15 @@ func (h *Handler) handleTorrentFile(w http.ResponseWriter, r *http.Request) {
 // never builds a folder name: a season split out of a multi-season NZB (its
 // files carry the parent's NZB ID) and a same-name grab need nothing special.
 //
-// Only the internal bearer token opens it, whatever the auth toggles say: a
-// WebDAV password is refused too. It answers GET and HEAD only, and every
-// GET is a verification read (see verificationReadContext).
+// Only a probe token minted for this very file (Manager.MintProbeToken) opens
+// it, and only while that probe runs, whatever the auth toggles say: a WebDAV
+// password is refused too. It answers GET and HEAD only, and every GET is a
+// verification read (see verificationReadContext).
 func (h *Handler) handleInternalFile(w http.ResponseWriter, r *http.Request) {
-	if !h.isInternalBearer(r) {
+	infoHash := utils.PathUnescape(chi.URLParam(r, "infohash"))
+	name := utils.PathUnescape(chi.URLParam(r, "file"))
+	tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !h.manager.ProbeTokenAllows(tok, infoHash, name) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -173,8 +182,6 @@ func (h *Handler) handleInternalFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	infoHash := utils.PathUnescape(chi.URLParam(r, "infohash"))
-	name := utils.PathUnescape(chi.URLParam(r, "file"))
 	entry, file, err := h.manager.InternalFile(infoHash, name)
 	if err != nil {
 		http.Error(w, "File not found", http.StatusNotFound)
@@ -226,12 +233,6 @@ func (h *Handler) authMiddleware(next http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			// The internal token is for our own ffprobe reads only, and it
-			// shows on ffprobe's command line: GET and HEAD, nothing else.
-			if (r.Method == http.MethodGet || r.Method == http.MethodHead) && h.isInternalBearer(r) {
-				next.ServeHTTP(w, r)
-				return
-			}
 		}
 
 		username, password, ok := r.BasicAuth()
@@ -253,13 +254,11 @@ func isReadMethod(method string) bool {
 	return false
 }
 
-// isInternalBearer accepts the manager's random, in-memory, per-process token
-// as an alternative to the WebDAV username/password. It exists for the repair
-// sweep's ffprobe check: the configured WebDAV password is only ever stored
-// as a bcrypt hash, so there's no plaintext credential available to hand to
-// an external ffprobe process. The token is regenerated on every restart and
-// never persisted, so this bypass has a lifetime and blast radius bounded to
-// the current process.
+// isInternalBearer reports whether the request carries the manager's
+// process-wide internal token. No caller sends it any more: our own ffprobe
+// checks use per-probe tokens on the internal path (handleInternalFile), and
+// the auth middleware no longer accepts this token. Only handleDownload still
+// looks at it, to serve such a read as a verification read.
 func (h *Handler) isInternalBearer(r *http.Request) bool {
 	token := h.manager.InternalToken()
 	if token == "" {

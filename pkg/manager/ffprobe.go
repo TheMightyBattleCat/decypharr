@@ -194,27 +194,23 @@ type ffprobeChecker struct {
 	// ffprobe's single-threaded default). See decodeThreadsFor.
 	decodeThreads int
 
-	// authToken is the manager's ephemeral, in-memory, per-process bearer
-	// token (see webdav.Handler.isInternalBearer), sent via ffprobe's
-	// -headers flag. It replaces the user's WebDAV password, which is only
-	// ever stored as a bcrypt hash and so cannot be recovered and handed to
-	// an external process.
+	// mintToken hands out the bearer token one probe sends via ffprobe's
+	// -headers flag (Manager.MintProbeToken): good for that one file on the
+	// internal path, and only until the probe ends (revoke) or its timeout
+	// passes. The user's WebDAV password is stored only as a bcrypt hash, so
+	// it cannot be handed to an external process instead.
 	//
-	// Always set (the token is generated unconditionally at Manager init).
-	// The internal path probeTarget opens refuses every request without it,
-	// whatever the auth toggles say, and serves every request with it under
-	// ContextForVerificationRead - which is exactly what a sweep/import
+	// The internal path probeTarget opens refuses every request without a
+	// token, whatever the auth toggles say, and serves every request with one
+	// under ContextForVerificationRead - which is exactly what a sweep/import
 	// probe wants, so a confirmed-dead segment surfaces as a real NNTP error
 	// instead of being papered over by padding or a PAR2 patch. Without a
 	// token every probe is refused and ends inconclusive, never broken.
 	//
-	// Security note: this token appears in the ffprobe process's argument
-	// list, visible to anything that can read /proc or run `ps` on this
-	// host for the life of that (sub-second to low-second) process. It is a
-	// process-local value, regenerated every restart and never persisted, so
-	// even with auth on the blast radius of a leak is bounded to "until the
-	// next restart" rather than forever.
-	authToken string
+	// The token shows in the ffprobe process's argument list, readable by
+	// any local user while the probe runs; that is why it is bound to one
+	// file and dies with the probe. nil (tests) sends no -headers flag.
+	mintToken func(infoHash, file string, ttl time.Duration) (string, func())
 
 	logger zerolog.Logger
 
@@ -294,12 +290,6 @@ func buildFFProbeChecker(cfg *config.Config, m *Manager, log zerolog.Logger, def
 		}
 	}
 
-	// Always send the internal bearer token, regardless of the auth toggles:
-	// the internal path the probe opens requires it, and serves the read
-	// under ContextForVerificationRead (no padding, no PAR2 patch).
-	// The token is process-local, regenerated every restart, never persisted.
-	authToken := m.InternalToken()
-
 	return &ffprobeChecker{
 		binPath:     resolved,
 		timeout:     timeout,
@@ -309,8 +299,12 @@ func buildFFProbeChecker(cfg *config.Config, m *Manager, log zerolog.Logger, def
 		// cfg.Repair.Workers is defaulted to 5 when unset (config.go), so
 		// workers is never 0 here in production.
 		decodeThreads: decodeThreadsFor(runtime.NumCPU(), cfg.Repair.Workers),
-		authToken:     authToken,
-		logger:        log,
+		// Every probe sends a token of its own, regardless of the auth
+		// toggles: the internal path the probe opens requires it, and serves
+		// the read under ContextForVerificationRead (no padding, no PAR2
+		// patch).
+		mintToken: m.MintProbeToken,
+		logger:    log,
 	}
 }
 
@@ -337,16 +331,21 @@ func (f *ffprobeChecker) probeTarget(infoHash, fileName string) string {
 	return f.baseURL + EntryInternalFolder + "/" + url.PathEscape(infoHash) + "/" + url.PathEscape(fileName)
 }
 
-// probeArgs appends the shared -headers auth flag and the target URL to
-// args, so check and tailIntact only need to supply their own
-// probe-specific flags. authToken is normally set (see the struct field);
-// the guard only covers the theoretical case of an empty token from a
-// failed generation at init.
-func (f *ffprobeChecker) probeArgs(infoHash, fileName string, args []string) []string {
-	if f.authToken != "" {
-		args = append(args, "-headers", "Authorization: Bearer "+f.authToken+"\r\n")
+// probeArgs appends the -headers auth flag and the target URL to args, so
+// check and tailIntact only need to supply their own probe-specific flags.
+// The token in the flag is minted for this file and lives for ttl (the
+// probe's timeout); the caller defers the returned revoke so it dies as soon
+// as the probe ends.
+func (f *ffprobeChecker) probeArgs(infoHash, fileName string, ttl time.Duration, args []string) ([]string, func()) {
+	revoke := func() {}
+	if f.mintToken != nil {
+		var tok string
+		tok, revoke = f.mintToken(infoHash, fileName, ttl)
+		if tok != "" {
+			args = append(args, "-headers", "Authorization: Bearer "+tok+"\r\n")
+		}
 	}
-	return append(args, f.probeTarget(infoHash, fileName))
+	return append(args, f.probeTarget(infoHash, fileName)), revoke
 }
 
 // scaledTimeout returns f.timeout grown by perGB for every GB of fileBytes,
@@ -440,9 +439,10 @@ func (f *ffprobeChecker) check(ctx context.Context, infoHash, fileName string, e
 		scope = &decodeScope{}
 		ctx = contextWithDecodeScope(ctx, scope)
 	}
-	args := f.probeArgs(infoHash, fileName, []string{"-v", "error", "-print_format", "json", "-show_format", "-show_streams"})
-
 	metaTimeout := f.scaledTimeout(expected.Bytes, ffprobeMetadataTimeoutPerGB, ffprobeMetadataTimeoutCap)
+	args, revoke := f.probeArgs(infoHash, fileName, metaTimeout, []string{"-v", "error", "-print_format", "json", "-show_format", "-show_streams"})
+	defer revoke()
+
 	cctx, cancel := context.WithTimeout(ctx, metaTimeout)
 	defer cancel()
 
@@ -638,13 +638,14 @@ func (f *ffprobeChecker) tailIntact(ctx context.Context, infoHash, fileName stri
 	readSpan := ffprobeTailWindow + 15*time.Second
 	interval := decodeInterval(start, readSpan, decodeScopeFromContext(ctx).frameRate())
 
-	args := f.probeArgs(infoHash, fileName, []string{
+	args, revoke := f.probeArgs(infoHash, fileName, f.timeout, []string{
 		"-v", "error",
 		"-read_intervals", interval,
 		"-select_streams", "V:0",
 		"-show_entries", "packet=pts_time,dts_time",
 		"-of", "json",
 	})
+	defer revoke()
 
 	cctx, cancel := context.WithTimeout(ctx, f.timeout)
 	defer cancel()
@@ -1070,7 +1071,8 @@ func decodeThreadsFor(cpus, workers int) int {
 // itself before acting on the result, because for seek detection the cut is
 // the signal.
 func (f *ffprobeChecker) runDecodeProbe(ctx context.Context, infoHash, fileName, phase string, intervals []string, timeout time.Duration, fileBytes int64, budget *VerifyBudget) (ok bool, reason string, conclusive bool) {
-	args := f.probeArgs(infoHash, fileName, f.decodeProbeFlags(intervals))
+	args, revoke := f.probeArgs(infoHash, fileName, timeout, f.decodeProbeFlags(intervals))
+	defer revoke()
 
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
