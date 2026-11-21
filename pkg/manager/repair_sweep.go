@@ -1792,6 +1792,10 @@ func (r *Repair) arrDownloadID(infoHash string) string {
 	return entryNZBID(entry)
 }
 
+// repairArrFinishTimeout bounds the blocklist and search calls repairArrFiles
+// makes after its delete, which run on even when the sweep is stopped.
+const repairArrFinishTimeout = 30 * time.Second
+
 // repairArrFiles deletes the broken files in one Arr, blocklists their grabs,
 // and re-searches anything without a grab record. Returns true when the delete
 // succeeded (so the caller may consider the files handled). Concurrency is
@@ -1861,6 +1865,12 @@ func (r *Repair) repairArrFiles(ctx context.Context, run *storage.RepairRun, sta
 		}
 	}
 
+	// A stop during the lookups: nothing has been sent to the Arr yet, so
+	// leave the files alone rather than blocklist ones it still has.
+	if ctx != nil && ctx.Err() != nil {
+		return false, true
+	}
+
 	// Clear the EpisodeFile/MovieFile rows first so the upcoming re-search isn't
 	// rejected by upgrade-only quality logic. A delete failure is NOT fatal to
 	// the repair: the captured FileId can be stale (a prior repair cycle for
@@ -1889,11 +1899,23 @@ func (r *Repair) repairArrFiles(ctx context.Context, run *storage.RepairRun, sta
 		actioned = true
 	}
 
+	// Once the delete has been sent the Arr may have dropped the files even
+	// if a stop cancelled ctx while it replied, and the next sweep no longer
+	// sees them. So the blocklist and search run to the end on a context a
+	// stop does not cancel. The timeout stops new calls after 30 s; a
+	// blocklist call already in flight runs on until the Arr client gives up.
+	base := ctx
+	if base == nil {
+		base = context.Background()
+	}
+	finishCtx, cancelFinish := context.WithTimeout(context.WithoutCancel(base), repairArrFinishTimeout)
+	defer cancelFinish()
+
 	// Blocklist each unique grab. Errors here are non-fatal: a missing blocklist
 	// is bad but DeleteFiles already cleared the rows, so the fallback
 	// SearchMissing below still has a chance to recover.
 	for id := range historyIDs {
-		if ctx != nil && ctx.Err() != nil {
+		if finishCtx.Err() != nil {
 			break
 		}
 		if err := a.MarkHistoryFailed(id); err != nil {
@@ -1907,7 +1929,7 @@ func (r *Repair) repairArrFiles(ctx context.Context, run *storage.RepairRun, sta
 	// MarkHistoryFailed's auto-re-search covers the same ground without creating
 	// an extra command row.
 	if len(needSearch) > 0 {
-		if err := a.SearchMissing(ctx, needSearch); err != nil {
+		if err := a.SearchMissing(finishCtx, needSearch); err != nil {
 			r.logger.Warn().Err(err).Str("arr", a.Name).Msg("Repair: SearchMissing fallback failed")
 		} else {
 			actioned = true
