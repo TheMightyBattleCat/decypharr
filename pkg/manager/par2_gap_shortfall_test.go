@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"strings"
@@ -173,5 +174,39 @@ func TestPar2UnexplainedSkipsAt430Gap(t *testing.T) {
 	}
 	if n := par2UnexplainedSkips(idx, sources, nil, served(gone)); n != len(idx.SkippedPackets) {
 		t.Errorf("no ref for the source: %d unexplained, want %d", n, len(idx.SkippedPackets))
+	}
+
+	// The edges of the range test: a gap at byte 100 joins article 0 to
+	// article 2. A packet that starts on the gap or ends on it lies wholly
+	// after or before the gap, so the gap does not explain its bad MD5.
+	const gapAt = 100
+	edgeData := make([]byte, 300)
+	edgeRef := storage.Par2FileRef{Name: "e.par2", Size: int64(len(edgeData))}
+	edgePV := newPar2Provenance()
+	for i, n := range []int{gapAt, 50, len(edgeData) - gapAt} {
+		id := fmt.Sprintf("e-%d@test", i)
+		edgeRef.Segments = append(edgeRef.Segments, storage.Par2SegmentRef{MessageID: id, Bytes: int64(n)})
+		if i != 1 {
+			edgePV.record(id, "h", n)
+		}
+	}
+	edgeSources := []par2.Source{{Name: "e.par2", Data: edgeData}}
+	edgeFiles := map[string]storage.Par2FileRef{"e.par2": edgeRef}
+	skipAt := func(off int) *par2.Index {
+		binary.LittleEndian.PutUint64(edgeData[off+8:off+16], 64)
+		return &par2.Index{SkippedPackets: []par2.SkippedPacket{{Source: 0, Offset: int64(off)}}}
+	}
+	for _, c := range []struct {
+		name string
+		off  int
+		want int
+	}{
+		{"spans the gap", gapAt - 32, 0},
+		{"starts on the gap", gapAt, 1},
+		{"ends on the gap", gapAt - 64, 1},
+	} {
+		if n := par2UnexplainedSkips(skipAt(c.off), edgeSources, edgeFiles, edgePV); n != c.want {
+			t.Errorf("%s: %d unexplained, want %d", c.name, n, c.want)
+		}
 	}
 }
