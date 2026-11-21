@@ -1544,15 +1544,19 @@
             }).catch(() => {});
         }
 
+        // Connect rows' copy buttons keep their text in data-copy.
+        document.addEventListener('click', (e) => {
+            const btn = e.target.closest && e.target.closest('button[data-copy]');
+            if (btn) window.copyText(btn, btn.dataset.copy);
+        });
+
         function connectRow(label, value) {
-            const safe = String(value).replace(/"/g, '&quot;');
             return `
                 <div>
                     <div class="text-xs text-base-content/60">${label}</div>
                     <div class="flex items-center gap-2">
-                        <code class="flex-1 break-all bg-base-200 rounded px-2 py-1 text-xs">${value}</code>
-                        <button class="btn btn-ghost btn-xs" title="Copy"
-                                onclick="copyText(this, &quot;${safe}&quot;)"><i class="bi bi-clipboard"></i></button>
+                        <code class="flex-1 break-all bg-base-200 rounded px-2 py-1 text-xs">${escapeText(value)}</code>
+                        <button class="btn btn-ghost btn-xs" title="Copy" data-copy="${escapeText(value)}"><i class="bi bi-clipboard"></i></button>
                     </div>
                 </div>`;
         }

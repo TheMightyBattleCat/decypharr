@@ -97,6 +97,13 @@ class TorrentDashboard {
         // Context menu
         this.bindContextMenu();
 
+        // Row delete buttons carry their hash and category as data attributes
+        this.refs.torrentsList.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-delete]');
+            if (!btn) return;
+            this.deleteTorrent(btn.dataset.hash, btn.dataset.category, btn.dataset.delete === 'true');
+        });
+
         // Torrent selection
         this.refs.torrentsList.addEventListener('change', (e) => {
             if (e.target.classList.contains('torrent-select')) {
@@ -278,7 +285,7 @@ class TorrentDashboard {
         this.refs.torrentsList.innerHTML = this.state.torrents.map(torrent => {
             const isSelected = this.state.selectedEntries.has(torrent.info_hash);
             return `
-                <tr class="hover" data-hash="${torrent.info_hash}" data-name="${this.escapeHtml(torrent.name)}" data-category="${this.escapeHtml(torrent.category || '')}">
+                <tr class="hover" data-hash="${this.escapeAttr(torrent.info_hash)}" data-name="${this.escapeAttr(torrent.name)}" data-category="${this.escapeAttr(torrent.category || '')}">
                     <td>
                         <label class="cursor-pointer">
                             <input type="checkbox" class="checkbox checkbox-sm checkbox-primary torrent-select"
@@ -318,12 +325,12 @@ class TorrentDashboard {
                     <td>
                         <button class="btn btn-ghost btn-xs text-error"
                                 title="Delete Torrent"
-                                onclick="window.dashboard.deleteTorrent('${torrent.info_hash}', '${this.escapeAttr(torrent.category || '')}', false);">
+                                data-delete="false" data-hash="${this.escapeAttr(torrent.info_hash)}" data-category="${this.escapeAttr(torrent.category || '')}">
                             <i class="bi bi-trash"></i>
                         </button>
                         <button class="btn btn-ghost btn-xs text-error"
                                 title="Delete from Provider"
-                                onclick="window.dashboard.deleteTorrent('${torrent.info_hash}', '${this.escapeAttr(torrent.category || '')}', true);">
+                                data-delete="true" data-hash="${this.escapeAttr(torrent.info_hash)}" data-category="${this.escapeAttr(torrent.category || '')}">
                             <i class="bi bi-cloud-slash"></i>
                         </button>
                     </td>
@@ -356,7 +363,7 @@ class TorrentDashboard {
             'paused': {class: 'badge-warning', text: 'Paused'}
         };
 
-        const s = stateMap[state] || {class: 'badge-ghost', text: state};
+        const s = stateMap[state] || {class: 'badge-ghost', text: this.escapeHtml(String(state ?? ''))};
         return `<span class="badge ${s.class} badge-sm">${s.text}</span>`;
     }
 
@@ -369,7 +376,7 @@ class TorrentDashboard {
         const p = protocolMap[protocol] || {
             class: 'badge-ghost',
             icon: 'bi-question-circle',
-            text: protocol || 'Unknown'
+            text: this.escapeHtml(String(protocol || 'Unknown'))
         };
         return `<span class="badge ${p.class} badge-sm"><i class="${p.icon} mr-1"></i>${p.text}</span>`;
     }
@@ -521,7 +528,8 @@ class TorrentDashboard {
     }
 
     escapeAttr(text) {
-        if (!text) return '';
-        return text.replace(/'/g, '&#39;').replace(/"/g, '&quot;');
+        if (text == null || text === '') return '';
+        return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/'/g, '&#39;').replace(/"/g, '&quot;');
     }
 }

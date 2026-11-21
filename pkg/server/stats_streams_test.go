@@ -204,3 +204,157 @@ func extractFunction(t *testing.T, src, head string) string {
 	t.Fatalf("unbalanced braces after %q", head)
 	return ""
 }
+
+// A category, hash or connect value is server text; the buttons that act on it
+// keep it in data attributes and a listener reads it back from dataset.
+const hostile = `x'"&#39;</script><img src=x onerror=pwned=1>`
+
+// attrValues decodes the attribute a with the HTML parser, as a browser would.
+func attrValues(t *testing.T, rendered, tag, attr string) []string {
+	t.Helper()
+	doc, err := html.Parse(strings.NewReader(rendered))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode && n.Data == tag {
+			for _, a := range n.Attr {
+				if a.Key == attr {
+					out = append(out, a.Val)
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	return out
+}
+
+func TestDashboardRowButtonsCarryCategoryInData(t *testing.T) {
+	src, err := os.ReadFile("assets/js/dashboard.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	render := extractFunction(t, s, "renderTorrents() {")
+	attr := extractFunction(t, s, "escapeAttr(text) {")
+	html_ := extractFunction(t, s, "escapeHtml(text) {")
+	payload, _ := json.Marshal([]map[string]any{{
+		"info_hash": "abc", "name": hostile, "category": hostile,
+		"state": hostile, "protocol": hostile, "active_provider": hostile,
+	}})
+	script := `
+var list = {innerHTML: ''};
+var document = {createElement: function(){ var el = {_t: ''};
+  Object.defineProperty(el, 'textContent', {set: function(v){ this._t = v; }});
+  Object.defineProperty(el, 'innerHTML', {get: function(){ return this._t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }});
+  return el; }};
+var ctl = {
+  state: {torrents: ` + string(payload) + `, selectedEntries: new Set()},
+  refs: {torrentsList: list, torrentsCount: {}, emptyState: {classList: {add(){}, remove(){}, toggle(){}}}, selectAll: {}},
+  ` + render + `,
+  ` + attr + `,
+  ` + html_ + `,
+  renderProgressBar: function(){ return ''; }, formatSize: function(){ return ''; },
+  formatSpeed: function(){ return ''; }, renderStateBadge: function(s){ return '<span>' + this.escapeHtml(s) + '</span>'; },
+  renderProtocolBadge: function(){ return ''; }
+};
+ctl.renderTorrents();
+'<table><tbody>' + list.innerHTML + '</tbody></table>'`
+	rendered := jsRender(t, script)
+	if live := liveMarkup(t, rendered); len(live) > 0 {
+		t.Fatalf("server text became live markup: %v\n%s", live, rendered)
+	}
+	buttons := attrValues(t, rendered, "button", "data-category")
+	if len(buttons) != 2 {
+		t.Fatalf("want 2 delete buttons carrying data-category, got %d:\n%s", len(buttons), rendered)
+	}
+	for _, v := range buttons {
+		if v != hostile {
+			t.Errorf("data-category = %q, want %q", v, hostile)
+		}
+	}
+	if strings.Contains(rendered, "onclick") {
+		t.Errorf("a row still has an inline handler:\n%s", rendered)
+	}
+}
+
+func TestStatsConnectRowCarriesValueInData(t *testing.T) {
+	src, err := os.ReadFile("templates/stats.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn := extractFunction(t, string(src), "function connectRow(label, value) {")
+	esc := extractFunction(t, string(src), "function escapeText(value) {")
+	script := "var window = {decypharrUtils: {escapeHtml: " + jsEscapeHtml + "}};\n" +
+		esc + "\n" + fn + "\n" + "'<div>' + connectRow('Linux', " + jsString(hostile) + ") + '</div>'"
+	rendered := jsRender(t, script)
+	if live := liveMarkup(t, rendered); len(live) > 0 {
+		t.Fatalf("connect value became live markup: %v\n%s", live, rendered)
+	}
+	got := attrValues(t, rendered, "button", "data-copy")
+	if len(got) != 1 || got[0] != hostile {
+		t.Errorf("data-copy = %q, want exactly %q", got, hostile)
+	}
+	if !strings.Contains(visibleText(rendered), hostile) {
+		t.Errorf("value not shown as text:\n%s", rendered)
+	}
+	if strings.Contains(rendered, "onclick") {
+		t.Errorf("copy button still has an inline handler:\n%s", rendered)
+	}
+}
+
+func jsString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func TestRepairPrecacheRowsEscapeNames(t *testing.T) {
+	src, err := os.ReadFile("assets/js/repair.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	render := extractFunction(t, s, "renderPrecacheReadiness() {")
+	esc := extractFunction(t, s, "escape(s) {")
+	const bad = `<img src=x onerror=pwned=1>`
+	rows, _ := json.Marshal([]map[string]any{{"entry_name": bad + "E", "filename": bad + "F", "clean": true}})
+	script := `
+var out = [];
+function mkEl(tag) {
+  var el = {tag: tag, _t: '', innerHTML: '', classList: {add(){}, remove(){}, toggle(){}}, lastElementChild: {appendChild(){}}};
+  Object.defineProperty(el, 'textContent', {
+    set: function(v) { this._t = v; this.innerHTML = String(v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); },
+    get: function() { return this._t; }});
+  el.addEventListener = function(){}; el.appendChild = function(c){ if (c.tag === 'tr') out.push(c); };
+  return el;
+}
+var tbody = mkEl('tbody');
+var document = {createElement: mkEl, getElementById: function(id){ return id === 'precacheReadinessBody' ? tbody : mkEl('x'); }};
+var ctl = {
+  precacheReadiness: ` + string(rows) + `, precacheSearch: '', precacheSort: 'ready_at',
+  ` + render + `,
+  ` + esc + `,
+  filteredSortedPrecacheReadiness: function(){ return this.precacheReadiness; },
+  renderCacheCoverageBar: function(){ return ''; }
+};
+ctl.renderPrecacheReadiness();
+out.map(function(r){ return '<table><tbody>' + r.innerHTML + '</tbody></table>'; }).join('\n')`
+	rendered := jsRender(t, script)
+	if rendered == "" {
+		t.Fatal("no row rendered")
+	}
+	if live := liveMarkup(t, rendered); len(live) > 0 {
+		t.Fatalf("a pre-cache name became live markup: %v\n%s", live, rendered)
+	}
+	text := visibleText(rendered)
+	for _, want := range []string{bad + "E", bad + "F"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("visible text lacks %q:\n%s", want, text)
+		}
+	}
+}

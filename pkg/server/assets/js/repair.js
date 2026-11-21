@@ -1637,8 +1637,8 @@ class RepairManager {
             }
             tr.innerHTML = `
                 <td class="font-mono text-sm whitespace-nowrap">${readyAt}</td>
-                <td class="break-all">${r.entry_name || '-'}</td>
-                <td class="text-xs opacity-70 break-all">${r.filename || '-'}</td>
+                <td class="break-all">${this.escape(r.entry_name || '-')}</td>
+                <td class="text-xs opacity-70 break-all">${this.escape(r.filename || '-')}</td>
                 <td class="whitespace-nowrap">${this.renderCacheCoverageBar(r.cached_bytes || 0, r.total_bytes || 0)}</td>
                 <td class="whitespace-nowrap">${outcome}</td>
                 <td class="whitespace-nowrap"></td>
