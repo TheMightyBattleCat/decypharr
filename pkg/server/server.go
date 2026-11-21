@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -186,13 +187,27 @@ func (s *Server) Restart() {
 // shutdownGrace is how long Start waits for open responses before closing them.
 var shutdownGrace = 10 * time.Second
 
+// listenAddr joins a bind address and port; an IPv6 address may be given
+// with or without brackets.
+func listenAddr(bind, port string) string {
+	return net.JoinHostPort(strings.TrimSuffix(strings.TrimPrefix(bind, "["), "]"), port)
+}
+
 func (s *Server) Start(ctx context.Context) error {
 	cfg := config.Get()
+
+	addr := listenAddr(cfg.BindAddress, cfg.Port)
+	// Bind before anything else: with no listener there is no UI, API or
+	// download-client endpoint, so the error goes back to the caller and
+	// the process stops instead of running on unreachable.
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("cannot listen on %s: %w", addr, err)
+	}
 
 	// Start background stats collector
 	s.stats.Start(ctx)
 
-	addr := fmt.Sprintf("%s:%s", cfg.BindAddress, cfg.Port)
 	s.logger.Info().Msgf("Starting server on %s%s", addr, cfg.URLBase)
 	srv := &http.Server{
 		Addr:    addr,
@@ -200,7 +215,7 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			s.logger.Error().Err(err).Msgf("Error starting server")
 		}
 	}()
@@ -210,7 +225,7 @@ func (s *Server) Start(ctx context.Context) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
 	began := time.Now()
-	err := srv.Shutdown(shutdownCtx)
+	err = srv.Shutdown(shutdownCtx)
 	if errors.Is(err, context.DeadlineExceeded) {
 		// A long playback response never ends by itself: cut it so the
 		// stop (or settings restart) can go on.

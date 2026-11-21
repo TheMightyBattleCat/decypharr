@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"github.com/sirrobot01/decypharr/pkg/backup"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"sort"
@@ -420,6 +421,10 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		if newConfig.Port == "" {
 			newConfig.Port = "8282"
 		}
+		if err := checkListenAddr(current, &newConfig); err != nil {
+			invalid = true
+			return err
+		}
 		newConfig.MigrateVirtualFolders()
 		if err := newConfig.ValidateVirtualFolders(); err != nil {
 			invalid = true
@@ -541,6 +546,39 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	utils.JSONResponse(w, map[string]any{"status": "success", "restarted": restarted}, http.StatusOK)
+}
+
+// checkListenAddr refuses a port outside 1-65535 and, when the bind address
+// or port changed, an address that cannot be bound (the address alone when
+// only it changed). Both are cold settings: the save restarts the server on
+// them at once, and a server that cannot listen leaves no Settings page to
+// undo the change.
+func checkListenAddr(current, next *config.Config) error {
+	if p, err := strconv.Atoi(next.Port); err != nil || p < 1 || p > 65535 {
+		return fmt.Errorf("invalid port %q: must be 1-65535", next.Port)
+	}
+	bind := func(c *config.Config) string {
+		if c.BindAddress == "" {
+			return "0.0.0.0"
+		}
+		return c.BindAddress
+	}
+	if bind(next) == bind(current) && next.Port == current.Port {
+		return nil
+	}
+	port := next.Port
+	if port == current.Port {
+		// The running server holds this port, and on Linux a wildcard
+		// listener conflicts with any address on the same port: try the
+		// new address alone on a spare port.
+		port = "0"
+	}
+	addr := listenAddr(bind(next), port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("cannot listen on %s: %w", addr, err)
+	}
+	return ln.Close()
 }
 
 // takeShownArrs returns the Arr list the last settings read returned, once.
