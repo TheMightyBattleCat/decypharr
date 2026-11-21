@@ -46,6 +46,9 @@ func fillValue(v reflect.Value, depth int) {
 func TestCloneKeepsEverySetting(t *testing.T) {
 	var original Config
 	fillValue(reflect.ValueOf(&original).Elem(), 0)
+	// fillValue skips unexported fields; give the environment record one
+	// entry so the check below sees it carried.
+	original.env = envOverrides{fields: []envField{{path: []any{"port"}, file: "1", inFile: true, env: "2"}}}
 
 	clone, err := original.Clone()
 	if err != nil {
@@ -57,13 +60,21 @@ func TestCloneKeepsEverySetting(t *testing.T) {
 	root := reflect.ValueOf(original)
 	copied := reflect.ValueOf(*clone)
 	for i := range root.NumField() {
+		if !root.Type().Field(i).IsExported() {
+			continue
+		}
 		name := root.Type().Field(i).Name
 		if !reflect.DeepEqual(root.Field(i).Interface(), copied.Field(i).Interface()) {
 			t.Errorf("Clone changed %s:\n was %+v\n now %+v", name, root.Field(i).Interface(), copied.Field(i).Interface())
 		}
 	}
 
+	if !reflect.DeepEqual(clone.env, original.env) {
+		t.Errorf("Clone dropped the environment overrides record:\n was %+v\n now %+v", original.env, clone.env)
+	}
+
 	// No unexported field anywhere in the config: Clone could not carry one.
+	// Config.env is the exception: Clone copies it by hand.
 	var walk func(reflect.Type, string, map[reflect.Type]bool)
 	walk = func(typ reflect.Type, path string, seen map[reflect.Type]bool) {
 		for typ.Kind() == reflect.Pointer || typ.Kind() == reflect.Slice || typ.Kind() == reflect.Map {
@@ -75,6 +86,9 @@ func TestCloneKeepsEverySetting(t *testing.T) {
 		seen[typ] = true
 		for i := range typ.NumField() {
 			field := typ.Field(i)
+			if path == "Config" && field.Name == "env" {
+				continue
+			}
 			if !field.IsExported() {
 				t.Errorf("%s.%s is unexported: Clone drops it", path, field.Name)
 				continue

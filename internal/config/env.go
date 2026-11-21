@@ -1,10 +1,16 @@
 package config
 
 import (
+	"bytes"
+	stdjson "encoding/json"
 	"fmt"
 	"os"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+
+	json "github.com/bytedance/sonic"
 )
 
 func getEnv(key string) string {
@@ -23,7 +29,21 @@ func parseBool(val string) bool {
 //	DECYPHARR_DOWNLOAD_FOLDER=/downloads
 //	DECYPHARR_DEBRIDS__0__NAME=realdebrid
 //	DECYPHARR_DEBRIDS__0__API_KEY=abc123
+//
+// The values set are recorded (see envOverrides) so that Save leaves them out
+// of config.json.
 func (c *Config) applyEnvOverrides() {
+	before, err := configTree(c)
+	c.applyEnvValues()
+	if err != nil {
+		return
+	}
+	if after, err := configTree(c); err == nil {
+		c.env = diffEnv(before, after)
+	}
+}
+
+func (c *Config) applyEnvValues() {
 	// Root level fields
 	if val := getEnv("PORT"); val != "" {
 		c.Port = val
@@ -224,4 +244,260 @@ func (c *Config) applyShareCacheEnvVars() {
 		c.ShareCache.ReadAhead = val
 	}
 	c.setShareCacheDefaults()
+}
+
+// envOverrides records where the environment's values differ from the
+// config.json ones, as paths in config.json's JSON tree, so that Save can
+// write the file's values in their place. Copied by Clone, never marshalled.
+//
+// A value the caller changed (it no longer equals the environment's) is
+// saved as changed, and from then on is no longer an override. Paths go by
+// array index, so deleting or reordering list items (Arrs, providers) above
+// an overridden one makes its fields count as changed.
+type envOverrides struct {
+	fields []envField
+	arrays []envArray
+}
+
+// envField is one value the environment set. inFile is false when the file
+// has no such key or list item.
+type envField struct {
+	path   []any // string keys and int indexes
+	file   any
+	inFile bool
+	env    any
+}
+
+// envArray is a list the environment made longer than the file's fileLen
+// items (file and inFile: the list as the file has it).
+type envArray struct {
+	path    []any
+	fileLen int
+	file    any
+	inFile  bool
+}
+
+// envRemoved marks a key or list item that the file does not have.
+type envRemoved struct{}
+
+func (e envOverrides) empty() bool { return len(e.fields) == 0 && len(e.arrays) == 0 }
+
+// clone copies the lists; their values are never changed in place.
+func (e envOverrides) clone() envOverrides {
+	return envOverrides{fields: slices.Clone(e.fields), arrays: slices.Clone(e.arrays)}
+}
+
+// configTree is c as config.json's JSON tree; numbers stay json.Number so
+// they compare and re-encode exactly.
+func configTree(c *Config) (any, error) {
+	data, err := json.Marshal(c)
+	if err != nil {
+		return nil, err
+	}
+	dec := stdjson.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var tree any
+	if err := dec.Decode(&tree); err != nil {
+		return nil, err
+	}
+	return tree, nil
+}
+
+// diffEnv records every value in env that file does not have.
+func diffEnv(file, env any) envOverrides {
+	var d envOverrides
+	d.walk(nil, file, true, env)
+	return d
+}
+
+func (d *envOverrides) walk(path []any, file any, inFile bool, env any) {
+	switch ev := env.(type) {
+	case map[string]any:
+		fm, isMap := file.(map[string]any)
+		if inFile && !isMap {
+			break // a null or other value in the file: record the whole value
+		}
+		for k, v := range ev {
+			fv, has := fm[k]
+			d.walk(append(slices.Clone(path), k), fv, has, v)
+		}
+		return
+	case []any:
+		fa, isArr := file.([]any)
+		if inFile && !isArr && file != nil {
+			break
+		}
+		if len(ev) == 0 || len(ev) < len(fa) {
+			break
+		}
+		for i, v := range ev {
+			if i < len(fa) {
+				d.walk(append(slices.Clone(path), i), fa[i], true, v)
+			} else {
+				d.walk(append(slices.Clone(path), i), nil, false, v)
+			}
+		}
+		if len(ev) > len(fa) {
+			d.arrays = append(d.arrays, envArray{path: path, fileLen: len(fa), file: file, inFile: inFile})
+		}
+		return
+	}
+	if !inFile || !reflect.DeepEqual(file, env) {
+		d.fields = append(d.fields, envField{path: path, file: file, inFile: inFile, env: env})
+	}
+}
+
+// restore puts the file's values back into tree wherever tree still holds
+// the environment's value, and drops list items only the environment added
+// once nothing in them was changed.
+func (d envOverrides) restore(tree any) any {
+	for _, f := range d.fields {
+		cur, ok := treeGet(tree, f.path)
+		if !ok || !reflect.DeepEqual(cur, f.env) {
+			continue // changed by the caller: saved as changed
+		}
+		if f.inFile {
+			treeSet(tree, f.path, f.file)
+		} else {
+			treeSet(tree, f.path, envRemoved{})
+		}
+	}
+	arrays := slices.Clone(d.arrays)
+	slices.SortStableFunc(arrays, func(a, b envArray) int { return len(b.path) - len(a.path) })
+	for _, a := range arrays {
+		cur, ok := treeGet(tree, a.path)
+		items, isArr := cur.([]any)
+		if !ok || !isArr {
+			continue
+		}
+		n := len(items)
+		for n > a.fileLen && isEnvRemoved(items[n-1]) {
+			n--
+		}
+		switch {
+		case n == 0 && a.fileLen == 0 && a.inFile:
+			treeSet(tree, a.path, a.file)
+		case n == 0 && a.fileLen == 0:
+			treeSet(tree, a.path, envRemoved{})
+		default:
+			treeSet(tree, a.path, items[:n])
+		}
+	}
+	return dropEnvRemoved(tree)
+}
+
+// isEnvRemoved: removed, or an object with nothing but removed values left.
+func isEnvRemoved(v any) bool {
+	switch x := v.(type) {
+	case envRemoved:
+		return true
+	case map[string]any:
+		for _, item := range x {
+			if !isEnvRemoved(item) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func dropEnvRemoved(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, item := range x {
+			if _, gone := item.(envRemoved); gone {
+				delete(x, k)
+				continue
+			}
+			x[k] = dropEnvRemoved(item)
+		}
+	case []any:
+		for i, item := range x {
+			if _, gone := item.(envRemoved); gone {
+				x[i] = nil
+				continue
+			}
+			x[i] = dropEnvRemoved(item)
+		}
+	}
+	return v
+}
+
+func treeGet(tree any, path []any) (any, bool) {
+	cur := tree
+	for _, step := range path {
+		switch key := step.(type) {
+		case string:
+			m, ok := cur.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			if cur, ok = m[key]; !ok {
+				return nil, false
+			}
+		case int:
+			a, ok := cur.([]any)
+			if !ok || key >= len(a) {
+				return nil, false
+			}
+			cur = a[key]
+		}
+	}
+	return cur, true
+}
+
+// treeSet replaces the value at path, which treeGet found.
+func treeSet(tree any, path []any, v any) {
+	if len(path) == 0 {
+		return
+	}
+	parent, ok := treeGet(tree, path[:len(path)-1])
+	if !ok {
+		return
+	}
+	switch key := path[len(path)-1].(type) {
+	case string:
+		if m, ok := parent.(map[string]any); ok {
+			m[key] = v
+		}
+	case int:
+		if a, ok := parent.([]any); ok && key < len(a) {
+			a[key] = v
+		}
+	}
+}
+
+// withoutEnv is a copy of c with config.json's values where the environment
+// set its own and c still holds them.
+func (c *Config) withoutEnv() (*Config, error) {
+	tree, err := configTree(c)
+	if err != nil {
+		return nil, err
+	}
+	data, err := stdjson.Marshal(c.env.restore(tree))
+	if err != nil {
+		return nil, err
+	}
+	var file Config
+	if err := json.Unmarshal(data, &file); err != nil {
+		return nil, err
+	}
+	return &file, nil
+}
+
+// recordEnv re-records the overrides after a save against what was written:
+// a value the caller changed is now the file's, and values the defaults
+// derived from an override (a URL base made "/x/", a debrid's download keys)
+// are overrides too.
+func (c *Config) recordEnv(file *Config) {
+	written, err := configTree(file)
+	if err != nil {
+		return
+	}
+	live, err := configTree(c)
+	if err != nil {
+		return
+	}
+	c.env = diffEnv(written, live)
 }

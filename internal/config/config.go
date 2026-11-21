@@ -609,6 +609,10 @@ type Config struct {
 
 	// Backup is the backup feature - see Backup.
 	Backup Backup `json:"backup,omitzero"`
+
+	// env records the values the DECYPHARR_* environment set over
+	// config.json, so Save writes the file's own values in their place.
+	env envOverrides
 }
 
 func (c *Config) JsonFile() string {
@@ -1160,14 +1164,33 @@ func (c *Config) Save() error {
 			return err
 		}
 	}
+	// Environment overrides stay out of config.json: what is written is a
+	// copy with the file's values put back. c keeps the environment's.
+	var file *Config
+	if !c.env.empty() {
+		f, err := c.withoutEnv()
+		if err != nil {
+			return fmt.Errorf("leave environment overrides out of config.json: %w", err)
+		}
+		file = f
+	}
 	c.setDefaults()
-	data, err := json.MarshalIndent(c, "", "  ")
+	out := c
+	if file != nil {
+		file.Auth = c.Auth
+		file.setDefaults()
+		out = file
+	}
+	data, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return err
 	}
 	if err := writeFileAtomic(c.JsonFile(), data, 0600); err != nil {
 		fmt.Printf("Failed to write config file: %v\n", err)
 		return err
+	}
+	if file != nil {
+		c.recordEnv(file)
 	}
 	if hook := OnSaved; hook != nil {
 		hook(data)
@@ -1185,6 +1208,9 @@ func (c *Config) Save() error {
 func clearHotFields(c *Config) {
 	// Auth lives in auth.json and is preserved separately by the caller.
 	c.Auth = nil
+
+	// Bookkeeping for Save, not a setting.
+	c.env = envOverrides{}
 
 	// AppURL is only read live (e.g. STRM URL generation in the downloader);
 	// it is never cached in a service struct, so it applies without a restart.

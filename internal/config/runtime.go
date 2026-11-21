@@ -55,6 +55,7 @@ func (c *Config) Clone() (*Config, error) {
 	if c.Auth != nil {
 		snapshot.Auth = new(*c.Auth)
 	}
+	snapshot.env = c.env.clone()
 	return &snapshot, nil
 }
 
@@ -72,9 +73,13 @@ func Update(edit func(*Config) error) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("copy configuration: %w", err)
 	}
+	// A callback may replace the whole value (*c = decoded); keep the record
+	// of environment overrides, which no callback sets.
+	env := next.env
 	if err := edit(next); err != nil {
 		return nil, err
 	}
+	next.env = env
 	if err := next.Save(); err != nil {
 		return nil, err
 	}
