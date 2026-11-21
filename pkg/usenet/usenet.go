@@ -413,6 +413,11 @@ type Usenet struct {
 	deadPostings *deadPostingCache
 
 	fs *xsync.Map[string, *fsEntry]
+
+	// stop ends cleanupIdleFS; Close closes it once (stopOnce). Nil in the
+	// test constructors, which start no cleanup loop.
+	stop     chan struct{}
+	stopOnce sync.Once
 }
 
 // fsKey builds a cache key for fs map entries efficiently.
@@ -511,6 +516,7 @@ func New() (*Usenet, error) {
 		failedFiles:              xsync.NewMap[string, failedFileRecord](),
 		overlay:                  overlayStore,
 		deadPostings:             newDeadPostingCache(),
+		stop:                     make(chan struct{}),
 	}
 
 	// clean streams dir
@@ -800,7 +806,12 @@ func (u *Usenet) cleanupIdleFS() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
-	for range ticker.C {
+	for {
+		select {
+		case <-u.stop:
+			return
+		case <-ticker.C:
+		}
 		now := utils.NowUnix()
 
 		u.fs.Range(func(key string, entry *fsEntry) bool {
@@ -1908,6 +1919,14 @@ func (u *Usenet) Stop() {
 // Close closes all usenet resources including NNTP connections
 func (u *Usenet) Close() error {
 	u.logger.Info().Msg("Closing Usenet NNTP client")
+
+	// End the idle-reader loop, which would otherwise keep this instance
+	// (client, overlay and NZB stores) alive after a restart.
+	u.stopOnce.Do(func() {
+		if u.stop != nil {
+			close(u.stop)
+		}
+	})
 
 	// Close NNTP client FIRST to force-close all active connections.
 	// This unblocks any in-flight StreamBody/TCP reads in prefetch workers,

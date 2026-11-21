@@ -1000,7 +1000,15 @@ func (m *Manager) SubmitJob(job *Job) error {
 // otherwise a re-grab, whose delete waits for the stream to close (see
 // Repair.deleteEntryWhenIdle).
 func (m *Manager) repairStreamedFailure(nzoID, entryName, file string) {
-	if m.repair == nil || !m.Streaming(nzoID, file) {
+	// This instance's lifetime and repair, read once: a restart builds new
+	// ones on the same Manager, and this loop must end with the old.
+	m.downloadMu.Lock()
+	ctx, repair := m.ctx, m.repair
+	m.downloadMu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if repair == nil || ctx.Err() != nil || !m.Streaming(nzoID, file) {
 		return
 	}
 	// Once per file at a time: a viewer pads many segments of one failed
@@ -1025,8 +1033,8 @@ func (m *Manager) repairStreamedFailure(nzoID, entryName, file string) {
 	// would ask again.
 	deadline := time.Now().Add(streamedFailureRetryFor)
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-		out, err := m.repair.handleAutoDamage(ctx, RepairSourcePlayback, entryName, file, 0)
+		attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		out, err := repair.handleAutoDamage(attemptCtx, RepairSourcePlayback, entryName, file, 0)
 		cancel()
 		m.logger.Info().Err(err).Str("entry", entryName).Str("nzb_id", nzoID).Str("file", file).
 			Bool("acted", out.acted).Bool("retry", out.retry).Str("reason", out.reason).
@@ -1037,7 +1045,11 @@ func (m *Manager) repairStreamedFailure(nzoID, entryName, file string) {
 		if err != nil || !out.retry || time.Now().After(deadline) {
 			return
 		}
-		time.Sleep(streamedFailureRetryEvery)
+		select {
+		case <-ctx.Done():
+			return // stopping: the next start's play asks afresh
+		case <-time.After(streamedFailureRetryEvery):
+		}
 		if !m.Streaming(nzoID, file) {
 			return // the next play fails the read and escalates as before
 		}

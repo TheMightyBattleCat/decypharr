@@ -177,10 +177,19 @@ type Precache struct {
 	bursts burstGate
 
 	// ctx/cancel/wg govern progressTriggerLoop, the Plex playback-progress
-	// poll loop, and rewarmLoop - see Start/Stop.
+	// poll loop, rewarmLoop and read-ahead bursts - see Start/Stop. ctx
+	// exists from NewPrecache, so a burst a read starts before Start runs
+	// is still ended by Stop.
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+
+	// burstWG counts running read-ahead bursts (goReadAhead), so Stop can
+	// wait for them; burstMu/stopping keep a burst from starting once Stop
+	// has begun waiting.
+	burstMu  sync.Mutex
+	stopping bool
+	burstWG  sync.WaitGroup
 }
 
 // NewPrecache builds the precache service.
@@ -201,6 +210,7 @@ func NewPrecache(m *Manager) *Precache {
 		evictQueue:         make(map[string]*watchedEvict),
 		plexChecker:        newPlexSessionChecker(m),
 	}
+	p.ctx, p.cancel = context.WithCancel(context.Background())
 	p.playedBurst = p.playedBurstFile
 	return p
 }
@@ -218,18 +228,41 @@ const precacheProgressPollInterval = 15 * time.Second
 
 // Start launches progressTriggerLoop, cancellable via ctx or Stop.
 func (p *Precache) Start(ctx context.Context) {
-	p.ctx, p.cancel = context.WithCancel(ctx)
+	if p.cancel == nil { // not built by NewPrecache
+		p.ctx, p.cancel = context.WithCancel(context.Background())
+	}
+	context.AfterFunc(ctx, p.cancel)
 	p.wg.Add(2)
 	go p.progressTriggerLoop()
 	go p.rewarmLoop()
 }
 
-// Stop cancels progressTriggerLoop and rewarmLoop and waits for them to exit.
+// Stop cancels progressTriggerLoop, rewarmLoop and any read-ahead burst, and
+// waits for them to exit.
 func (p *Precache) Stop() {
+	p.burstMu.Lock()
+	p.stopping = true
+	p.burstMu.Unlock()
 	if p.cancel != nil {
 		p.cancel()
 	}
 	p.wg.Wait()
+	p.burstWG.Wait()
+}
+
+// goReadAhead starts readAhead in its own goroutine, counted in burstWG so
+// Stop waits for it. Once Stop has begun it starts nothing.
+func (p *Precache) goReadAhead(entry *storage.Entry, filename string, from, size int64) {
+	p.burstMu.Lock()
+	defer p.burstMu.Unlock()
+	if p.stopping {
+		return
+	}
+	p.burstWG.Add(1)
+	go func() {
+		defer p.burstWG.Done()
+		p.readAhead(entry, filename, from, size)
+	}()
 }
 
 // progressTriggerLoop periodically checks every active Plex "now playing"
@@ -320,7 +353,7 @@ func (p *Precache) checkSessionProgress() {
 		p.mu.Unlock()
 		// viewOffset/duration are milliseconds; readAhead wants a byte offset.
 		from := f.Size * prog.viewOffset / prog.duration
-		go p.readAhead(entry, filename, from, f.Size)
+		p.goReadAhead(entry, filename, from, f.Size)
 	}
 }
 
@@ -451,7 +484,7 @@ func (p *Precache) Observe(entry *storage.Entry, filename string, start, size in
 	}
 	p.tryMarkWalked(key) // readAhead walks forward once its burst ends
 
-	go p.readAhead(entry, filename, start, size)
+	p.goReadAhead(entry, filename, start, size)
 }
 
 // tryMarkTriggered atomically checks-and-marks key ("infoHash:filename") in
@@ -577,7 +610,8 @@ func (p *Precache) readAhead(entry *storage.Entry, filename string, from, size i
 
 	// The burst's time limit is its budget below, not a deadline on ctx:
 	// time spent waiting for a turn behind other bursts must not use it up.
-	ctx, cancel := context.WithCancel(context.Background())
+	// Stop ends it through the service's context.
+	ctx, cancel := context.WithCancel(p.baseCtx())
 	defer cancel()
 
 	// Same gate as the next-episode burst: the point of the read-ahead is to
@@ -620,7 +654,12 @@ func (p *Precache) readAhead(entry *storage.Entry, filename string, from, size i
 			budget: readAheadTimeout(size - from),
 		})
 		left := errors.Is(err, errViewerLeft)
+		stopped := ctx.Err() != nil
 		switch {
+		case stopped:
+			p.logger.Info().Str("entry", entry.Name).Str("file", filename).Int64("from", from).
+				Int64("fetchedBytes", res.fetched).Int64("skippedBytes", res.skipped).Dur("queued", res.queued).
+				Msg("read-ahead stopped: the service is stopping")
 		case left:
 			// Forget the trigger, so the viewer coming back starts a burst
 			// again; it skips what this one already made durable.
@@ -649,6 +688,11 @@ func (p *Precache) readAhead(entry *storage.Entry, filename string, from, size i
 		}
 	}
 
+	// No urgent repair and no walk either once the service is stopping:
+	// both would be queued on the instance being torn down.
+	if ctx.Err() != nil {
+		return
+	}
 	p.repairAhead(entry, filename, from)
 	// Detached: a whole-season walk runs for hours, and this burst's deferred
 	// unmarkInflight would otherwise keep the playing file "in flight" (and
