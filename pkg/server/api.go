@@ -741,13 +741,28 @@ func (s *Server) handleUpdateRepairConfig(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	cfg, err = config.Update(func(next *config.Config) error { next.Repair = req; return nil })
+	var previous config.Config
+	cfg, err = config.Update(func(next *config.Config) error {
+		previous = *next
+		next.Repair = req
+		return nil
+	})
 	if err != nil {
 		s.logger.Error().Err(err).Msg("Failed to save repair config")
 		http.Error(w, "Failed to save config: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	s.logConfigChanges("repair", before, cfg)
+
+	// A few repair settings are fixed when the services are built (see
+	// config.RequiresRestart); a change to one restarts them, as the main
+	// settings save does. The reply is the saved repair settings plus
+	// "restarted", which the page reads them from as before.
+	if previous.RequiresRestart(cfg) {
+		go s.Restart()
+		utils.JSONResponse(w, repairConfigReply{cfg.Repair, true}, http.StatusOK)
+		return
+	}
 
 	if svc := s.manager.Repair(); svc != nil {
 		if err := svc.ApplyConfig(); err != nil {
@@ -757,7 +772,14 @@ func (s *Server) handleUpdateRepairConfig(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	utils.JSONResponse(w, cfg.Repair, http.StatusOK)
+	utils.JSONResponse(w, repairConfigReply{cfg.Repair, false}, http.StatusOK)
+}
+
+// repairConfigReply is the repair settings save's reply: the saved settings,
+// inline, and whether the save restarts the services.
+type repairConfigReply struct {
+	config.RepairConfig
+	Restarted bool `json:"restarted"`
 }
 
 func (s *Server) handleGetPrecacheConfig(w http.ResponseWriter, r *http.Request) {

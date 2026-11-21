@@ -131,3 +131,30 @@ func TestFolderNamingRequiresRestart(t *testing.T) {
 		t.Fatal("hot-field change required a restart")
 	}
 }
+
+// Three repair settings are read only when the services are built, so a
+// change to one needs a restart; the other repair settings stay live.
+func TestRepairStartupSettingsRequireRestart(t *testing.T) {
+	before := &Config{Repair: RepairConfig{NNTPConnectionPercent: 20, VerificationConnections: 32, Par2UrgentConcurrency: 2, Workers: 1}}
+	for name, change := range map[string]func(r *RepairConfig){
+		"nntp_connection_percent":  func(r *RepairConfig) { r.NNTPConnectionPercent = 35 },
+		"verification_connections": func(r *RepairConfig) { r.VerificationConnections = 8 },
+		"par2_urgent_concurrency":  func(r *RepairConfig) { r.Par2UrgentConcurrency = 4 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			after := *before
+			change(&after.Repair)
+			if !before.RequiresRestart(&after) {
+				t.Fatalf("%s change did not require a restart", name)
+			}
+		})
+	}
+
+	hot := *before
+	hot.Repair.Workers = 3
+	hot.Repair.Schedule = "23:10"
+	hot.Repair.PadMaxRunSegments = 7
+	if before.RequiresRestart(&hot) {
+		t.Fatal("a change to live repair settings required a restart")
+	}
+}

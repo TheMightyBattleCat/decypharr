@@ -1243,7 +1243,15 @@ func clearHotFields(c *Config) {
 	c.DefaultDownloadAction = ""
 	c.RefreshDirs = ""
 	c.SkipAutoMove = false
-	c.Repair = RepairConfig{}
+	// Repair is read live, except three fields fixed when the services are
+	// built: the repair pool's share of NNTP connections, the prefetch width
+	// taken from VerificationConnections, and the urgent PAR2 lane's size.
+	// A change to any of them needs a restart.
+	c.Repair = RepairConfig{
+		NNTPConnectionPercent:   c.Repair.NNTPConnectionPercent,
+		VerificationConnections: c.Repair.VerificationConnections,
+		Par2UrgentConcurrency:   c.Repair.Par2UrgentConcurrency,
+	}
 	c.Precache = PrecacheConfig{}
 	// Read live by the NNTP client when it takes its body-routing verdicts.
 	c.Usenet.PreferFasterServers = nil
