@@ -119,6 +119,11 @@ type Precache struct {
 
 	readinessMu sync.Mutex
 	readiness   map[string]EpisodeReadiness
+	// repairAnnounced holds the readiness keys whose repair has been
+	// announced and persisted, by awaitReadiness or OnPar2Repaired,
+	// whichever saw it first (claimRepaired). Cleared when a new damage
+	// cycle stores the row again. Guarded by readinessMu.
+	repairAnnounced map[string]struct{}
 
 	// inflightMu/inflight tracks which (infoHash,filename) pairs currently
 	// have a burst actively writing into the DFS cache - either the
@@ -205,6 +210,7 @@ func NewPrecache(m *Manager) *Precache {
 		progressSkipLogged: make(map[string]string),
 		precached:          make(map[string]int64),
 		readiness:          make(map[string]EpisodeReadiness),
+		repairAnnounced:    make(map[string]struct{}),
 		inflight:           make(map[string]int),
 		rewarm:             make(map[string]*rewarmTarget),
 		evictQueue:         make(map[string]*watchedEvict),

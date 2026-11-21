@@ -516,9 +516,13 @@ func (p *Precache) recordReadiness(ref walkIdentity, entry *storage.Entry, filen
 		return
 	}
 
-	// Shown as still damaged until the wait settles it.
+	// Shown as still damaged until the wait settles it. A new damage
+	// cycle: its repair has not been announced yet.
 	row.SegmentsPending = n
 	p.storeReadiness(row)
+	p.readinessMu.Lock()
+	delete(p.repairAnnounced, row.InfoHash+":"+row.Filename)
+	p.readinessMu.Unlock()
 
 	key := entry.InfoHash + ":" + filename
 	p.markInflight(key) // persistCleanRanges may still write into the cache
@@ -586,6 +590,12 @@ func (p *Precache) awaitReadiness(ref walkIdentity, entry *storage.Entry, filena
 
 	res := awaitPrecacheRepair(ctx, precacheRepairWaitTimeout, precacheRepairPollInterval,
 		precacheRepairRetryInterval, pending, handle)
+	if ctx.Err() != nil {
+		// Stopped, not settled: the row keeps its pre-wait count and no
+		// notification goes out. It used to announce every waiting
+		// episode as "still damaged" on each stop or restart.
+		return
+	}
 	// Queued only once the row is settled: a rewarm tick drops the old row
 	// when the replacement is warmed, and storing after that would bring it
 	// back.
@@ -602,7 +612,14 @@ func (p *Precache) awaitReadiness(ref walkIdentity, entry *storage.Entry, filena
 		return
 	case res.repaired:
 		row.SegmentsRepaired = n
+		if !p.claimRepaired(row) {
+			// OnPar2Repaired saw the pass land first: it has already
+			// announced the repair and persists the segments.
+			return
+		}
 		defer p.persistRepaired(ctx, entry, filename, fileSize) // the row is settled first
+		p.notifyReadiness(entry, row)
+		return
 	default:
 		row.SegmentsPending = n
 		if res.remaining > 0 {
@@ -611,6 +628,22 @@ func (p *Precache) awaitReadiness(ref walkIdentity, entry *storage.Entry, filena
 	}
 	p.storeReadiness(row)
 	p.notifyReadiness(entry, row)
+}
+
+// claimRepaired stores row, a repaired readiness row, and reports whether
+// the caller owns announcing and persisting that repair: false when the
+// other path (awaitReadiness or OnPar2Repaired) already did. A pass that
+// landed inside the wait's poll used to be announced and persisted twice.
+func (p *Precache) claimRepaired(row EpisodeReadiness) bool {
+	key := row.InfoHash + ":" + row.Filename
+	p.readinessMu.Lock()
+	defer p.readinessMu.Unlock()
+	if _, done := p.repairAnnounced[key]; done {
+		return false
+	}
+	p.repairAnnounced[key] = struct{}{}
+	p.readiness[key] = row
+	return true
 }
 
 // storeReadiness records row under its "infoHash:filename" key.
@@ -624,6 +657,7 @@ func (p *Precache) storeReadiness(row EpisodeReadiness) {
 func (p *Precache) dropReadiness(key string) {
 	p.readinessMu.Lock()
 	delete(p.readiness, key)
+	delete(p.repairAnnounced, key)
 	p.readinessMu.Unlock()
 }
 

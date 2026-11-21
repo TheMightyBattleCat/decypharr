@@ -196,7 +196,9 @@ func (p *Precache) OnPar2Repaired(nzbID string) {
 		r.SegmentsRepaired += r.SegmentsPending
 		r.SegmentsPending = 0
 		r.ReadyAt = time.Now()
-		p.storeReadiness(r)
+		if !p.claimRepaired(r) {
+			continue // the readiness wait announced it first
+		}
 		p.notifyReadiness(entry, r)
 
 		var size int64
