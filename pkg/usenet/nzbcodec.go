@@ -1,6 +1,7 @@
 package usenet
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -309,6 +310,12 @@ func encodeHeader(nzb *storage.NZB) []byte {
 	for i := range nzb.Files {
 		w.boolean(nzb.Files[i].VolumeOrderVerified)
 	}
+
+	// Trailers a later build appended after the ones above, kept by
+	// decodeHeader and written back unchanged so a re-save by this build
+	// does not drop them. A new trailer goes above this line, and its
+	// decode step must run before decodeHeader keeps the rest.
+	w.buf = append(w.buf, nzb.UnknownTrailer...)
 
 	return w.buf
 }
@@ -807,6 +814,11 @@ func decodeHeader(buf []byte) (*storage.NZB, []int, error) {
 							if nzb.Files[i].VolumeOrderVerified, err = r.boolean(); err != nil {
 								return nil, nil, err
 							}
+						}
+						// Anything left was appended by a later build. Keep it
+						// (copied: buf is freed) so encodeHeader writes it back.
+						if r.pos < len(buf) {
+							nzb.UnknownTrailer = bytes.Clone(buf[r.pos:])
 						}
 					}
 				}

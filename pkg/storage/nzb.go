@@ -80,6 +80,12 @@ type NZB struct {
 	// written when MatchFiles fully resolved every posted file; left empty
 	// otherwise so a cache hit can never hide an unmatched file.
 	Par2Match []Par2MatchRef `json:"par2_match,omitempty" msgpack:"par2_match,omitempty"`
+
+	// UnknownTrailer holds the bytes a later build appended to this record's
+	// header after the last trailer this build knows. The codec writes them
+	// back unchanged on every re-save, so running this build after a newer
+	// one keeps the newer build's fields instead of dropping them.
+	UnknownTrailer []byte `json:"-" msgpack:"-"`
 }
 
 // Par2MatchRef is one cached posted-file -> PAR2 FileDesc pairing - see
