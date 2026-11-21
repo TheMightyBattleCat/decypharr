@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	json "github.com/bytedance/sonic"
@@ -115,14 +116,101 @@ func (s *Server) setupAuthMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// isAPIRequest reports whether an authentication failure should be returned as
-// JSON instead of redirecting the caller to the login page.
-func (s *Server) isAPIRequest(r *http.Request) bool {
+// trimURLBase returns r's path with the URL base trimmed off.
+func (s *Server) trimURLBase(r *http.Request) string {
 	path := r.URL.Path
 	if urlBase := strings.TrimSuffix(s.urlBase, "/"); urlBase != "" {
 		path = strings.TrimPrefix(path, urlBase)
 	}
+	return path
+}
+
+// isAPIRequest reports whether an authentication failure should be returned as
+// JSON instead of redirecting the caller to the login page.
+func (s *Server) isAPIRequest(r *http.Request) bool {
+	path := s.trimURLBase(r)
 	return strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/webhooks/")
+}
+
+// sameOriginOnly refuses a state-changing request that a browser sent from
+// another page. It applies whatever use_auth is: with the login off every
+// route is open, and handlers read JSON from any Content-Type, so a
+// no-preflight text/plain POST from any site would otherwise get through;
+// with the login on, a page on another port of the same host or on a sibling
+// subdomain is same-site and carries the session cookie. The Arrs, Plex,
+// rclone and curl send neither Origin nor Sec-Fetch-Site, so they pass.
+func (s *Server) sameOriginOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !changesState(r.Method, s.trimURLBase(r)) || sameOriginRequest(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// The path only: a query string can carry keys.
+		s.logger.Warn().
+			Str("method", r.Method).
+			Str("path", r.URL.Path).
+			Str("origin", r.Header.Get("Origin")).
+			Str("sec_fetch_site", r.Header.Get("Sec-Fetch-Site")).
+			Msg("cross-origin request refused")
+		http.Error(w, "cross-origin request refused", http.StatusForbidden)
+	})
+}
+
+// changesState reports whether a request with this method to this path (URL
+// base already trimmed) can change state, and so must come from our own
+// pages or from a client that is not a browser.
+func changesState(method, path string) bool {
+	under := func(prefix string) bool {
+		return path == prefix || strings.HasPrefix(path, prefix+"/")
+	}
+	readOnly := method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
+	switch {
+	case under("/sabnzbd"), under("/api/v2"):
+		// Every method: the SABnzbd API changes state on GET
+		// (mode=queue&name=delete, mode=addurl), and an <img> on any page
+		// sends a GET with no CORS involved.
+		return true
+	case under("/api"), under("/webhooks"):
+		return !readOnly
+	case under("/webdav"):
+		return !readOnly && method != "PROPFIND"
+	}
+	return false
+}
+
+// sameOriginRequest reports whether r came from one of our own pages, or
+// from something that is not a browser page. Sec-Fetch-Site, when a browser
+// sends it, settles it: same-origin or none (typed or bookmarked) passes,
+// same-site and cross-site do not. Without it, a request with no Origin
+// passes, and one with an Origin passes only when the Origin's host and port
+// are the request's own Host or X-Forwarded-Host, which a page on another
+// site cannot set.
+func sameOriginRequest(r *http.Request) bool {
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" {
+		switch strings.ToLower(strings.TrimSpace(site)) {
+		case "same-origin", "none":
+			return true
+		}
+		return false
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
+	}
+	if strings.EqualFold(u.Host, r.Host) {
+		return true
+	}
+	if fwd := r.Header.Get("X-Forwarded-Host"); fwd != "" {
+		first, _, _ := strings.Cut(fwd, ",")
+		if strings.EqualFold(u.Host, strings.TrimSpace(first)) {
+			return true
+		}
+	}
+	return false
 }
 
 // sendJSONError sends a JSON error response

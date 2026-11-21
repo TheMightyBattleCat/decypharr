@@ -118,6 +118,9 @@ func New(mgr *manager.Manager) *Server {
 		templates: templates,
 		urlBase:   cfg.URLBase,
 	}
+	// Before any route: refuses state-changing requests from other sites'
+	// pages on every mount, whatever use_auth is.
+	r.Use(s.sameOriginOnly)
 
 	qb := qbit.New(mgr)
 	sb := sabnzbd.New(mgr)
