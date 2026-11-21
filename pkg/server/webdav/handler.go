@@ -192,7 +192,8 @@ func (h *Handler) handleInternalFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	r = r.WithContext(verificationReadContext(r.Context(), infoHash, file.Name))
-	if err := h.streamResponse(entry, file.Name, file.Size, w, r); err != nil {
+	// Not a client stream: no stream record (see streamResponse).
+	if err := h.streamResponse(entry, file.Name, file.Size, w, r, false); err != nil {
 		h.writeStreamError(entry.Name, file.Name, err, w)
 	}
 }

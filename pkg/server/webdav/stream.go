@@ -84,7 +84,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := h.streamResponse(entry, file.Name, file.Size, w, r); err != nil {
+	if err := h.streamResponse(entry, file.Name, file.Size, w, r, true); err != nil {
 		h.writeStreamError(entry.Name, file.Name, err, w)
 	}
 }

@@ -228,3 +228,44 @@ func TestInternalPathLeavesOtherPathsAlone(t *testing.T) {
 		}
 	}
 }
+
+// Our own ffprobe checks read through the internal path. They are not
+// playback: while one is open, no stream record exists, so the backup does
+// not pause, the UI lists nothing and the release is not "being streamed".
+// An ordinary WebDAV GET of the same file is still recorded.
+func TestInternalPathReadIsNotAClientStream(t *testing.T) {
+	srv, m := newInternalServer(t)
+	config.Get().UseAuth = false
+
+	type seen struct{ count, entry, file bool }
+	var got []seen
+	streamOpenHook = func() {
+		got = append(got, seen{
+			count: m.GetActiveStreamsCount() > 0,
+			entry: m.Streaming(splitNZBID, ""),
+			file:  m.Streaming(splitNZBID, splitFile),
+		})
+	}
+	t.Cleanup(func() { streamOpenHook = nil })
+
+	doReq(t, http.MethodGet, srv.URL+"/__internal__/"+splitNZBID+"/"+splitFile, bearer(m.InternalToken()))
+	if len(got) != 1 {
+		t.Fatalf("internal GET: stream opened %d times, want 1", len(got))
+	}
+	if got[0] != (seen{}) {
+		t.Fatalf("internal GET recorded a client stream while open: %+v", got[0])
+	}
+
+	// Control: the same file on the ordinary path is a client stream.
+	got = nil
+	doReq(t, http.MethodGet, srv.URL+"/__all__/"+splitParent+"/"+splitFile, nil)
+	if len(got) != 1 {
+		t.Fatalf("__all__ GET: stream opened %d times, want 1", len(got))
+	}
+	if got[0] != (seen{true, true, true}) {
+		t.Fatalf("__all__ GET: stream not recorded while open: %+v", got[0])
+	}
+	if n := m.GetActiveStreamsCount(); n != 0 {
+		t.Fatalf("stream record left after the GET returned: %d", n)
+	}
+}

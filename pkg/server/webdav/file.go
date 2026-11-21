@@ -10,14 +10,22 @@ import (
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
+// streamOpenHook, when set, runs in streamResponse after the stream record
+// is made and before the body is read. Tests only.
+var streamOpenHook func()
+
 func (h *Handler) StreamResponse(entry *storage.Entry, info *manager.FileInfo, w http.ResponseWriter, r *http.Request) error {
-	return h.streamResponse(entry, info.Name(), info.Size(), w, r)
+	return h.streamResponse(entry, info.Name(), info.Size(), w, r, true)
 }
 
 // streamResponse serves one file of an entry by name. Offsets are inside the
 // file; where the file is a slice of its backing download, Manager.Stream
 // moves them.
-func (h *Handler) streamResponse(entry *storage.Entry, name string, size int64, w http.ResponseWriter, r *http.Request) error {
+//
+// With track set the read is recorded as a client stream (the active-streams
+// list, Manager.Streaming, the backup's pause for playback). Our own ffprobe
+// checks pass false: they are not playback.
+func (h *Handler) streamResponse(entry *storage.Entry, name string, size int64, w http.ResponseWriter, r *http.Request, track bool) error {
 	start, end := resolveRange(r.Header.Get("Range"), size)
 
 	// Extract client identifier from User-Agent header
@@ -26,9 +34,13 @@ func (h *Handler) streamResponse(entry *storage.Entry, name string, size int64, 
 		client = "Unknown"
 	}
 
-	streamID := h.manager.TrackStream(entry, name, client)
-	if streamID != "" {
-		defer h.manager.UntrackStream(streamID)
+	if track {
+		if streamID := h.manager.TrackStream(entry, name, client); streamID != "" {
+			defer h.manager.UntrackStream(streamID)
+		}
+	}
+	if streamOpenHook != nil {
+		streamOpenHook()
 	}
 
 	headersWritten := false
