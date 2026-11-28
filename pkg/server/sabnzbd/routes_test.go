@@ -135,7 +135,14 @@ func TestRouterQueueContracts(t *testing.T) {
 				if i == 1 {
 					category = "delete-movies"
 				}
-				entries[i] = &storage.Entry{InfoHash: fmt.Sprintf("%s-%d", tc.name, i), Name: "Release.nzb", Category: category, Protocol: config.ProtocolNZB, State: storage.EntryStateError, SavePath: t.TempDir(), Magnet: filepath.Join(t.TempDir(), "staged.nzb")}
+				// A delete removes only a staged NZB and a release folder
+				// inside its category folder, so the fixture uses those.
+				id := fmt.Sprintf("%s-%d", strings.ReplaceAll(tc.name, " ", "-"), i)
+				stagedDir := filepath.Join(config.GetMainPath(), "usenet", "nzbs")
+				if err := os.MkdirAll(stagedDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				entries[i] = &storage.Entry{InfoHash: fmt.Sprintf("%s-%d", tc.name, i), Name: "Release.nzb", Category: category, Protocol: config.ProtocolNZB, State: storage.EntryStateError, SavePath: filepath.Join(cfg.DownloadFolder, id, category), Magnet: filepath.Join(stagedDir, id+".queued")}
 				if i == 2 {
 					entries[i].Protocol = config.ProtocolTorrent
 				}

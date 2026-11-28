@@ -2,7 +2,9 @@ package manager
 
 import (
 	"cmp"
+	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -117,15 +119,75 @@ func (q *Queue) GetTorrent(infohash string) (*storage.Entry, error) {
 
 func (q *Queue) deleteEntryFiles(entry *storage.Entry) {
 	if entry.IsNZB() && entry.Magnet != "" {
-		_ = os.Remove(entry.Magnet)
+		if staged := filepath.Clean(entry.Magnet); filepath.Ext(staged) == ".queued" &&
+			filepath.Dir(staged) == filepath.Join(config.GetMainPath(), "usenet", "nzbs") {
+			_ = os.Remove(staged)
+		} else {
+			q.logger.Warn().Str("entry", entry.Name).Str("path", entry.Magnet).
+				Msg("Not deleting the NZB: it is not a staged NZB file")
+		}
 	}
-	downloadedPath := entry.DownloadPath()
-	if downloadedPath == "" {
+	downloadedPath, err := entryRemovablePath(entry)
+	if err != nil {
+		// Only worth a warning when something is there: a watched NZB (no
+		// category, action none) never creates its folder.
+		if _, statErr := os.Lstat(entry.DownloadPath()); statErr == nil {
+			q.logger.Warn().Err(err).Str("entry", entry.Name).Msg("Not deleting the download folder")
+		}
 		return
 	}
 	if err := os.RemoveAll(downloadedPath); err != nil {
 		q.logger.Error().Err(err).Str("path", downloadedPath).Msg("Failed to delete downloaded file")
 	}
+}
+
+// entryDownloadPath is entry.DownloadPath() once it is known to be one
+// release folder inside the entry's category folder (SavePath), the only
+// folder a delete may remove or an import may create. It refuses a name
+// that is empty, "." or "..", or holds a separator (the path would be the
+// category folder, a folder above it, or one elsewhere), and a SavePath
+// that is not a folder below another (empty, "/" or a dot name).
+func entryDownloadPath(entry *storage.Entry) (string, error) {
+	if entry.SavePath == "" {
+		return "", fmt.Errorf("entry %q has no save path", entry.Name)
+	}
+	save := filepath.Clean(entry.SavePath)
+	if b := filepath.Base(save); b == "." || b == ".." || b == string(filepath.Separator) {
+		return "", fmt.Errorf("save path %q is not a category folder", entry.SavePath)
+	}
+	p := filepath.Clean(entry.DownloadPath())
+	if b := filepath.Base(p); filepath.Dir(p) != save || b == "." || b == ".." {
+		return "", fmt.Errorf("release name %q is not one folder name inside %q", entry.Name, save)
+	}
+	return p, nil
+}
+
+// entryRemovablePath is entryDownloadPath for a delete, which also needs
+// the category folder to be a real one: not download_folder itself (an
+// empty or "." category puts the release folder beside the category
+// folders, so a release named like a category would take that whole
+// category), and either inside download_folder or named by the entry's own
+// category (the UI import may pick its own download folder). A category
+// such as ".." stored before categories were checked fails both.
+func entryRemovablePath(entry *storage.Entry) (string, error) {
+	p, err := entryDownloadPath(entry)
+	if err != nil {
+		return "", err
+	}
+	save := filepath.Dir(p)
+	inside := false
+	if root := config.Get().DownloadFolder; root != "" {
+		root = filepath.Clean(root)
+		if save == root {
+			return "", fmt.Errorf("release %q has no category folder inside %q", entry.Name, root)
+		}
+		rel, err := filepath.Rel(root, save)
+		inside = err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	if !inside && (!utils.IsPathElement(entry.Category) || filepath.Base(save) != entry.Category) {
+		return "", fmt.Errorf("save path %q is neither inside the download folder nor the folder of category %q", save, entry.Category)
+	}
+	return p, nil
 }
 
 func (q *Queue) wrapCleanupWithFileDelete(cleanup func(t *storage.Entry) error) func(*storage.Entry) error {

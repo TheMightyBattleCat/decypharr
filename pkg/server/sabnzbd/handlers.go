@@ -295,6 +295,9 @@ func (s *SABnzbd) handleAddURL(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.checkCategory(w, _arr) {
+		return
+	}
 
 	urls := r.FormValue("name")
 	password := addPassword(r)
@@ -367,6 +370,9 @@ func (s *SABnzbd) handleAddFile(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method != http.MethodPost {
 		s.writeError(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.checkCategory(w, _arr) {
 		return
 	}
 
@@ -571,6 +577,22 @@ func (s *SABnzbd) getHistory(ctx context.Context, limit int, nzoIDs []string) Hi
 	}
 	history.Slots = slots
 	return history
+}
+
+// checkCategory refuses (400) an add whose category is not one plain folder
+// name: it is joined onto download_folder, so "", ".", ".." or a name with a
+// separator would put the release in download_folder itself or outside it.
+func (s *SABnzbd) checkCategory(w http.ResponseWriter, a *arr.Arr) bool {
+	if a != nil && utils.IsPathElement(a.Name) {
+		return true
+	}
+	name := ""
+	if a != nil {
+		name = a.Name
+	}
+	s.logger.Warn().Str("category", name).Msg("Refusing an add whose category is not one folder name")
+	s.writeError(w, fmt.Sprintf("invalid category %q: it must be one folder name", name), http.StatusBadRequest)
+	return false
 }
 
 func (s *SABnzbd) writeError(w http.ResponseWriter, message string, status int) {

@@ -784,8 +784,9 @@ func (r *Repair) RemoveEntryCache(entry *storage.Entry) (int64, bool) {
 // staleNZBCacheDirPath resolves and validates the DFS cache directory for
 // entryName. ok=false whenever DFS caching isn't in play at all (rclone
 // mode, cache dir unset) or the resolved path would land outside the
-// configured cache root - this is the path-safety guard: filepath.Join from
-// the configured base, then verify containment before any caller acts on it.
+// configured cache root or on the root itself - this is the path-safety
+// guard: filepath.Join from the configured base, then verify containment
+// before any caller acts on it.
 func (r *Repair) staleNZBCacheDirPath(entryName string) (string, bool) {
 	if entryName == "" {
 		return "", false
@@ -797,8 +798,8 @@ func (r *Repair) staleNZBCacheDirPath(entryName string) (string, bool) {
 
 	base := filepath.Clean(cfg.Mount.DFS.CacheDir)
 	resolved := filepath.Clean(filepath.Join(base, entryName))
-	if resolved != base && !strings.HasPrefix(resolved, base+string(filepath.Separator)) {
-		r.logger.Warn().Str("entry", entryName).Str("resolved", resolved).Msg("StaleNZB: refusing a cache path outside the configured cache dir")
+	if !strings.HasPrefix(resolved, base+string(filepath.Separator)) {
+		r.logger.Warn().Str("entry", entryName).Str("resolved", resolved).Msg("StaleNZB: refusing a cache path that is not a folder inside the configured cache dir")
 		return "", false
 	}
 

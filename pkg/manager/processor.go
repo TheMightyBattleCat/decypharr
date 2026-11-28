@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
@@ -125,7 +126,7 @@ func newTorrentQueueEntry(importReq *ImportRequest, status debridTypes.TorrentSt
 	now := time.Now()
 	torrent := &storage.Entry{
 		InfoHash:         importReq.Magnet.InfoHash,
-		Name:             importReq.Magnet.Name,
+		Name:             torrentEntryName(importReq.Magnet.Name, importReq.Magnet.InfoHash),
 		OriginalFilename: importReq.Magnet.Name,
 		Protocol:         config.ProtocolTorrent,
 		Size:             importReq.Magnet.Size,
@@ -148,6 +149,19 @@ func newTorrentQueueEntry(importReq *ImportRequest, status debridTypes.TorrentSt
 	}
 	torrent.ContentPath = torrent.DownloadPath()
 	return torrent
+}
+
+// torrentEntryName is the name a torrent row is stored and foldered under:
+// the magnet's dn, then the provider's name. Either can be empty, "." or
+// ".." or hold a separator, and the name is joined onto the category folder
+// (and removed with it on a delete), so such a name is cleaned to one path
+// element, or replaced by the infohash when nothing is left. Other names are
+// kept exactly.
+func torrentEntryName(name, infoHash string) string {
+	if name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `/\`) {
+		return name
+	}
+	return utils.PathElementName(name, infoHash)
 }
 
 func isTooManyActiveDownloads(err error) bool {
@@ -393,7 +407,7 @@ func applyDebridTorrentToEntry(torrent *storage.Entry, debridTorrent *debridType
 	torrent.ActiveProvider = debridTorrent.Debrid
 	torrent.Bytes = debridTorrent.GetSize()
 	torrent.Size = debridTorrent.GetSize()
-	torrent.Name = debridTorrent.Name
+	torrent.Name = torrentEntryName(debridTorrent.Name, torrent.InfoHash)
 	torrent.OriginalFilename = debridTorrent.OriginalFilename
 	torrent.UpdatedAt = time.Now()
 

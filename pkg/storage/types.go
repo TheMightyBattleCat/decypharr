@@ -5,6 +5,7 @@ import (
 	"math"
 	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
@@ -700,6 +701,12 @@ func GetTorrentFolder(folderNaming config.WebDavFolderNaming, entry *Entry) stri
 		folder = entry.InfoHash
 	default:
 		folder = path.Clean(entry.Name)
+	}
+	// A folder must be one name the mount and WebDAV can list and open: an
+	// empty or dot name (path.Clean gives ".") or one holding '/' (stored
+	// before names were cleaned) uses the infohash instead.
+	if (folder == "." || folder == ".." || strings.Contains(folder, "/")) && entry.InfoHash != "" {
+		folder = entry.InfoHash
 	}
 	return folder
 }

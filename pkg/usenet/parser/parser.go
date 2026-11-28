@@ -238,6 +238,11 @@ func (p *NZBParser) Parse(ctx context.Context, filename string, content []byte) 
 	}
 
 	nzb.ID = uuid.New().String()
+	if nzb.Name == "" {
+		// No usable name (empty, or only dots like "..nzb"): an empty name
+		// would make the category folder this release's folder.
+		nzb.Name = nzb.ID
+	}
 	return nzb, fileGroups, nil
 }
 

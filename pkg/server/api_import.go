@@ -21,7 +21,7 @@ func (s *Server) handleAddContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	arrName := r.FormValue("arr")
+	arrName := strings.TrimSpace(r.FormValue("arr"))
 	action := r.FormValue("action")
 	debridName := r.FormValue("debrid")
 	callbackUrl := r.FormValue("callbackUrl")
@@ -49,6 +49,13 @@ func (s *Server) handleAddContent(w http.ResponseWriter, r *http.Request) {
 	instance := s.manager.Arr().Get(arrName)
 	if instance == nil {
 		instance = arr.New(arrName, "", "", false, downloadUncached, "", "")
+	}
+	// The category is joined onto the download folder: when given (the page
+	// marks it optional), it must be one folder name, not ".", ".." or a
+	// name with a separator.
+	if instance.Name != "" && !utils.IsPathElement(instance.Name) {
+		http.Error(w, fmt.Sprintf("invalid category %q: it must be one folder name", instance.Name), http.StatusBadRequest)
+		return
 	}
 
 	type addTask struct {

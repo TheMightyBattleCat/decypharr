@@ -297,8 +297,10 @@ func (d *Downloader) finishEntry(entry *storage.Entry) error {
 // guard is deliberately skipped because the entry is confirmed broken and
 // being discarded here.
 func (d *Downloader) cleanupRejectedImport(entry *storage.Entry) {
-	symlinkPath := entry.DownloadPath()
-	if err := os.RemoveAll(symlinkPath); err != nil {
+	if symlinkPath, err := entryRemovablePath(entry); err != nil {
+		d.logger.Warn().Err(err).Str("entry", entry.Name).
+			Msg("Import: not removing files for rejected import")
+	} else if err := os.RemoveAll(symlinkPath); err != nil {
 		d.logger.Warn().Err(err).Str("entry", entry.Name).Str("path", symlinkPath).
 			Msg("Import: failed to remove files for rejected import")
 	} else {
@@ -682,11 +684,14 @@ func (d *Downloader) markAsError(entry *storage.Entry, err error) {
 // processSymlink creates symlinks for torrent files
 func (d *Downloader) processSymlink(entry *storage.Entry, mountPath string) error {
 	files := entry.GetActiveFiles()
-	torrentSymlinkPath := entry.DownloadPath()
+	torrentSymlinkPath, err := entryDownloadPath(entry)
+	if err != nil {
+		return err
+	}
 	d.logger.Debug().Str("mount_path", mountPath).Msgf("Creating symlinks for %d files in %s", len(files), torrentSymlinkPath)
 
 	// Create symlink directory
-	err := os.MkdirAll(torrentSymlinkPath, os.ModePerm)
+	err = os.MkdirAll(torrentSymlinkPath, os.ModePerm)
 	if err != nil {
 		return fmt.Errorf("failed to create directory: %s: %v", torrentSymlinkPath, err)
 	}
@@ -979,7 +984,10 @@ func (d *Downloader) processTorrentDownload(entry *storage.Entry) error {
 	for _, file := range files {
 		totalSize += file.Size
 	}
-	downloadedFolder := entry.DownloadPath()
+	downloadedFolder, err := entryDownloadPath(entry)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(downloadedFolder, os.ModePerm); err != nil {
 		return fmt.Errorf("failed to create download directory: %s: %v", downloadedFolder, err)
 	}
@@ -1061,7 +1069,10 @@ func (d *Downloader) processUsenetDownload(entry *storage.Entry) error {
 	files := entry.GetActiveFiles()
 	d.logger.Info().Msgf("Downloading %d NZB files via usenet...", len(files))
 
-	downloadedFolder := entry.DownloadPath()
+	downloadedFolder, err := entryDownloadPath(entry)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(downloadedFolder, os.ModePerm); err != nil {
 		return fmt.Errorf("failed to create download directory: %s: %v", downloadedFolder, err)
 	}
@@ -1115,7 +1126,7 @@ func (d *Downloader) processUsenetDownload(entry *storage.Entry) error {
 		})
 	}
 
-	err := p.Wait()
+	err = p.Wait()
 
 	if err != nil {
 		return fmt.Errorf("NZB download failed: %w", err)

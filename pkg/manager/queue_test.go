@@ -49,10 +49,12 @@ func newQueueDeleteTest(t *testing.T) (*Queue, *storage.Entry, string) {
 		}
 	})
 
-	savePath := filepath.Join(t.TempDir(), "downloads")
+	// A delete removes only a release folder inside its category folder.
+	savePath := filepath.Join(t.TempDir(), "downloads", "radarr")
 	entry := &storage.Entry{
 		InfoHash: "0123456789abcdef",
 		Name:     "Example.mkv",
+		Category: "radarr",
 		SavePath: savePath,
 	}
 	downloadedPath := entry.DownloadPath()

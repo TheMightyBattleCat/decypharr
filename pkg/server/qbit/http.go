@@ -2,6 +2,7 @@ package qbit
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -129,6 +130,14 @@ func (q *QBit) handleTorrentsAdd(w http.ResponseWriter, r *http.Request) {
 	if _arr == nil {
 		// Arr is not in context
 		_arr = arr.New(category, "", "", false, nil, "", "")
+	}
+	// The category is joined onto download_folder: "", ".", ".." or a name
+	// with a separator would put the torrent in download_folder itself or
+	// outside it.
+	if !utils.IsPathElement(_arr.Name) {
+		q.logger.Warn().Str("category", _arr.Name).Msg("Refusing an add whose category is not one folder name")
+		http.Error(w, fmt.Sprintf("invalid category %q: it must be one folder name", _arr.Name), http.StatusBadRequest)
+		return
 	}
 	atleastOne := false
 

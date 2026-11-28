@@ -394,9 +394,9 @@ func (m *Manager) removeWebhookCacheDir(entryName string) bool {
 
 	base := filepath.Clean(cfg.Mount.DFS.CacheDir)
 	resolved := filepath.Clean(filepath.Join(base, entryName))
-	if resolved != base && !strings.HasPrefix(resolved, base+string(filepath.Separator)) {
+	if !strings.HasPrefix(resolved, base+string(filepath.Separator)) {
 		m.logger.Warn().Str("entry", entryName).Str("resolved", resolved).
-			Msg("Arr webhook: refusing a cache path outside the configured cache dir")
+			Msg("Arr webhook: refusing a cache path that is not a folder inside the configured cache dir")
 		return false
 	}
 

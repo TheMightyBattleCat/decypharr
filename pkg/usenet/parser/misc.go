@@ -204,16 +204,23 @@ func getGroupsList(groups map[string]struct{}) []string {
 	return result
 }
 
+// determineNZBName names a release after its NZB filename (without the
+// extension), else the NZB's Name or title meta. The name becomes a folder
+// inside the category folder, so it is cleaned to one path element ('/'
+// and '\' become '-', leading dots go): "AC/DC.nzb" names "AC-DC" and
+// a source left empty (as "..nzb" is) falls to the next. It returns "" when
+// none gives a usable name; Parse then uses the NZB's ID.
 func determineNZBName(filename string, meta map[string]string) string {
 	// Prefer filename if it exists
 	if filename != "" {
 		filename = strings.TrimSuffix(filename, filepath.Ext(filename))
-	} else if name := meta["Name"]; name != "" {
-		filename = name
-	} else if title := meta["title"]; title != "" {
-		filename = title
 	}
-	return utils.RemoveInvalidChars(filename)
+	for _, candidate := range []string{filename, meta["Name"], meta["title"]} {
+		if name := utils.PathElementName(candidate, ""); name != "" {
+			return name
+		}
+	}
+	return ""
 }
 
 func determineExtension(group *FileGroup) string {
