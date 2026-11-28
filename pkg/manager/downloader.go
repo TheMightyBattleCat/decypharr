@@ -382,8 +382,9 @@ func (d *Downloader) importFFProbeChecker() *ffprobeChecker {
 // few times within a per-entry wall-clock budget (ffprobeImportEntryBudget,
 // shared across the entry's files) and, if it never resolves, the import
 // proceeds anyway with the entry flagged dirty so the next sweep re-probes it;
-// a missing ffprobe binary or disabled WebDAV lets it proceed (after one WARN,
-// see importFFProbeChecker); and any unexpected error from the gate itself is
+// a missing ffprobe binary, one that cannot run, or disabled WebDAV lets it
+// proceed (after one WARN, see importFFProbeChecker and
+// ffprobeChecker.runnable); and any unexpected error from the gate itself is
 // swallowed and logged rather than failing the import - this gate must never
 // be the reason a good download breaks.
 //
@@ -537,6 +538,11 @@ func (d *Downloader) verifyImportFile(ctx context.Context, checker *ffprobeCheck
 		if budget.Exceeded() {
 			budgetStats(d.logger.Debug().Str("entry", entry.Name).Str("file", fileName), budget).
 				Msg("Import: ffprobe verification hit its read budget; admitting and flagging dirty")
+			return true, false, ""
+		}
+		// A binary that cannot run gives the same answer on every pass
+		// until its next recheck, a minute away: admit now.
+		if checker.cannotRun.Load() {
 			return true, false, ""
 		}
 

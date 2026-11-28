@@ -13,6 +13,9 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	json "github.com/bytedance/sonic"
@@ -226,6 +229,101 @@ type ffprobeChecker struct {
 	// to corroborate a too-short verdict without shelling out to a real
 	// ffprobe process.
 	tailIntactFn func(ctx context.Context, infoHash, fileName string, probed time.Duration) bool
+
+	// cannotRun is set when a probe died before it reached the file (see
+	// ffprobeCannotRun): every later check skips ffprobe and is
+	// inconclusive, as with no binary at all. The zero value is usable.
+	// The import gate's checker lives for the whole process, so the flag
+	// is not final: recheckMu guards lastRecheck, and at most once per
+	// ffprobeRecheckInterval a check runs "-version" again and clears the
+	// flag when the binary works.
+	cannotRun   atomic.Bool
+	recheckMu   sync.Mutex
+	lastRecheck time.Time
+}
+
+// ffprobeVersionTimeout bounds the "-version" run that tells whether the
+// binary can start at all; ffprobeRecheckInterval is how often a checker
+// that found the binary unable to run tries it again.
+const (
+	ffprobeVersionTimeout  = 10 * time.Second
+	ffprobeRecheckInterval = time.Minute
+)
+
+// ffprobeVersionErr runs "<bin> -version" and returns why it failed, or nil.
+// A binary whose shared libraries are gone is on PATH but dies here, before
+// it could read any file.
+func ffprobeVersionErr(ctx context.Context, bin string) error {
+	cctx, cancel := context.WithTimeout(ctx, ffprobeVersionTimeout)
+	defer cancel()
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(cctx, bin, "-version")
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if line := firstLine(stderr.String()); line != "" {
+			return fmt.Errorf("%w: %s", err, line)
+		}
+		return err
+	}
+	return nil
+}
+
+// ffprobeCannotRun reports a probe that ended before ffprobe reached the
+// file, which says nothing about the file: the binary could not be started,
+// it was killed by a signal (macOS dyld aborts on a missing library), it
+// exited 127 (the shell's and glibc's "cannot run"), or the loader said a
+// shared library is missing. A container ffprobe could not parse exits 1
+// with its own message and is not one of these.
+func ffprobeCannotRun(runErr error, stderr string) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(runErr, &exitErr) {
+		return true
+	}
+	if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return true
+	}
+	if exitErr.ExitCode() == 127 {
+		return true
+	}
+	return strings.Contains(stderr, "error while loading shared libraries") ||
+		strings.Contains(stderr, "Library not loaded")
+}
+
+// runnable reports whether this checker may run ffprobe. Once a probe found
+// the binary unable to run, the answer is false until a "-version" run,
+// tried at most once per ffprobeRecheckInterval, succeeds again.
+func (f *ffprobeChecker) runnable(ctx context.Context) bool {
+	if !f.cannotRun.Load() {
+		return true
+	}
+	f.recheckMu.Lock()
+	defer f.recheckMu.Unlock()
+	if !f.cannotRun.Load() {
+		return true
+	}
+	if time.Since(f.lastRecheck) < ffprobeRecheckInterval {
+		return false
+	}
+	f.lastRecheck = time.Now()
+	if err := ffprobeVersionErr(ctx, f.binPath); err != nil {
+		f.logger.Debug().Err(err).Str("path", f.binPath).Msg("Repair: ffprobe still cannot run; files stay unverified")
+		return false
+	}
+	f.cannotRun.Store(false)
+	f.logger.Info().Str("path", f.binPath).Msg("Repair: ffprobe runs again; validation resumed")
+	return true
+}
+
+// markCannotRun records a probe that never reached the file, with one WARN
+// for the change, and starts the recheck interval.
+func (f *ffprobeChecker) markCannotRun(fileName, stderr string, runErr error) {
+	f.recheckMu.Lock()
+	f.lastRecheck = time.Now()
+	f.recheckMu.Unlock()
+	if f.cannotRun.CompareAndSwap(false, true) {
+		f.logger.Warn().Err(runErr).Str("path", f.binPath).Str("file", fileName).Str("stderr", firstLine(stderr)).
+			Msg("Repair: the ffprobe binary cannot run; files are left unverified, not broken, until it runs again")
+	}
 }
 
 // newFFProbeChecker builds a checker for one repair sweep run, or returns nil (with
@@ -257,8 +355,9 @@ func newImportFFProbeChecker(cfg *config.Config, m *Manager, log zerolog.Logger)
 // buildFFProbeChecker does the binary/WebDAV/auth/timeout resolution shared
 // by both newFFProbeChecker and newImportFFProbeChecker. Returns nil (with
 // exactly one WARN) when ffprobe can't actually be used: binary missing, or
-// WebDAV disabled. Callers must treat nil as "proceed without validation"
-// rather than failing whatever they're doing.
+// WebDAV disabled, or a binary that fails "ffprobe -version" (a shared
+// library gone after an upgrade). Callers must treat nil as "proceed without
+// validation" rather than failing whatever they're doing.
 //
 // defaultTimeout is the per-probe floor used when repair.ffprobe_timeout
 // isn't set. Both callers currently pass ffprobeVerifyBaseTimeout (the sweep
@@ -274,6 +373,10 @@ func buildFFProbeChecker(cfg *config.Config, m *Manager, log zerolog.Logger, def
 	resolved, err := exec.LookPath(binPath)
 	if err != nil {
 		log.Warn().Err(err).Str("path", binPath).Msg("Repair: ffprobe validation is enabled but the ffprobe binary was not found on PATH; proceeding without it")
+		return nil
+	}
+	if err := ffprobeVersionErr(context.Background(), resolved); err != nil {
+		log.Warn().Err(err).Str("path", resolved).Msg("Repair: ffprobe validation is enabled but the ffprobe binary cannot run; proceeding without it")
 		return nil
 	}
 	if cfg.DisableWebDav {
@@ -434,6 +537,12 @@ func budgetStats(ev *zerolog.Event, b *VerifyBudget) *zerolog.Event {
 // file with no usable container index (see decodeWindows). Empty whenever the
 // result did not come from a decode pass.
 func (f *ffprobeChecker) check(ctx context.Context, infoHash, fileName string, expected expectedRuntime, skipDecode bool, budget *VerifyBudget) (ok bool, reason string, conclusive bool, coverage string) {
+	// A binary that cannot run proves nothing about any file: skip it, as
+	// with no binary. No cause is noted, so the sweep brake does not read
+	// every later file as a failed read.
+	if !f.runnable(ctx) {
+		return true, "", false, ""
+	}
 	scope := decodeScopeFromContext(ctx)
 	if scope == nil {
 		scope = &decodeScope{}
@@ -483,6 +592,11 @@ func (f *ffprobeChecker) check(ctx context.Context, infoHash, fileName string, e
 	}
 
 	if runErr != nil {
+		if ffprobeCannotRun(runErr, stderr.String()) {
+			f.markCannotRun(fileName, stderr.String(), runErr)
+			noteUnverified(ctx, unverifiedInconclusive)
+			return true, "", false, ""
+		}
 		if ffprobeReadFailed(stderr.String()) {
 			// The body stopped short (a transport error behind a response
 			// whose headers were already sent), not a container that
