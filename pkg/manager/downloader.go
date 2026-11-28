@@ -300,6 +300,12 @@ func (d *Downloader) cleanupRejectedImport(entry *storage.Entry) {
 	if symlinkPath, err := entryRemovablePath(entry); err != nil {
 		d.logger.Warn().Err(err).Str("entry", entry.Name).
 			Msg("Import: not removing files for rejected import")
+	} else if sharers := d.manager.queue.downloadPathSharers(entry, symlinkPath, nil); len(sharers) > 0 {
+		// Another grab of this release name imports into the same folder:
+		// take only this grab's links out of it.
+		removed := removeOwnLinks(entry, symlinkPath, sharers)
+		d.logger.Info().Str("entry", entry.Name).Str("path", symlinkPath).Int("links_removed", removed).
+			Str("kept_for", sharers[0].Name).Msg("Import: folder is used by another download of this name; removed only this import's links")
 	} else if err := os.RemoveAll(symlinkPath); err != nil {
 		d.logger.Warn().Err(err).Str("entry", entry.Name).Str("path", symlinkPath).
 			Msg("Import: failed to remove files for rejected import")

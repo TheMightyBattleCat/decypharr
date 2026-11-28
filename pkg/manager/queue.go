@@ -118,6 +118,13 @@ func (q *Queue) GetTorrent(infohash string) (*storage.Entry, error) {
 }
 
 func (q *Queue) deleteEntryFiles(entry *storage.Entry) {
+	q.deleteEntryFilesExcept(entry, nil)
+}
+
+// deleteEntryFilesExcept is deleteEntryFiles for a delete that removes
+// several rows at once: going reports the other rows of the same delete,
+// which do not keep a shared download folder.
+func (q *Queue) deleteEntryFilesExcept(entry *storage.Entry, going func(*storage.Entry) bool) {
 	if entry.IsNZB() && entry.Magnet != "" {
 		if staged := filepath.Clean(entry.Magnet); filepath.Ext(staged) == ".queued" &&
 			filepath.Dir(staged) == filepath.Join(config.GetMainPath(), "usenet", "nzbs") {
@@ -136,9 +143,111 @@ func (q *Queue) deleteEntryFiles(entry *storage.Entry) {
 		}
 		return
 	}
+	if sharers := q.downloadPathSharers(entry, downloadedPath, going); len(sharers) > 0 {
+		removed := removeOwnLinks(entry, downloadedPath, sharers)
+		q.logger.Info().Str("entry", entry.Name).Str("path", downloadedPath).Int("links_removed", removed).
+			Str("kept_for", sharers[0].Name).Msg("Download folder is used by another download of this name: removed only this download's links")
+		return
+	}
 	if err := os.RemoveAll(downloadedPath); err != nil {
 		q.logger.Error().Err(err).Str("path", downloadedPath).Msg("Failed to delete downloaded file")
 	}
+}
+
+// downloadPathSharers lists the other downloads whose folder is p: queue
+// rows and stored entries with another InfoHash, the same DownloadPath and
+// no failed state. Every grab of one release name gets the folder
+// <category folder>/<name>, so a re-grab's links sit in the folder an
+// earlier failed grab of that name also names. skip leaves out rows the
+// same delete removes. A row whose queue row failed is skipped together
+// with its stored entry.
+func (q *Queue) downloadPathSharers(entry *storage.Entry, p string, skip func(*storage.Entry) bool) []*storage.Entry {
+	if q == nil || q.storage == nil {
+		return nil
+	}
+	seen := map[string]bool{strings.ToLower(entry.InfoHash): true}
+	var out []*storage.Entry
+	consider := func(e *storage.Entry, going bool) {
+		if e == nil {
+			return
+		}
+		key := strings.ToLower(e.InfoHash)
+		if seen[key] {
+			return
+		}
+		if going || e.State == storage.EntryStateError {
+			seen[key] = true
+			return
+		}
+		if e.SavePath == "" || filepath.Clean(e.DownloadPath()) != p {
+			return
+		}
+		seen[key] = true
+		out = append(out, e)
+	}
+	queued, _ := q.storage.FilterQueued(nil)
+	for _, e := range queued {
+		consider(e, skip != nil && skip(e))
+	}
+	folder := utils.RemoveExtension(entry.Name)
+	_ = q.storage.ForEachMeta(func(m *storage.EntryMetaInfo) error {
+		if seen[strings.ToLower(m.InfoHash)] || utils.RemoveExtension(m.Name) != folder {
+			return nil
+		}
+		if e, err := q.storage.Get(m.InfoHash); err == nil {
+			consider(e, false)
+		}
+		return nil
+	})
+	return out
+}
+
+// removeOwnLinks removes, from a download folder other downloads also use,
+// the links this entry made: one per active file, each only while it is a
+// symlink into this entry's mount folder, and never one a sharer with the
+// same mount folder also has a file of that name for (with folders named
+// after the release, the two links are the same). The folder stays. It
+// returns how many links it removed.
+func removeOwnLinks(entry *storage.Entry, dir string, sharers []*storage.Entry) int {
+	mountRoot := config.Get().Mount.MountPath
+	if mountRoot == "" {
+		return 0
+	}
+	own := filepath.Join(mountRoot, EntryAllFolder, entry.GetFolder())
+	removed := 0
+	for _, f := range entry.GetActiveFiles() {
+		if f == nil || !utils.IsPathElement(f.Name) || sharerHasLink(sharers, mountRoot, own, f.Name) {
+			continue
+		}
+		link := filepath.Join(dir, f.Name)
+		if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		target, err := os.Readlink(link)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(own, filepath.Clean(target))
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		if os.Remove(link) == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
+func sharerHasLink(sharers []*storage.Entry, mountRoot, own, name string) bool {
+	for _, s := range sharers {
+		if s.Files[name] == nil || s.Files[name].Deleted {
+			continue
+		}
+		if filepath.Join(mountRoot, EntryAllFolder, s.GetFolder()) == own {
+			return true
+		}
+	}
+	return false
 }
 
 // entryDownloadPath is entry.DownloadPath() once it is known to be one
@@ -208,7 +317,18 @@ func (q *Queue) Delete(infohash string, deleteFiles bool, cleanup func(t *storag
 }
 
 func (q *Queue) DeleteWhere(category string, protocol config.Protocol, state storage.TorrentState, hashes []string, cleanup func(t *storage.Entry) error) error {
-	return q.storage.DeleteWhereQueued(q.ListFilterFunc(category, protocol, state, hashes), q.wrapCleanupWithFileDelete(cleanup))
+	match := q.ListFilterFunc(category, protocol, state, hashes)
+	going := match
+	if going == nil {
+		going = func(*storage.Entry) bool { return true }
+	}
+	return q.storage.DeleteWhereQueued(match, func(entry *storage.Entry) error {
+		q.deleteEntryFilesExcept(entry, going)
+		if cleanup != nil {
+			return cleanup(entry)
+		}
+		return nil
+	})
 }
 
 // DeleteStalled removes entries older than remove_stalled_after that made no
