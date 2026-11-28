@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -129,12 +130,16 @@ func (d *Downloader) download(torrent *storage.Entry) error {
 	torrentMountPath := d.manager.GetTorrentMountPath(torrent)
 	if isMultiSeason {
 		seasonResults := convertToMultiSeason(torrent, seasons)
+		passed := 0
+		var seasonErr error
 		for _, result := range seasonResults {
 			if saved, err := d.manager.queue.GetTorrent(result.InfoHash); err == nil && saved.IsComplete {
+				passed++
 				continue
 			}
 			if err := d.manager.queue.Add(result); err != nil {
 				d.logger.Error().Err(err).Msgf("Failed to save season torrent")
+				seasonErr = cmp.Or(seasonErr, fmt.Errorf("%s: %w", result.Name, err))
 				continue
 			}
 			if err := d.process(result, torrentMountPath); err != nil {
@@ -142,7 +147,18 @@ func (d *Downloader) download(torrent *storage.Entry) error {
 					return err
 				}
 				d.markAsError(result, err)
+				seasonErr = cmp.Or(seasonErr, fmt.Errorf("%s: %w", result.Name, err))
+				continue
 			}
+			passed++
+		}
+		// The Arr sees only the pack's row. It fails only when every season
+		// failed (the Arr then blocklists it and searches again); with one
+		// season through, the pack completes so that season imports, and the
+		// failed season's episodes stay missing for a later search.
+		if passed == 0 {
+			d.markAsError(torrent, fmt.Errorf("every season of the pack failed: %w", seasonErr))
+			return nil
 		}
 		// Parent has been fanned out into season entries; mark it complete so
 		// it leaves the downloading queue instead of getting re-processed.
@@ -219,8 +235,9 @@ func (d *Downloader) completeEntry(entry *storage.Entry) error {
 // gates: the parent's files are its seasons' files, and each season's
 // completion has already checked them. A second pass would ask Usenet about
 // every segment again, and a rejection here would clean up and re-grab under
-// the NZB ID every season shares. So the parent completes even when every
-// season was rejected; the seasons carry their own error state.
+// the NZB ID every season shares. download completes the parent once at
+// least one season passed and fails it when none did; the seasons carry
+// their own error state.
 func (d *Downloader) completeSplitParent(entry *storage.Entry) error {
 	return d.finishEntry(entry)
 }

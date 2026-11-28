@@ -2,6 +2,7 @@ package manager
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/logger"
 	"github.com/sirrobot01/decypharr/internal/utils"
@@ -277,13 +279,15 @@ func entryDownloadPath(entry *storage.Entry) (string, error) {
 // folders, so a release named like a category would take that whole
 // category), and either inside download_folder or named by the entry's own
 // category (the UI import may pick its own download folder). A category
-// such as ".." stored before categories were checked fails both.
+// such as ".." stored before categories were checked fails both. For a
+// season nested in its pack's folder the category folder is the one above
+// SavePath.
 func entryRemovablePath(entry *storage.Entry) (string, error) {
 	p, err := entryDownloadPath(entry)
 	if err != nil {
 		return "", err
 	}
-	save := filepath.Dir(p)
+	save := entryCategoryFolder(entry)
 	inside := false
 	if root := config.Get().DownloadFolder; root != "" {
 		root = filepath.Clean(root)
@@ -309,15 +313,61 @@ func (q *Queue) wrapCleanupWithFileDelete(cleanup func(t *storage.Entry) error) 
 	}
 }
 
+// Delete removes the queue row infohash and, for a multi-season pack, the
+// rows of the seasons split out of it (the Arr knows only the pack's row, so
+// nothing else would ever remove them). Each season row gets the same file
+// delete and cleanup; they go even when the pack's row is already gone.
 func (q *Queue) Delete(infohash string, deleteFiles bool, cleanup func(t *storage.Entry) error) error {
+	seasons, _ := q.storage.FilterQueued(func(e *storage.Entry) bool {
+		return infohash != "" && strings.EqualFold(SplitSeasonParentID(e), infohash)
+	})
 	if deleteFiles {
 		cleanup = q.wrapCleanupWithFileDelete(cleanup)
 	}
-	return q.storage.DeleteQueued(infohash, cleanup)
+	err := q.storage.DeleteQueued(infohash, cleanup)
+	for _, s := range seasons {
+		if serr := q.storage.DeleteQueued(s.InfoHash, cleanup); serr != nil && !errors.Is(serr, appendstore.ErrKeyNotFound) {
+			q.logger.Warn().Err(serr).Str("entry", s.Name).Str("pack", infohash).Msg("Failed to delete a season of a deleted pack")
+		}
+	}
+	return err
+}
+
+// splitSeasonRows lists the queue rows split out of a pack row isPack
+// reports.
+func (q *Queue) splitSeasonRows(isPack func(*storage.Entry) bool) []*storage.Entry {
+	all, err := q.storage.FilterQueued(nil)
+	if err != nil {
+		return nil
+	}
+	packs := map[string]bool{}
+	for _, e := range all {
+		if isPack(e) {
+			packs[strings.ToLower(e.InfoHash)] = true
+		}
+	}
+	var out []*storage.Entry
+	for _, e := range all {
+		if id := SplitSeasonParentID(e); id != "" && packs[strings.ToLower(id)] {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func (q *Queue) DeleteWhere(category string, protocol config.Protocol, state storage.TorrentState, hashes []string, cleanup func(t *storage.Entry) error) error {
 	match := q.ListFilterFunc(category, protocol, state, hashes)
+	if match != nil {
+		// The seasons split out of a matched pack go with it (see Delete).
+		if seasons := q.splitSeasonRows(match); len(seasons) > 0 {
+			extra := make(map[string]bool, len(seasons))
+			for _, s := range seasons {
+				extra[strings.ToLower(s.InfoHash)] = true
+			}
+			rowMatch := match
+			match = func(e *storage.Entry) bool { return rowMatch(e) || extra[strings.ToLower(e.InfoHash)] }
+		}
+	}
 	going := match
 	if going == nil {
 		going = func(*storage.Entry) bool { return true }

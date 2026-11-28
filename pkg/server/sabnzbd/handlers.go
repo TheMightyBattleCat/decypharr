@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -164,6 +165,8 @@ func (s *SABnzbd) handleListQueue(w http.ResponseWriter, r *http.Request) {
 	}
 
 	entries := s.manager.Queue().ListFilter(category, config.ProtocolNZB, storage.EntryStateDownloading, nzoIDs, "added_on", false)
+	// The Arr knows only a multi-season pack's own row, not its seasons'.
+	entries = slices.DeleteFunc(entries, manager.IsSplitSeason)
 
 	queue := Queue{
 		Version: Version,
@@ -541,8 +544,10 @@ func (s *SABnzbd) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *SABnzbd) getHistory(ctx context.Context, limit int, nzoIDs []string) History {
 	cat := getCategory(ctx)
-	completed := s.manager.Queue().ListFilter(cat, config.ProtocolNZB, storage.EntryStatePausedUP, nzoIDs, "added_on", false)
-	failed := s.manager.Queue().ListFilter(cat, config.ProtocolNZB, storage.EntryStateError, nzoIDs, "added_on", false)
+	// A multi-season pack's seasons are left out: the Arr knows only the
+	// pack's row, whose folder holds every season's.
+	completed := slices.DeleteFunc(s.manager.Queue().ListFilter(cat, config.ProtocolNZB, storage.EntryStatePausedUP, nzoIDs, "added_on", false), manager.IsSplitSeason)
+	failed := slices.DeleteFunc(s.manager.Queue().ListFilter(cat, config.ProtocolNZB, storage.EntryStateError, nzoIDs, "added_on", false), manager.IsSplitSeason)
 	slots := make([]HistorySlot, 0, len(completed)+len(failed))
 	history := History{
 		Version: Version,

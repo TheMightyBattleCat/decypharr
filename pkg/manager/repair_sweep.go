@@ -3077,8 +3077,15 @@ func (r *Repair) RegrabImportGrab(ctx context.Context, entry *storage.Entry, fil
 	if entry == nil || entry.InfoHash == "" {
 		return errors.New("entry is required")
 	}
-	// The NZB's own ID: a season split out of a multi-season NZB has a
-	// generated InfoHash the Arr never saw (see entryNZBID).
+	// A season split out of a multi-season pack shares the pack's grab with
+	// its sibling seasons. Blocklisting that grab would throw away the
+	// seasons that pass: the pack fails (and the Arr blocklists it) only
+	// when every season fails (see Downloader.download).
+	if parent := SplitSeasonParentID(entry); parent != "" {
+		r.logger.Info().Str("entry", entry.Name).Str("file", fileName).Str("reason", reason).Str("pack", parent).
+			Msg("Import: season rejected; not blocklisting the pack, which fails only if every season fails")
+		return nil
+	}
 	nzbID := entryNZBID(entry)
 	if r.handlers != nil {
 		if !r.handlers.TryAcquire(nzbID, handlerRegrab) {

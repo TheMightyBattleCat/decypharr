@@ -4,6 +4,7 @@ import (
 	"crypto/md5"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -63,7 +64,10 @@ type SeasonInfo struct {
 	Name         string
 }
 
-// convertToMultiSeason converts a normal torrent to a multi-season torrents
+// convertToMultiSeason converts a normal torrent to a multi-season torrents.
+// Each season's download folder sits inside the pack's
+// (<category>/<pack>/<season>/), so the folder the Arr was told about for
+// the download it grabbed holds every episode; the Arrs scan subfolders.
 func convertToMultiSeason(torrent *storage.Entry, seasons []SeasonInfo) []*storage.Entry {
 	seasonResults := make([]*storage.Entry, 0, len(seasons))
 	for _, seasonInfo := range seasons {
@@ -92,7 +96,7 @@ func convertToMultiSeason(torrent *storage.Entry, seasons []SeasonInfo) []*stora
 			Bytes:            size,
 			Magnet:           torrent.Magnet,
 			Category:         torrent.Category,
-			SavePath:         torrent.SavePath,
+			SavePath:         torrent.DownloadPath(),
 			Status:           debridTypes.TorrentStatusDownloading,
 			ActiveProvider:   torrent.ActiveProvider,
 			Action:           torrent.Action,
@@ -246,4 +250,43 @@ func generateSeasonHash(originalHash string, seasonNumber int) string {
 	source := fmt.Sprintf("%s-%d", originalHash, seasonNumber)
 	hash := md5.Sum([]byte(source))
 	return fmt.Sprintf("%x", hash)
+}
+
+// SplitSeasonParentID returns the InfoHash of the multi-season pack e was
+// split from, or "" when e is not a season split. A season's InfoHash is
+// generateSeasonHash(pack ID, season number) and its files carry the pack's
+// ID. The Arr only ever saw the pack's ID.
+func SplitSeasonParentID(e *storage.Entry) string {
+	if e == nil {
+		return ""
+	}
+	parent := entryNZBID(e)
+	if parent == "" || parent == e.InfoHash {
+		return ""
+	}
+	for n := 1; n < 100; n++ {
+		if generateSeasonHash(parent, n) == e.InfoHash {
+			return parent
+		}
+	}
+	return ""
+}
+
+// IsSplitSeason reports whether e is a season split out of a multi-season
+// pack. The SABnzbd and qBittorrent APIs leave such rows out: the Arr knows
+// only the pack's row.
+func IsSplitSeason(e *storage.Entry) bool {
+	return SplitSeasonParentID(e) != ""
+}
+
+// entryCategoryFolder is the category folder e's download folder sits in:
+// its SavePath, or for a season nested in its pack's folder
+// (<category>/<pack>/<season>) the folder above. A season split before
+// seasons were nested has the category folder as its SavePath.
+func entryCategoryFolder(e *storage.Entry) string {
+	save := filepath.Clean(e.SavePath)
+	if filepath.Base(save) != e.Category && IsSplitSeason(e) {
+		return filepath.Dir(save)
+	}
+	return save
 }
