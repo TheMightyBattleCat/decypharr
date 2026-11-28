@@ -2,7 +2,8 @@
 
 > **Patched copy kept in the decypharr repository.** This is
 > `github.com/sirrobot01/appendstore` **v0.6.0**, used through a `replace` in
-> decypharr's `go.mod`, with one change in `log.go` (`appendLog.Append`):
+> decypharr's `go.mod`, with two changes. The first is in `log.go`
+> (`appendLog.Append`):
 >
 > - When `WriteAt` fails part way (full disk, file size limit), the partial
 >   record is cut off with `Truncate(recordStart)`. Upstream only leaves its
@@ -12,8 +13,16 @@
 > - If that truncate fails too, the log refuses every later append until it
 >   is reopened (`appendLog.broken`).
 >
-> Test: `partial_append_test.go`. The change is meant to be offered upstream;
-> drop this copy and the `replace` once a release carries it.
+> Test: `partial_append_test.go`.
+>
+> The second is in `index.go` (`index.KeysSortedByOffset`): `ForEach` calls
+> it under the read lock, and upstream rebuilds the shared sorted-key cache
+> in place, so two listings at once race on it (a listing misses a key, or a
+> torn key crashes `Get`). A mutex now guards the cache for the whole rebuild
+> and copy. Test: `foreach_race_test.go` (run with `-race`).
+>
+> Both changes are meant to be offered upstream; drop this copy and the
+> `replace` once a release carries them.
 
 `appendstore` is a small, embeddable append-only key/value store for Go. It
 provides crash recovery, checksummed records, optional in-memory secondary
