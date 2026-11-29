@@ -443,12 +443,14 @@ func isIdleExpired(lastUsed time.Time, now time.Time) bool {
 // and on retryable errors, retries with exponential backoff before excluding the provider.
 // Uses avast/retry-go for retry handling.
 //
-// A not-found result means every provider answered not-found (directly, or by
-// sharing a backbone with one that did), or failed with something other than
-// a timeout. A provider that only timed out has not answered, so when one
-// remains, its timeout is returned instead of the not-found: callers pad and
-// queue PAR2 repair on a not-found, and an article one slow provider still
-// holds is not missing.
+// A not-found result means some provider answered not-found. A provider that
+// only timed out has not answered, so when one remains, its timeout is
+// returned instead of the not-found: callers pad and queue PAR2 repair on a
+// not-found, and an article one slow provider still holds is not missing.
+// A not-found or corrupt copy settled on while another provider gave no
+// answer (never asked, refused the command, hung up or answered busy) is
+// marked partial (PartialNotFoundError), unless a provider on its backbone
+// answered for it.
 func (c *Client) ExecuteWithFailover(ctx context.Context, fn func(conn *Connection) error) error {
 	_, err := c.executeWithFailover(ctx, providerExclusions{}, fn)
 	return err
@@ -507,6 +509,12 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 	// 502, 480, 451, 500/501): no answer about the article, so a 430 from
 	// another provider is not one every provider gave.
 	var refused []config.UsenetProvider
+	// noAnswer holds the providers whose last outcome for this article was
+	// a connection error (a hang-up, or a reply out of step such as a 500
+	// to STAT/BODY) or a server-busy reply (400, 503): host-excluded like a
+	// timeout, but no answer about the article either. A 430 or a corrupt
+	// copy from the same host later is one, and takes it out again.
+	var noAnswer map[string]struct{}
 	noteOutcome := func(provider config.UsenetProvider, err error) {
 		var nntpErr *Error
 		if !errors.As(err, &nntpErr) {
@@ -524,6 +532,35 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 		default:
 			delete(unanswered, provider.Host)
 		}
+		switch {
+		case nntpErr.Type == ErrorTypeConnection || nntpErr.Type == ErrorTypeServerBusy:
+			if noAnswer == nil {
+				noAnswer = make(map[string]struct{})
+			}
+			noAnswer[provider.Host] = struct{}{}
+		case nntpErr.Type == ErrorTypeArticleNotFound || IsCorruptArticleError(err):
+			delete(noAnswer, provider.Host)
+		}
+	}
+	// unaskedHosts lists, in provider order, the providers that gave no
+	// answer about the article: never asked (not in exclusions: its dial
+	// or checkout failed, it sat in its dial cooldown, or it was outside
+	// the serving tier), or asked but refused the command, failed on the
+	// connection or answered busy - each unless a provider on its backbone
+	// gave the answer.
+	unaskedHosts := func() []string {
+		var unasked []string
+		for _, p := range c.providers {
+			gaveNone := !exclusions.excludes(p)
+			if !gaveNone && !exclusions.excludesBackbone(p) {
+				_, silent := noAnswer[p.Host]
+				gaveNone = silent || slices.ContainsFunc(refused, func(r config.UsenetProvider) bool { return r.Host == p.Host })
+			}
+			if gaveNone && !slices.Contains(unasked, p.Host) {
+				unasked = append(unasked, p.Host)
+			}
+		}
+		return unasked
 	}
 
 	for providerAttempts := 0; providerAttempts < len(c.providers); providerAttempts++ {
@@ -739,35 +776,30 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 				Msg("Article not found on the providers that answered; one only timed out, so not treating it as missing")
 			return "", withOutcomes(terr, outcomes)
 		}
-		if IsCorruptArticleError(lastErr) {
-			return "", withOutcomes(lastErr, outcomes) // corrupt everywhere else: keep the decode error, as before
-		}
 		// Every provider that answered is in exclusions now: a 430 or a
 		// corrupt copy excludes its backbone (or host), a timeout,
 		// connection error or busy reply its host, and the caller's own
-		// exceptions were there from the start. One that is not was never
-		// asked: its dial failed, it sat in its dial cooldown, or it was
-		// outside the serving tier. One that refused the command is
-		// excluded but gave no answer either, unless a provider on its
-		// backbone gave the 430. The 430 stays a 430 (playback pads on
-		// it), marked partial so a verdict against the release can tell.
-		var unasked []string
-		for _, p := range c.providers {
-			if !exclusions.excludes(p) {
-				unasked = append(unasked, p.Host)
-			}
-		}
-		for _, p := range refused {
-			if !exclusions.excludesBackbone(p) && !slices.Contains(unasked, p.Host) {
-				unasked = append(unasked, p.Host)
-			}
+		// exceptions were there from the start. The ones unaskedHosts
+		// names gave no answer (never asked, refused, hung up or busy). A
+		// 430 or a corrupt copy stays what it is (playback pads on both),
+		// marked partial when some provider gave no answer, so a verdict
+		// against the release can tell.
+		unasked := unaskedHosts()
+		settled := notFound
+		if IsCorruptArticleError(lastErr) {
+			settled = lastErr // corrupt everywhere else: keep the decode error, as before
 		}
 		if len(unasked) > 0 {
-			return "", &PartialNotFoundError{Err: withOutcomes(notFound, outcomes), Unasked: unasked}
+			return "", &PartialNotFoundError{Err: withOutcomes(settled, outcomes), Unasked: unasked}
 		}
-		return "", withOutcomes(notFound, outcomes)
+		return "", withOutcomes(settled, outcomes)
 	}
 	if lastErr != nil {
+		if IsCorruptArticleError(lastErr) {
+			if unasked := unaskedHosts(); len(unasked) > 0 {
+				return "", &PartialNotFoundError{Err: withOutcomes(lastErr, outcomes), Unasked: unasked}
+			}
+		}
 		return "", withOutcomes(lastErr, outcomes)
 	}
 	return "", errors.New("all providers failed")

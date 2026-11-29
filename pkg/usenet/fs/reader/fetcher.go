@@ -293,19 +293,19 @@ func (sf *SegmentFetcher) Fetch(ctx context.Context, segIdx int) error {
 	return verificationReadError(ctx, segIdx, sf.fetch(ctx, segIdx))
 }
 
-// verificationReadError turns a partial not-found (some provider never
-// answered for the article) into a plain read failure for a verification
-// read, which must not take it for a dead segment: the provider that was
-// down, cooling down or over its quota may hold the article. However the
-// read got it - a fresh fetch, a slot another read left Failed, or a shared
-// in-flight fetch - the 430 is not passed on, so nothing above reads it as
-// missing, and fetchWithRetry asks the providers again. The slot itself
-// keeps the 430, so a playback read still pads it.
+// verificationReadError turns a partial not-found or corrupt copy (some
+// provider gave no answer for the article) into a plain read failure for a
+// verification read, which must not take it for a dead segment: the
+// provider that was down, cooling down, over its quota or busy may hold the
+// article. However the read got it - a fresh fetch, a slot another read
+// left Failed, or a shared in-flight fetch - the 430 is not passed on, so
+// nothing above reads it as missing, and fetchWithRetry asks the providers
+// again. The slot itself keeps the error, so a playback read still pads it.
 func verificationReadError(ctx context.Context, segIdx int, err error) error {
 	if err == nil || !paddingDisabled(ctx) || !nntp.IsPartialNotFound(err) {
 		return err
 	}
-	return fmt.Errorf("segment %d: article not found on the providers that answered, but %s gave no answer: %v",
+	return fmt.Errorf("segment %d: no provider that answered served the article, but %s gave no answer: %v",
 		segIdx, strings.Join(nntp.UnaskedProviders(err), ", "), err)
 }
 
