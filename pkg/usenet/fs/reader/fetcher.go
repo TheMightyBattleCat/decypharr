@@ -290,23 +290,85 @@ func NewSegmentFetcher(
 // Fetch downloads a segment synchronously, with deduplication.
 // Multiple goroutines calling Fetch for the same segment will share the download.
 func (sf *SegmentFetcher) Fetch(ctx context.Context, segIdx int) error {
-	return verificationReadError(ctx, segIdx, sf.fetch(ctx, segIdx))
-}
-
-// verificationReadError turns a partial not-found or corrupt copy (some
-// provider gave no answer for the article) into a plain read failure for a
-// verification read, which must not take it for a dead segment: the
-// provider that was down, cooling down, over its quota or busy may hold the
-// article. However the read got it - a fresh fetch, a slot another read
-// left Failed, or a shared in-flight fetch - the 430 is not passed on, so
-// nothing above reads it as missing, and fetchWithRetry asks the providers
-// again. The slot itself keeps the error, so a playback read still pads it.
-func verificationReadError(ctx context.Context, segIdx int, err error) error {
-	if err == nil || !paddingDisabled(ctx) || !nntp.IsPartialNotFound(err) {
+	err := sf.fetch(ctx, segIdx)
+	if sf.padsThisReadOnly(ctx, err) {
 		return err
 	}
-	return fmt.Errorf("segment %d: no provider that answered served the article, but %s gave no answer: %v",
-		segIdx, strings.Join(nntp.UnaskedProviders(err), ", "), err)
+	return noAnswerReadError(segIdx, err)
+}
+
+// noAnswerError is a partial not-found or corrupt copy (some provider gave
+// no answer for the article) as every read but a client's own unbuffered
+// playback gets it. It unwraps to neither the 430 nor the decode error and
+// says a retry can help, so nothing above takes it for a dead segment or a
+// permanent failure: not a verification read's checker, not the DFS
+// downloaders' breaker and re-grab escalation, not a pre-cache burst. The
+// provider that was down, cooling down, over its quota or busy may hold
+// the article.
+type noAnswerError struct{ msg string }
+
+func (e *noAnswerError) Error() string     { return e.msg }
+func (e *noAnswerError) IsRetryable() bool { return true }
+
+// noAnswerReadError turns a partial not-found or corrupt copy into a
+// noAnswerError. However the read got it - a fresh fetch, a slot another
+// read left Failed, or a shared in-flight fetch - the 430 is not passed on,
+// and fetchWithRetry asks the providers again.
+func noAnswerReadError(segIdx int, err error) error {
+	if err == nil || !nntp.IsPartialNotFound(err) {
+		return err
+	}
+	return &noAnswerError{msg: fmt.Sprintf("segment %d: no provider that answered served the article, but %s gave no answer: %v",
+		segIdx, strings.Join(nntp.UnaskedProviders(err), ", "), err)}
+}
+
+// padsThisReadOnly reports whether err is a partial not-found or corrupt
+// copy that this read gets zero-filled in its own buffer (readFromCache)
+// while nothing is recorded or stored: the next read asks the providers
+// again. Only a client's unbuffered playback read (WebDAV) gets it, so the
+// player keeps going; a buffered one (the DFS downloaders, whose bytes go
+// into the durable cache) gets a noAnswerError and retries, and so does
+// every background read. Never for an entry under a sweep probe, nor with
+// playback padding switched off.
+func (sf *SegmentFetcher) padsThisReadOnly(ctx context.Context, err error) bool {
+	if err == nil || !nntp.IsPartialNotFound(err) || !articleUnservable(err) {
+		return false
+	}
+	ov := sf.config.Overlay
+	return ov != nil && !sf.config.PaddingOff &&
+		isPlaybackRead(ctx) && !bufferedPlayback(ctx) && !burstNoFill(ctx) && !copyOut(ctx) &&
+		!ov.IsSweepActive()
+}
+
+// readPads is the set of segments a read zero-fills in its own buffer (see
+// padsThisReadOnly). Safe for EnsureSegmentsConcurrent's workers; a nil set
+// takes nothing.
+type readPads struct {
+	mu   sync.Mutex
+	segs map[int]struct{}
+}
+
+func (r *readPads) add(segIdx int) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.segs == nil {
+		r.segs = make(map[int]struct{})
+	}
+	r.segs[segIdx] = struct{}{}
+	return true
+}
+
+func (r *readPads) has(segIdx int) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.segs[segIdx]
+	return ok
 }
 
 func (sf *SegmentFetcher) fetch(ctx context.Context, segIdx int) error {
@@ -332,6 +394,12 @@ retry:
 				continue // another reader took the slot meanwhile
 			}
 			if err := sf.cache.GetError(segIdx); err != nil {
+				if nntp.IsPartialNotFound(err) {
+					// Some provider gave no answer for it: that is no
+					// result to keep, so this read asks them again.
+					sf.cache.ResetFailed(segIdx)
+					continue
+				}
 				return err
 			}
 			// Failed with no recorded cause is not a result: fetch again
@@ -608,6 +676,27 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 					Int("segment", segIdx).
 					Strs("unasked", nntp.UnaskedProviders(err)).
 					Msg("segment not padded: entry under sweep probe")
+			} else if nntp.IsPartialNotFound(err) {
+				// Some provider gave no answer (down, busy, hung up,
+				// cooling down): it may hold the article. A PAR2 patch is
+				// the segment's real bytes and is served; otherwise nothing
+				// is decided - no dead record, no repair, no pad in the
+				// slot - and the slot is left Failed so the next read asks
+				// the providers again. A client's own playback read pads in
+				// its buffer only (padsThisReadOnly, readFromCache).
+				if patch, ok := sf.config.Overlay.PatchBytes(sf.config.OverlayFile, segIdx); ok &&
+					sf.putOverlayPatch(segIdx, patch, nntp.DescribeOutcomes(nntp.FailoverOutcomes(err))) {
+					sf.clearDownloadTimeout(segIdx)
+					sf.stats.Downloads.Add(1)
+					return nil
+				}
+				sf.logger.Debug().
+					Str("component", "fetcher").
+					Str("entry", sf.config.Overlay.NzbID()).
+					Str("file", sf.config.OverlayFile).
+					Int("segment", segIdx).
+					Strs("unasked", nntp.UnaskedProviders(err)).
+					Msg("segment not recorded: a provider gave no answer")
 			} else if sf.handleConfirmedMissing(ctx, segIdx, messageID, nntp.DescribeOutcomes(nntp.FailoverOutcomes(err))) {
 				// The slot now holds patch/pad bytes and is OnDisk, so the
 				// streak that may have brought us here is spent.
@@ -774,7 +863,9 @@ func (sf *SegmentFetcher) recoverFailedForPlayback(ctx context.Context, segIdx i
 		return false
 	}
 	cached := sf.cache.GetError(segIdx)
-	if cached == nil || !articleUnservable(cached) {
+	// A partial answer is not an established absence: the provider that
+	// gave none may hold it, so fetch asks again instead.
+	if cached == nil || !articleUnservable(cached) || nntp.IsPartialNotFound(cached) {
 		return false
 	}
 	seg := sf.cache.GetSegment(segIdx)
@@ -971,6 +1062,12 @@ func (sf *SegmentFetcher) prefetchOne(segIdx int) {
 // usually just confirms cache presence. fetchWithRetry keeps a single
 // transient segment failure from tearing down the whole stream.
 func (sf *SegmentFetcher) EnsureSegments(ctx context.Context, startSeg, endSeg int) error {
+	return sf.ensureSegments(ctx, startSeg, endSeg, nil)
+}
+
+// ensureSegments is EnsureSegments; a segment this read zero-fills in its
+// own buffer (padsThisReadOnly) goes into pads instead of failing the read.
+func (sf *SegmentFetcher) ensureSegments(ctx context.Context, startSeg, endSeg int, pads *readPads) error {
 	for i := startSeg; i <= endSeg; i++ {
 		state := sf.cache.GetState(i)
 		if state == StateOnDisk {
@@ -981,6 +1078,9 @@ func (sf *SegmentFetcher) EnsureSegments(ctx context.Context, startSeg, endSeg i
 			continue
 		}
 		if err := sf.fetchWithRetry(ctx, i); err != nil {
+			if sf.padsThisReadOnly(ctx, err) && pads.add(i) {
+				continue
+			}
 			return err
 		}
 	}
@@ -1003,6 +1103,12 @@ func (sf *SegmentFetcher) EnsureSegments(ctx context.Context, startSeg, endSeg i
 // error or the caller's ctx error - is returned, and the rest of the
 // window is still probed.
 func (sf *SegmentFetcher) EnsureSegmentsConcurrent(ctx context.Context, startSeg, endSeg int) error {
+	return sf.ensureSegmentsConcurrent(ctx, startSeg, endSeg, nil)
+}
+
+// ensureSegmentsConcurrent is EnsureSegmentsConcurrent with ensureSegments'
+// pads.
+func (sf *SegmentFetcher) ensureSegmentsConcurrent(ctx context.Context, startSeg, endSeg int, pads *readPads) error {
 	var needed []int
 	// padErr is a cached slot this read may not use (another read's pad):
 	// a dead segment already known, returned ahead of any fetch error once
@@ -1058,7 +1164,11 @@ func (sf *SegmentFetcher) EnsureSegmentsConcurrent(ctx context.Context, startSeg
 					record(err)
 					return
 				}
-				record(sf.fetchWithRetry(ctx, idx))
+				err := sf.fetchWithRetry(ctx, idx)
+				if sf.padsThisReadOnly(ctx, err) && pads.add(idx) {
+					continue
+				}
+				record(err)
 			}
 		}()
 	}
@@ -1101,8 +1211,10 @@ func (sf *SegmentFetcher) fetchWithRetry(ctx context.Context, segIdx int) error 
 		}
 		lastErr = err
 
-		// Don't retry permanent errors or cancellations.
-		if nntp.IsArticleNotFoundError(err) || ctx.Err() != nil || sf.ctx.Err() != nil {
+		// Don't retry permanent errors or cancellations, nor a partial
+		// answer this read pads in its buffer (a corrupt one is no 430):
+		// the next read asks the providers again.
+		if nntp.IsArticleNotFoundError(err) || sf.padsThisReadOnly(ctx, err) || ctx.Err() != nil || sf.ctx.Err() != nil {
 			return err
 		}
 	}
