@@ -77,7 +77,8 @@ func TestRetryNZBParseOnlyRetriesErrorsThatMayPass(t *testing.T) {
 }
 
 // A 430 failover settled on while a provider was never asked is the
-// parser's "could not check": parsed again, not failed as a dead release.
+// parser's "could not check": parsed again, not failed as a dead release,
+// and not counted as a parse attempt.
 func TestRetryNZBParseRetriesAPartialNotFound(t *testing.T) {
 	stubNZBProviders(t, providersReady)
 	m := &Manager{logger: zerolog.Nop()}
@@ -93,8 +94,8 @@ func TestRetryNZBParseRetriesAPartialNotFound(t *testing.T) {
 	if !m.retryNZBParse(t.Context(), job, err) {
 		t.Fatalf("retryNZBParse(%v) = false, want another parse", err)
 	}
-	if job.ParseAttempts != 1 {
-		t.Fatalf("ParseAttempts = %d, want 1", job.ParseAttempts)
+	if job.ParseAttempts != 0 || job.ProviderWaits != 1 {
+		t.Fatalf("ParseAttempts=%d ProviderWaits=%d, want 0 and 1", job.ParseAttempts, job.ProviderWaits)
 	}
 }
 
