@@ -42,6 +42,7 @@ import (
 	"os"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1305,22 +1306,36 @@ func (p *Par2Repair) par2RecoveryCapacity(nzbID string) int {
 }
 
 // par2RecoveryEstimateUnknown reports whether par2PostedRecoverySlices'
-// count says nothing: two or more recovery volumes whose slice counts come
+// count says nothing about the recovery volumes whose slice counts come
 // from their sizes (an obfuscated posting's, unnamedVolumeSlices > 0, under
-// par2UnnamedVolumeFloor too; or numbered ones, see censusNumberedVolumes)
-// share one size. The estimate counts in steps of the smallest size
-// difference, so equal-size volumes (par2cmdline -u/-n, most posters) are
-// one step and one slice each - a 4.6 MB volume of 16 KiB slices holds 280 -
-// and the checks before a pass refused, or re-grabbed, a posting with plenty
-// of recovery. Only a parsed index (its slice size) can count them; see
-// recountSizedVolumes. Named volumes ("+count", "-end") are exact and never
-// make it unknown; equal-size index files (a season pack's, under twice the
-// smallest) are not volumes.
+// par2UnnamedVolumeFloor too; or numbered ones, see censusNumberedVolumes):
+//   - two or more of them share one size (see sizesRepeat). The estimate
+//     counts in steps of the smallest size difference, so equal-size
+//     volumes (par2cmdline -u/-n, most posters) are one step and one slice
+//     each - a 4.6 MB volume of 16 KiB slices holds 280;
+//   - there is only one of them: its own size is the step, one slice;
+//   - an obfuscated posting of two or more files has no file twice the
+//     smallest, as when the record lacks the index file: no step, 0 slices.
+//
+// In each case the checks before a pass refused, or re-grabbed, a posting
+// with plenty of recovery. Only a parsed index (its slice size) can count
+// them; see recountSizedVolumes. Named volumes ("+count", "-end") are exact
+// and never make it unknown; equal-size index files (a season pack's, under
+// twice the smallest) are not volumes.
 func par2RecoveryEstimateUnknown(files []storage.Par2FileRef) bool {
 	vols, _ := censusNamedPar2Volumes(files)
 	var sizes []int64
 	if len(vols) == 0 {
 		base, step := unnamedRecoveryGeometry(files)
+		if step == 0 {
+			n := 0
+			for _, f := range files {
+				if f.Size > 0 {
+					n++
+				}
+			}
+			return n >= 2
+		}
 		for _, f := range files {
 			if unnamedVolumeSlices(f.Size, base, step) > 0 {
 				sizes = append(sizes, f.Size)
@@ -1333,17 +1348,27 @@ func par2RecoveryEstimateUnknown(files []storage.Par2FileRef) bool {
 			}
 		}
 	}
-	return sizesRepeat(sizes)
+	return len(sizes) == 1 || sizesRepeat(sizes)
 }
 
-// sizesRepeat reports whether any two of sizes are equal.
+// par2EstimatedSizeSlack is how far apart, in percent of the larger, two
+// PAR2 file sizes may be and still count as one size. A record rarely holds
+// a PAR2 file's real size: the parser estimates it from the article size
+// and the last article's wire bytes (par2SegmentRefsFromPostingSize), which
+// depend on how many bytes yEnc escaped, so equal-size volumes are stored
+// tens of bytes apart. The steps of a doubling set are 30-100%.
+const par2EstimatedSizeSlack = 1
+
+// sizesRepeat reports whether any two of sizes are one size: under
+// par2EstimatedSizeSlack percent of the larger apart.
 func sizesRepeat(sizes []int64) bool {
-	seen := make(map[int64]bool, len(sizes))
-	for _, n := range sizes {
-		if seen[n] {
+	sorted := slices.Clone(sizes)
+	slices.Sort(sorted)
+	for i := 1; i < len(sorted); i++ {
+		lo, hi := sorted[i-1], sorted[i]
+		if (hi-lo)*100 < hi*par2EstimatedSizeSlack {
 			return true
 		}
-		seen[n] = true
 	}
 	return false
 }
@@ -4744,7 +4769,8 @@ func censusUnnamedVolumes(indexFiles []storage.Par2FileRef) ([]par2Volume, []sto
 // repeats the index's metadata at least once, so the new count is at least
 // the real one, as the census's is meant to be; a count is only ever
 // raised. vols is copied before a change. Named volumes are untouched;
-// numbered ones only when censusNumberedVolumes marked them sized.
+// numbered ones only when censusNumberedVolumes marked them sized (equal
+// sizes, or a lone volume).
 func recountSizedVolumes(vols []par2Volume, files []storage.Par2FileRef, sliceSize int64) []par2Volume {
 	if sliceSize <= 0 {
 		return vols
@@ -4832,12 +4858,14 @@ func censusNamedPar2Volumes(files []storage.Par2FileRef) (vols []par2Volume, ind
 // and the solve gates on the slices actually parsed (topUpParsedRecovery). A
 // numbered file no larger than the smallest stays an index file.
 //
-// When two of the volumes share a size (par2cmdline -u/-n), the smallest
-// step is a whole volume, not a slice, and every count is one per step:
-// all of the set's volumes are marked sized, so recountSizedVolumes counts
-// them from the parsed slice size, and the checks before a pass take the
-// estimate as unknown (par2RecoveryEstimateUnknown). A doubling set (North
-// Glen's) keeps its counts.
+// When two of the volumes share a size (par2cmdline -u/-n; see sizesRepeat
+// for the slack an estimated size needs), the smallest step is a whole
+// volume, not a slice, and every count is one per step; a lone volume is
+// its own step, one slice. Then all of the set's volumes are marked sized,
+// so recountSizedVolumes counts them from the parsed slice size, and the
+// checks before a pass take the estimate as unknown
+// (par2RecoveryEstimateUnknown). A doubling set (North Glen's) keeps its
+// counts.
 func censusNumberedVolumes(vols []par2Volume, indexFiles []storage.Par2FileRef) ([]par2Volume, []storage.Par2FileRef) {
 	base := int64(-1)
 	var numbered []storage.Par2FileRef
@@ -4876,7 +4904,7 @@ func censusNumberedVolumes(vols []par2Volume, indexFiles []storage.Par2FileRef) 
 		volSizes = append(volSizes, f.Size)
 		vols = append(vols, par2Volume{ref: f, count: uint32(n)})
 	}
-	if sizesRepeat(volSizes) {
+	if len(volSizes) == 1 || sizesRepeat(volSizes) {
 		for i := first; i < len(vols); i++ {
 			vols[i].sized = true
 		}
