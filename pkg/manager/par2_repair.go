@@ -304,6 +304,12 @@ type Par2Repair struct {
 	// -> when it was last logged.
 	refusalLogged sync.Map
 
+	// precacheOnly holds the nzbIDs whose URGENT request came from a
+	// next-episode pre-cache burst alone (see enqueueUrgentFrom): their terminal
+	// re-grab does not wait on repair_on_playback_failure. Any other urgent
+	// request for the entry, and the end of its pass, clears the mark.
+	precacheOnly sync.Map
+
 	// BATCH lane: unchanged from the original single-lane worker.
 	mu     sync.Mutex
 	queued map[string]struct{}
@@ -605,6 +611,7 @@ func (p *Par2Repair) CancelEntry(nzbID string) {
 		delete(p.urgentSet, nzbID)
 	}
 	p.urgentMu.Unlock()
+	p.precacheOnly.Delete(nzbID)
 	// A running pass releases its own claim as it ends; a queued request's
 	// claim has no pass to release it.
 	if (queued || batchDropped) && !running && p.repair != nil && p.repair.handlers != nil {
@@ -808,7 +815,8 @@ func par2DeferredSetsSuccess(err error, tally *par2PassTally) int {
 //     original (non-configurable) behavior.
 //
 // The threshold does not apply while someone is streaming the release (see
-// autoEnqueueAllowed).
+// autoEnqueueAllowed). A release with no usable PAR2 data (par2Usable) is
+// never queued, in any mode.
 func (p *Par2Repair) AutoEnqueue(nzbID string, deadSegments int) {
 	if p == nil || nzbID == "" {
 		return
@@ -842,6 +850,21 @@ func (p *Par2Repair) AutoEnqueue(nzbID string, deadSegments int) {
 	// this: they don't route through AutoEnqueue.
 	if p.manager.usenet != nil && p.manager.usenet.OverlayIsEntrySweepActive(nzbID) {
 		p.logger.Debug().Str("entry", nzbID).Msg("par2 auto-enqueue deferred: sweep active")
+		return
+	}
+
+	// A release with no usable PAR2 data (posted without PAR2 files, say)
+	// gets no pass: it would end "no PAR2 data available", a terminal
+	// verdict, and on this lane an immediate re-grab of a file the pad
+	// already covers. Its pads stay; the sweep, or the playback-failure
+	// setting when it is on, decides about a re-grab.
+	if usable, reason := p.par2Usable(nzbID); !usable {
+		key, now := nzbID+":no-par2", time.Now()
+		if last, ok := p.refusalLogged.Load(key); !ok || now.Sub(last.(time.Time)) >= par2RefusalLogInterval {
+			p.refusalLogged.Store(key, now)
+			p.logger.Info().Str("entry", nzbID).Int("dead_segments", deadSegments).Str("reason", reason).
+				Msg("par2 repair not queued: no usable PAR2 data for this release; left padded")
+		}
 		return
 	}
 
@@ -1617,10 +1640,21 @@ const (
 )
 
 // enqueueUrgent is EnqueueUrgent, reporting what happened to the request.
+// The request counts as playback's: see enqueueUrgentFrom.
 func (p *Par2Repair) enqueueUrgent(nzbID string, proximity time.Duration) urgentEnqueueResult {
+	return p.enqueueUrgentFrom(nzbID, proximity, RepairSourcePlayback)
+}
+
+// enqueueUrgentFrom is enqueueUrgent for a request from source. A pass that
+// only a pre-cache burst asked for is marked precacheOnly, so its terminal
+// re-grab follows the pre-cache policy; any other request for the entry
+// (a viewer's pad, the read-ahead, a follow-up) clears the mark, and with it
+// the pass waits on repair_on_playback_failure (see regrabOnTerminal).
+func (p *Par2Repair) enqueueUrgentFrom(nzbID string, proximity time.Duration, source RepairSource) urgentEnqueueResult {
 	if p == nil || nzbID == "" {
 		return urgentRefusedGate
 	}
+	precache := source == RepairSourcePrecache
 	if proximity < 0 {
 		proximity = 0
 	}
@@ -1639,6 +1673,9 @@ func (p *Par2Repair) enqueueUrgent(nzbID string, proximity time.Duration) urgent
 	// told instead, and re-checks the recorded damage when it ends. One
 	// line per pass says so.
 	if merged, first, name := p.mergeIntoRunningUrgent(nzbID, proximity); merged {
+		if !precache {
+			p.precacheOnly.Delete(nzbID)
+		}
 		if first {
 			p.logger.Info().Str("entry", name).Str("nzb_id", nzbID).
 				Msg("par2 repair: more damage reported while a pass is running; it will be re-checked when the pass ends")
@@ -1667,8 +1704,16 @@ func (p *Par2Repair) enqueueUrgent(nzbID string, proximity time.Duration) urgent
 			item.proximity = proximity
 			heap.Fix(&p.urgentHeap, item.index)
 		}
+		if !precache {
+			p.precacheOnly.Delete(nzbID)
+		}
 		p.urgentMu.Unlock()
 		return urgentQueued
+	}
+	if precache {
+		p.precacheOnly.Store(nzbID, struct{}{})
+	} else {
+		p.precacheOnly.Delete(nzbID)
 	}
 	p.urgentSeq++
 	item := &urgentJob{nzbID: nzbID, proximity: proximity, seq: p.urgentSeq}
@@ -1906,6 +1951,11 @@ func (p *Par2Repair) runPass(nzbID string, lane repairLane, fromSweep bool) {
 	// take.
 	defer func() {
 		merged, proximity, name := p.releaseRunNamed(nzbID, job)
+		if lane == laneUrgent {
+			// The pass that read the mark has ended; a follow-up queued
+			// below counts as playback's.
+			p.precacheOnly.Delete(nzbID)
+		}
 		if job.deleted.Load() {
 			// The entry is gone: nothing is left to follow up.
 			return
@@ -2135,7 +2185,9 @@ func (p *Par2Repair) runPass(nzbID string, lane repairLane, fromSweep bool) {
 		// estimate) needs this file usable soon, so a release the sweep
 		// won't reconsider until its next off-peak pass would otherwise sit
 		// broken in the Arr for hours. This is purely additive - it never
-		// replaces the sweep backstop above, only races ahead of it.
+		// replaces the sweep backstop above, only races ahead of it. It
+		// follows the repair settings: for a pass playback asked for, only
+		// with repair_on_playback_failure on (see regrabOnTerminal).
 		if class.terminal {
 			terminal = true
 			// Articles confirmed missing on every provider: the posting is
@@ -2358,8 +2410,16 @@ func (p *Par2Repair) pendingAfterPass(nzbID, entryName string, prePass map[strin
 // blocklist + re-search, instead of leaving the file broken until the
 // sweep's own cadence-driven routeAutoRepair gets to it (see runJob's
 // terminal-handling comment above). Purely best-effort - any skip or
-// failure here just means the sweep backstop still applies, so nothing is
-// escalated above Debug.
+// failure here just means the sweep backstop still applies, so a failed
+// re-grab is logged at Debug; a skip the settings ask for is logged once at
+// Info.
+//
+// It obeys the settings every automatic re-grab does: nothing unless the
+// repair service and auto_repair are on. A pass a viewer's playback asked
+// for also needs repair_on_playback_failure, the opt-in for a delete and
+// re-search from playback: with it off, nothing found while playing deletes
+// or re-grabs a file, PAR2 release or not, and the sweep decides. Only a pass
+// a pre-cache burst alone asked for (precacheOnly) skips that setting.
 //
 // Goes through repairPlaybackFileNow, not RegrabImportGrab: on this path the
 // file is already imported into the Arr, so a bare blocklist + re-search
@@ -2374,6 +2434,17 @@ func (p *Par2Repair) pendingAfterPass(nzbID, entryName string, prePass map[strin
 // what is really one.
 func (p *Par2Repair) regrabOnTerminal(entry *storage.Entry, entryName string, pending map[string][]overlay.DeadSegment) {
 	if p.repair == nil || entry == nil {
+		return
+	}
+	cfg := config.Get().Repair
+	if !cfg.Enabled || !cfg.AutoRepair {
+		p.logger.Info().Str("entry", entryName).Bool("repair_enabled", cfg.Enabled).Bool("auto_repair", cfg.AutoRepair).
+			Msg("par2 repair: terminal verdict on urgent lane; no immediate re-grab, automatic repair is off")
+		return
+	}
+	if _, precache := p.precacheOnly.Load(entry.InfoHash); !precache && !cfg.RepairOnPlaybackFailure {
+		p.logger.Info().Str("entry", entryName).
+			Msg("par2 repair: terminal verdict on urgent lane; no immediate re-grab, repair on playback failure is off (the sweep decides)")
 		return
 	}
 

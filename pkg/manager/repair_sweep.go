@@ -2783,7 +2783,7 @@ func (r *Repair) handleAutoDamage(ctx context.Context, source RepairSource, entr
 		// or the gate held it back.
 		reason := ""
 		if r.manager.par2Repair != nil {
-			switch r.manager.par2Repair.enqueueUrgent(nzbID, proximity) {
+			switch r.manager.par2Repair.enqueueUrgentFrom(nzbID, proximity, source) {
 			case urgentQueued:
 				reason = "PAR2 pass queued"
 			case urgentMerged:
