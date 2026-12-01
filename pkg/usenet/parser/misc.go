@@ -2,12 +2,16 @@ package parser
 
 import (
 	"fmt"
+	"hash/crc32"
 	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/text/encoding/charmap"
 
 	"github.com/Tensai75/nzbparser"
 	"github.com/sirrobot01/decypharr/internal/utils"
@@ -416,11 +420,7 @@ func buildExtractedArchiveFiles(
 		if info.InternalPath == "" {
 			info.InternalPath = NormalizeArchivePath(info.FileName)
 		}
-		name := info.FileName
-		if name == "" {
-			name = group.BaseName
-		}
-		name = utils.RemoveInvalidChars(name)
+		name := SafeFileName(info.FileName, group.BaseName)
 
 		// Use pre-sliced segments if available, otherwise slice based on offset
 		var segments []storage.NZBSegment
@@ -456,6 +456,45 @@ func buildExtractedArchiveFiles(
 	}
 
 	return files
+}
+
+// SafeFileName makes a file name taken from inside an NZB (a subject, a
+// yEnc name=, an archive member, a name recovered from PAR2) one valid
+// path element, since callers join it onto the release folder. Bytes that
+// are not UTF-8 are read as Windows-1252, control characters are dropped,
+// '/' and '\' are replaced and leading dots and spaces are stripped, so
+// "../x" and ".." can never leave the release folder. When nothing is
+// left it uses fallback, cleaned the same way, and then a name made from
+// a checksum of the original, so two such files still get two names.
+func SafeFileName(name, fallback string) string {
+	if s := cleanFileName(name); s != "" {
+		return s
+	}
+	if s := cleanFileName(fallback); s != "" {
+		return s
+	}
+	return fmt.Sprintf("file-%08x", crc32.ChecksumIEEE([]byte(name)))
+}
+
+func cleanFileName(name string) string {
+	if !utf8.ValidString(name) {
+		if s, err := charmap.Windows1252.NewDecoder().String(name); err == nil {
+			name = s
+		} else {
+			name = strings.ToValidUTF8(name, "\uFFFD")
+		}
+	}
+	name = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, name)
+	name = utils.PathElementName(name, "")
+	if name == "." || name == ".." {
+		return ""
+	}
+	return name
 }
 
 func NormalizeArchivePath(name string) string {

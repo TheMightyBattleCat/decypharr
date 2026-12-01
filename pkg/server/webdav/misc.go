@@ -107,11 +107,17 @@ func parseRange(s string, size int64) ([]httpRange, error) {
 	return ranges, nil
 }
 
-// Basic XML escaping function
+// xmlEscape escapes the XML specials and drops the runes XML 1.0 does not
+// allow at all (control characters other than tab, LF and CR, U+FFFE and
+// U+FFFF; a byte that is not UTF-8 becomes U+FFFD), so a name stored with
+// one still lists instead of making the whole PROPFIND answer unparseable.
 func xmlEscape(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0xFFFE || r == 0xFFFF {
+			continue
+		}
 		switch r {
 		case '&':
 			b.WriteString("&amp;")

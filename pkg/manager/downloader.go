@@ -786,7 +786,10 @@ func (d *Downloader) createSymlinksWhenMountFilesAppear(entry *storage.Entry, fi
 			}
 
 			if file, exists := remainingFiles[entryName]; exists {
-				fileSymlinkPath := filepath.Join(symlinkDir, file.Name)
+				fileSymlinkPath, err := d.entryFilePath(entry, symlinkDir, file.Name)
+				if err != nil {
+					return err
+				}
 				if err := os.Symlink(fullPath, fileSymlinkPath); err != nil && !os.IsExist(err) {
 					return fmt.Errorf("failed to create symlink %s -> %s: %w", fileSymlinkPath, fullPath, err)
 				}
@@ -1039,6 +1042,9 @@ func (d *Downloader) processTorrentDownload(entry *storage.Entry) error {
 	}
 	var tasks []downloadTask
 	for _, file := range files {
+		if _, err := d.entryFilePath(entry, downloadedFolder, file.Name); err != nil {
+			return err
+		}
 		downloadLink, err := d.manager.linkService.GetLink(context.Background(), entry, file.Name)
 		if err != nil {
 			d.logger.Error().Msgf("Failed to get download link for %s: %v", file.Name, err)
@@ -1061,7 +1067,7 @@ func (d *Downloader) processTorrentDownload(entry *storage.Entry) error {
 		p.Go(func() error {
 			if err := d.localDownloader(
 				task.link,
-				filepath.Join(downloadedFolder, task.file.Name),
+				filepath.Join(downloadedFolder, task.file.Name), // checked above
 				task.file.ByteRange,
 				progressCallback,
 			); err != nil {
@@ -1083,6 +1089,22 @@ func (d *Downloader) processTorrentDownload(entry *storage.Entry) error {
 	return nil
 }
 
+// entryFilePath joins a file name onto the release folder dir and refuses
+// a name that would leave it ("..", "../x", or the folder itself). Names
+// from inside an NZB are cleaned by the parser, but records stored before
+// that, and names a debrid provider sends, reach here as they are; one
+// such name would write or link over a sibling release's file.
+func (d *Downloader) entryFilePath(entry *storage.Entry, dir, name string) (string, error) {
+	dest := filepath.Join(dir, name)
+	rel, err := filepath.Rel(dir, dest)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		d.logger.Error().Str("entry", entry.Name).Str(logger.FieldSubject, name).
+			Msg("Refusing a file name that leaves the release folder")
+		return "", fmt.Errorf("file name %q is not inside the release folder %q", name, dir)
+	}
+	return dest, nil
+}
+
 // processUsenetDownload downloads NZB files via parallel NNTP segment fetching
 func (d *Downloader) processUsenetDownload(entry *storage.Entry) error {
 	if d.manager.usenet == nil {
@@ -1098,6 +1120,11 @@ func (d *Downloader) processUsenetDownload(entry *storage.Entry) error {
 	}
 	if err := os.MkdirAll(downloadedFolder, os.ModePerm); err != nil {
 		return fmt.Errorf("failed to create download directory: %s: %v", downloadedFolder, err)
+	}
+	for _, file := range files {
+		if _, err := d.entryFilePath(entry, downloadedFolder, file.Name); err != nil {
+			return err
+		}
 	}
 
 	totalSize := int64(0)
@@ -1117,7 +1144,7 @@ func (d *Downloader) processUsenetDownload(entry *storage.Entry) error {
 	p := pool.New().WithErrors().WithFirstError()
 	for _, file := range files {
 		p.Go(func() error {
-			destPath := filepath.Join(downloadedFolder, file.Name)
+			destPath := filepath.Join(downloadedFolder, file.Name) // checked above
 			destFile, err := os.Create(destPath)
 			if err != nil {
 				return fmt.Errorf("failed to create file %s: %w", file.Name, err)

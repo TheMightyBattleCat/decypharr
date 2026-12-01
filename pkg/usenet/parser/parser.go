@@ -1257,6 +1257,7 @@ func regroupRecoveredVolumes(recovered []recoveredFile, otherGroups []*FileGroup
 	}
 
 	for _, rf := range recovered {
+		rf.realName = SafeFileName(rf.realName, rf.file.Filename)
 		rf.file.Filename = rf.realName
 		groupKey := baseName(rf.realName)
 		if existing[groupKey] {
@@ -1841,7 +1842,7 @@ func (p *NZBParser) processMediaFile(group *FileGroup, password string) *storage
 		return nil
 	}
 
-	name := group.BaseName + ext
+	name := SafeFileName(group.BaseName+ext, "")
 
 	file := &storage.NZBFile{
 		Name:     name,

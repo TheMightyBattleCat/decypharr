@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -169,10 +168,7 @@ func sevenZipPlainFiles(entries []sevenzip.FileInfo, folderFiles map[int]int, pa
 			continue
 		}
 
-		name := utils.RemoveInvalidChars(filepath.Base(internal))
-		if name == "" {
-			name = path.Base(internal)
-		}
+		name := SafeFileName(filepath.Base(internal), "")
 
 		if file.Encrypted {
 			nzbFile, err := encrypted7zFile(file, folderFiles[file.FolderIndex], password, baseSegments)
@@ -457,10 +453,7 @@ func (p *SevenZParser) processRARFilesFromPositions(
 			continue
 		}
 
-		filename := utils.RemoveInvalidChars(filepath.Base(rarEntry.Name))
-		if filename == "" {
-			filename = path.Base(rarEntry.Name)
-		}
+		filename := SafeFileName(filepath.Base(rarEntry.Name), "")
 		if rarEntry.RAR4Encrypted {
 			return nil, fmt.Errorf("%s: RAR4 (RAR 2.9/3.x) encryption is not supported", rarEntry.Name)
 		}

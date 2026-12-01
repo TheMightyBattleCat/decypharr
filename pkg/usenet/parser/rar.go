@@ -317,10 +317,7 @@ func (p *RARParser) Process(ctx context.Context, group *FileGroup, password stri
 			continue
 		}
 
-		name := utils.RemoveInvalidChars(path.Base(rarFile.Name))
-		if name == "" {
-			name = filename
-		}
+		name := SafeFileName(path.Base(rarFile.Name), filename)
 		if rarFile.RAR4Encrypted {
 			return nil, fmt.Errorf("%s: RAR4 (RAR 2.9/3.x) encryption is not supported", rarFile.Name)
 		}
