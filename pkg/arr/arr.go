@@ -353,7 +353,10 @@ func (s *Storage) SyncFromConfig(arrs, previous []config.Arr) {
 	s.arrs = newMaps
 }
 
-func (s *Storage) Monitor() {
+// Monitor runs the queue clean-up for every Arr. owned answers whether a
+// queue item's downloadId is one of decypharr's own downloads; see
+// CleanupQueue.
+func (s *Storage) Monitor(owned func(downloadID string) bool) {
 	wg := sync.WaitGroup{}
 	wg.Add(s.arrs.Size())
 	s.arrs.Range(func(name string, arr *Arr) bool {
@@ -362,7 +365,7 @@ func (s *Storage) Monitor() {
 		go func() {
 			defer wg.Done()
 			_, _, _ = s.sg.Do(fmt.Sprintf("cleanup_%s", arr.Name), func() (any, error) {
-				if err := arr.CleanupQueue(); err != nil {
+				if err := arr.CleanupQueue(owned); err != nil {
 					s.logger.Error().Err(err).Msgf("Failed to cleanup arr %s", arr.Name)
 				}
 				return nil, nil

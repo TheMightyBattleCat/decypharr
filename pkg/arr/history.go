@@ -138,7 +138,9 @@ func (a *Arr) GetHistory(downloadId, eventType string) *HistorySchema {
 	return data
 }
 
-func (a *Arr) GetQueue() []QueueSchema {
+// GetQueue returns every item of the Arr's download queue. A page that
+// fails returns an error and no items: a half-read queue is never acted on.
+func (a *Arr) GetQueue() ([]QueueSchema, error) {
 	query := gourl.Values{}
 	query.Add("page", "1")
 	query.Add("pageSize", "200")
@@ -149,22 +151,22 @@ func (a *Arr) GetQueue() []QueueSchema {
 		var data QueueResponseScheme
 		resp, err := a.Request(http.MethodGet, url, nil, &data)
 		if err != nil {
-			break
+			return nil, fmt.Errorf("queue page %s: %w", query.Get("page"), err)
 		}
 		if resp.StatusCode != http.StatusOK {
-			break
+			return nil, fmt.Errorf("queue page %s: %s", query.Get("page"), resp.Status)
 		}
 
 		results = append(results, data.Records...)
 
-		if len(results) >= data.TotalRecords {
+		if len(results) >= data.TotalRecords || len(data.Records) == 0 {
 			break
 		}
 
 		query.Set("page", strconv.Itoa(data.Page+1))
 	}
 
-	return results
+	return results, nil
 }
 
 // queueItemText returns the lowercased join of every statusMessages title and
@@ -207,18 +209,29 @@ func resolveAction(q QueueSchema, rules []config.QueueCleanupRule) QueueAction {
 	return QueueActionNone
 }
 
-func (a *Arr) CleanupQueue() error {
+// CleanupQueue applies the queue clean-up rules to the Arr's queue. owned
+// reports whether a downloadId is one of decypharr's own downloads; items it
+// rejects belong to another download client and are left alone, since the
+// removal deletes the download from its client. A nil owned acts on every
+// item.
+func (a *Arr) CleanupQueue(owned func(downloadID string) bool) error {
 	if a == nil {
 		return fmt.Errorf("arr not configured")
 	}
 	l := logger.New("arr")
 	rules := config.Get().QueueCleanup.Rules
 
-	queue := a.GetQueue()
+	queue, err := a.GetQueue()
+	if err != nil {
+		return fmt.Errorf("queue cleanup: %w", err)
+	}
 	blacklists := make(map[int]bool)        // blocklist + remove, no re-search
 	blacklistResearch := make(map[int]bool) // blocklist + remove + re-search
 	manualImports := make(map[string]bool)  // force manual import
 	for _, q := range queue {
+		if owned != nil && !owned(q.DownloadId) {
+			continue
+		}
 		switch resolveAction(q, rules) {
 		case QueueActionBlocklist:
 			blacklists[q.Id] = true

@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"strings"
 
 	"github.com/go-co-op/gocron/v2"
 	"github.com/sirrobot01/decypharr/internal/config"
@@ -15,6 +16,24 @@ func (m *Manager) runInitialCalls(ctx context.Context) {
 	go m.refreshDownloadLinks(ctx)
 	m.startDownloadTask(m.processQueuedEntries)
 	go m.syncAccounts()
+}
+
+// ownsDownload reports whether downloadID (an Arr queue item's downloadId)
+// is one of decypharr's downloads: an entry or a queued download with that
+// NZB ID or torrent hash. The Arr may report a torrent hash in upper case,
+// so the lower-case form is tried too. An unreadable store answers false.
+func (m *Manager) ownsDownload(downloadID string) bool {
+	id := strings.TrimSpace(downloadID)
+	if id == "" || m.storage == nil {
+		return false
+	}
+	for _, key := range []string{id, strings.ToLower(id)} {
+		if ok, err := m.storage.Exists(key); err == nil && ok {
+			return true
+		}
+	}
+	_, err := m.storage.GetQueued(id)
+	return err == nil
 }
 
 func (m *Manager) syncAccounts() {
@@ -188,8 +207,8 @@ func (m *Manager) StartWorker(ctx context.Context) error {
 	} else {
 		// Schedule the job
 		if _, err := m.scheduler.NewJob(jd, gocron.NewTask(func() {
-			// Reset invalid download links map at midnight CET
-			m.arr.Monitor()
+			// Clean up the Arr queues, acting only on decypharr's own downloads
+			m.arr.Monitor(m.ownsDownload)
 		}), gocron.WithContext(ctx)); err != nil {
 			m.logger.Error().Err(err).Msg("Failed to create arr monitoring job")
 		} else {
