@@ -334,7 +334,8 @@ func (p *Precache) resolveSonarrEpisode(ctx context.Context, entry *storage.Entr
 			continue
 		}
 		for _, content := range media {
-			for entryPath, files := range collectArrFiles(content) {
+			byEntry, _, _ := collectArrFiles(content)
+			for entryPath, files := range byEntry {
 				name := filepath.Clean(filepath.Base(entryPath))
 				if name != entry.Name {
 					continue

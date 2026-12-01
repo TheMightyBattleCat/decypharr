@@ -2175,13 +2175,20 @@ func (r *Repair) collectArrMediaCandidates(ctx context.Context, a *arr.Arr, medi
 		return nil, err
 	}
 	kind := arrKindFromType(a.Type)
+	var unreadable []string
+	var firstErr error
 	for _, content := range media {
 		select {
 		case <-ctx.Done():
 			return out, ctx.Err()
 		default:
 		}
-		for entryPath, files := range collectArrFiles(content) {
+		byEntry, bad, badErr := collectArrFiles(content)
+		if firstErr == nil {
+			firstErr = badErr
+		}
+		unreadable = append(unreadable, bad...)
+		for entryPath, files := range byEntry {
 			name := filepath.Clean(filepath.Base(entryPath))
 			item, err := r.manager.GetEntryItem(name)
 			if err != nil || item == nil {
@@ -2207,6 +2214,13 @@ func (r *Repair) collectArrMediaCandidates(ctx context.Context, a *arr.Arr, medi
 				c.contentMap[f.TargetPath] = f
 			}
 		}
+	}
+	if len(unreadable) > 0 {
+		// A file not readable here may still point into decypharr: the
+		// candidates prove nothing about it, so callers that judge "not
+		// referenced" must not act on them (as for an Arr outage).
+		return nil, fmt.Errorf("%d of %s's library files cannot be read from here (first %s: %w)",
+			len(unreadable), a.Name, unreadable[0], firstErr)
 	}
 	return out, nil
 }
@@ -3552,7 +3566,8 @@ func (r *Repair) attachArrContext(ctx context.Context, c *candidate) {
 		}
 		kind := arrKindFromType(a.Type)
 		for _, content := range media {
-			for entryPath, files := range collectArrFiles(content) {
+			byEntry, _, _ := collectArrFiles(content)
+			for entryPath, files := range byEntry {
 				if filepath.Clean(filepath.Base(entryPath)) != c.name {
 					continue
 				}
@@ -3612,11 +3627,22 @@ func topReason(files []storage.BrokenFile) string {
 }
 
 // collectArrFiles groups Arr content files by their resolved symlink-target
-// parent directory. The parent is the on-disk entry-folder name.
-func collectArrFiles(media arr.Content) map[string][]arr.ContentFile {
-	out := make(map[string][]arr.ContentFile)
+// parent directory. The parent is the on-disk entry-folder name. A file that
+// is not a symlink, or is gone from a folder that is still there, is skipped.
+// unreadable lists the files that could not be judged from here (an
+// unmounted library, no permission, another path mapping), with the first
+// error: such a file may still point into decypharr.
+func collectArrFiles(media arr.Content) (out map[string][]arr.ContentFile, unreadable []string, firstErr error) {
+	out = make(map[string][]arr.ContentFile)
 	for _, f := range media.Files {
-		target := readSymlinkTarget(f.Path)
+		target, err := readSymlinkTarget(f.Path)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			unreadable = append(unreadable, f.Path)
+			continue
+		}
 		if target == "" {
 			continue
 		}
@@ -3626,23 +3652,36 @@ func collectArrFiles(media arr.Content) map[string][]arr.ContentFile {
 		entryPath := filepath.Clean(dir)
 		out[entryPath] = append(out[entryPath], f)
 	}
-	return out
+	return out, unreadable, firstErr
 }
 
-func readSymlinkTarget(path string) string {
+// readSymlinkTarget returns the absolute target of the symlink at path. ""
+// with no error: path is not a symlink, or it is gone while its folder is
+// still there (a file the Arr has not noticed gone yet). Any other Lstat or
+// Readlink failure, and a missing folder (the library not visible from
+// here), is an error: nothing is known about the file.
+func readSymlinkTarget(path string) (string, error) {
 	path = filepath.Clean(path)
 	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSymlink == 0 {
-		return ""
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if dir, derr := os.Stat(filepath.Dir(path)); derr == nil && dir.IsDir() {
+				return "", nil
+			}
+		}
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return "", nil
 	}
 	target, err := os.Readlink(path)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	if !filepath.IsAbs(target) {
 		target = filepath.Join(filepath.Dir(path), target)
 	}
-	return target
+	return target, nil
 }
 
 func arrKindFromType(t arr.Type) storage.ArrKind {

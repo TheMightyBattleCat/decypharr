@@ -411,7 +411,7 @@ func resolvePlexSessionPaths(files []plexSessionFile) map[string]sessionProgress
 
 // resolvePlexSessionPath is one path's resolution for resolvePlexSessionPaths.
 func resolvePlexSessionPath(path string) string {
-	if target := readSymlinkTarget(path); target != "" {
+	if target, _ := readSymlinkTarget(path); target != "" {
 		return target
 	}
 	return filepath.Clean(path)
