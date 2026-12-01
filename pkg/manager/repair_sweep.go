@@ -272,7 +272,9 @@ func (r *Repair) executeSweep(ctx context.Context, run *storage.RepairRun, opts 
 // from a StopSchedule firing, the run is finalized as completed (not
 // cancelled) and, when autoRepair is on, a final repair pass runs over
 // whatever this repair sweep found broken among the candidates it considered
-// (names). When autoRepair is off, nothing further happens to those entries.
+// (names): only records checked since the run started. Older broken records
+// wait for the next sweep to re-probe them. When autoRepair is off, nothing
+// further happens to those entries.
 //
 // A user-initiated StopRun already wrote RepairRunCancelled to storage before
 // calling cancel; finalizeRun preserves that status regardless of what's
@@ -296,6 +298,20 @@ func (r *Repair) finishCancelledRepairSweep(ctx context.Context, run *storage.Re
 		defer cancel()
 
 		healths, _ := r.collectBrokenHealths(names, true)
+		// Only verdicts this run reached: broken entries are due on every
+		// sweep and sort last, so the ones the stop left unreached carry an
+		// earlier sweep's verdict, which may no longer hold.
+		stale := 0
+		healths.Range(func(name string, h *storage.EntryHealth) bool {
+			if h.LastCheckedAt.Before(run.StartedAt) {
+				healths.Delete(name)
+				stale++
+			}
+			return true
+		})
+		if stale > 0 {
+			log.Info().Int("left_for_next_sweep", stale).Msg("Repair sweep: stop-schedule final pass skips broken entries this run did not re-check")
+		}
 		if healths.Size() > 0 {
 			run.Stage = storage.RepairStageRepairing
 			r.saveRun(run)
