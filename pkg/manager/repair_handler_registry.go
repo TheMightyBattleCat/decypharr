@@ -221,6 +221,26 @@ func (reg *repairHandlerRegistry) TryAcquireRegrab(nzbID string) (release func()
 	return func() { reg.releaseRegrab(nzbID, wasTerminal) }, true
 }
 
+// ReclaimTerminal swaps a terminal mark (kind none) for a kind claim and
+// reports whether it did. Any other entry - a live PAR2 pass, a re-grab, or
+// no entry at all - is left alone and refuses: the stored PAR2 state can
+// still read terminal while a pass started after that verdict is running,
+// so only the registry knows whether nothing live is behind the mark.
+func (reg *repairHandlerRegistry) ReclaimTerminal(nzbID string, kind repairHandlerKind) bool {
+	if nzbID == "" {
+		return false
+	}
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	reg.reapIfStaleLocked(nzbID)
+	e, ok := reg.entries[nzbID]
+	if !ok || !e.terminal || e.kind != handlerNone {
+		return false
+	}
+	reg.entries[nzbID] = &repairHandlerState{kind: kind, since: reg.nowFn()}
+	return true
+}
+
 // ReleaseRegrab clears nzbID's claim only if it is a re-grab claim: a
 // re-grab that ends must not free a PAR2 pass's claim taken over it
 // meanwhile, or a second re-grab could claim and delete the entry under the

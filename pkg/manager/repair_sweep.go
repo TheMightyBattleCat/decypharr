@@ -1083,18 +1083,20 @@ func (r *Repair) routeAutoRepair(entry *storage.Entry, res fileResult) fileResul
 }
 
 // claimSweepRegrab takes nzbID's re-grab claim for a heal the sweep (or
-// FixBroken) is about to run. A claim left by a PAR2 pass that proved the
-// release unrepairable is reclaimed instead of deferred to for ever (Set
-// clears terminal atomically); any other live claim refuses.
+// FixBroken) is about to run. The terminal mark a PAR2 pass leaves when it
+// proves the release unrepairable is reclaimed instead of deferred to for
+// ever; any live claim refuses. The stored state alone is not enough: it
+// stays terminal while a manual pass started after that verdict runs, and
+// that pass, not a re-grab, owns the release until it ends.
 func (r *Repair) claimSweepRegrab(nzbID string) bool {
 	if r.handlers.TryAcquire(nzbID, handlerRegrab) {
 		return true
 	}
-	if state, err := r.manager.storage.GetPar2RepairState(nzbID); err == nil && state != nil && state.Terminal {
-		r.handlers.Set(nzbID, handlerRegrab)
-		return true
+	state, err := r.manager.storage.GetPar2RepairState(nzbID)
+	if err != nil || state == nil || !state.Terminal {
+		return false
 	}
-	return false
+	return r.handlers.ReclaimTerminal(nzbID, handlerRegrab)
 }
 
 // claimBrokenEntry claims every release behind h's broken files for a heal,
