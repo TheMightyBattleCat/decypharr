@@ -149,14 +149,12 @@ func (m *Manager) onOverlayDamageCleared(nzbID string, removed map[string][]over
 	if !ok {
 		return
 	}
-	folder := entry.GetFolder()
-	if folder == "" || folder == "." {
-		folder = entry.Name
-	}
 	for file := range removed {
-		if n := fw.ForgetPaddedRanges(folder, file); n > 0 {
-			m.logger.Info().Str("entry", entry.Name).Str("file", file).Int64("bytes", n).
-				Msg("Forgot cached zero-fill after its overlay damage records were removed")
+		for _, folder := range m.dfsCacheFolders(nzbID, file, entry.Name) {
+			if n := fw.ForgetPaddedRanges(folder, file); n > 0 {
+				m.logger.Info().Str("entry", entry.Name).Str("folder", folder).Str("file", file).Int64("bytes", n).
+					Msg("Forgot cached zero-fill after its overlay damage records were removed")
+			}
 		}
 	}
 }

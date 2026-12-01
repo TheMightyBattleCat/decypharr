@@ -4595,8 +4595,24 @@ func (p *Par2Repair) invalidateCachedRanges(nzb *storage.NZB, nzbID, entryName s
 	}
 	var forget func(file string, off, length int64)
 	if fw := p.dfsCacheForgetter(); fw != nil {
-		folder := p.dfsCacheFolder(nzbID, entryName)
-		forget = func(file string, off, length int64) { fw.ForgetCachedRange(folder, file, off, length) }
+		// Every folder serving the file holds its own copy (a split
+		// season's folder as well as the pack's). forget is called with the
+		// output file's name, resolved once per name; the delayed second
+		// forget runs on another goroutine.
+		var mu sync.Mutex
+		folders := make(map[string][]string)
+		forget = func(file string, off, length int64) {
+			mu.Lock()
+			fs, ok := folders[file]
+			if !ok {
+				fs = p.manager.dfsCacheFolders(nzbID, file, entryName)
+				folders[file] = fs
+			}
+			mu.Unlock()
+			for _, folder := range fs {
+				fw.ForgetCachedRange(folder, file, off, length)
+			}
+		}
 	}
 	invalidateRepaired(nzb, pending, refresh, forget, func(d time.Duration, f func()) { time.AfterFunc(d, f) })
 }

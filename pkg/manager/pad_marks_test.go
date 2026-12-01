@@ -237,3 +237,42 @@ func TestOverlayPadRangesReadsManifestOnlyOnChange(t *testing.T) {
 		t.Fatalf("manifest reads after the next unchanged chunk = %d, want 3", got)
 	}
 }
+
+// A season split out of the pack is an entry with its own folder whose
+// file keeps the pack's NZB ID. When the overlay records go, the marked
+// zero-fill is forgotten under the season's folder as well as the pack's.
+func TestOverlayRecordsRemovedForgetPadsInSplitSeasonFolder(t *testing.T) {
+	m, _, rec, entry := newPadMarksManager(t)
+	season := &storage.Entry{
+		InfoHash: "season-of-" + padNZB,
+		Name:     "Show.S01",
+		Protocol: config.ProtocolNZB,
+		Files: map[string]*storage.File{
+			padFile: {Name: padFile, InfoHash: padNZB, Size: 400, AddedOn: time.Now()},
+		},
+	}
+	if err := m.storage.AddOrUpdate(season); err != nil {
+		t.Fatalf("AddOrUpdate: %v", err)
+	}
+	if removed, err := m.usenet.OverlayDeleteFile(padNZB, padFile); err != nil || !removed {
+		t.Fatalf("OverlayDeleteFile = %v, %v", removed, err)
+	}
+
+	if got, want := rec.paddedCalls(), [][2]string{{entry.GetFolder(), padFile}, {season.GetFolder(), padFile}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("ForgetPaddedRanges calls = %v, want %v", got, want)
+	}
+	got := map[forgotRange]bool{}
+	for _, f := range rec.snapshot() {
+		got[f] = true
+	}
+	for _, folder := range []string{entry.GetFolder(), season.GetFolder()} {
+		for _, off := range []int64{100, 300} {
+			if r := (forgotRange{folder, padFile, off, 100}); !got[r] {
+				t.Errorf("ForgetCachedRange missing %+v; got %+v", r, rec.snapshot())
+			}
+		}
+	}
+	if n := len(rec.snapshot()); n != 4 {
+		t.Errorf("ForgetCachedRange calls = %d, want 4 (two pads in two folders)", n)
+	}
+}
