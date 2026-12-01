@@ -109,8 +109,8 @@ func (s *Server) WebRoutes() http.Handler {
 			// Plex server settings - gates Precache's read-ahead behind an
 			// active "now playing" session (see PlexConfig's doc comment)
 			r.Get("/plex/config", s.handleGetPlexConfig)
-			r.Put("/plex/config", s.handleUpdatePlexConfig)
-			r.Post("/plex/test", s.handlePlexTestConnection)
+			r.With(s.requireSession).Put("/plex/config", s.handleUpdatePlexConfig)
+			r.With(s.requireSession).Post("/plex/test", s.handlePlexTestConnection)
 
 			// Plex stale-version reaper (see manager.PlexReaper)
 			r.Get("/plex/reap/status", s.handlePlexReapStatus)

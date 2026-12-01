@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"github.com/sirrobot01/decypharr/pkg/backup"
 	"io"
@@ -838,6 +839,14 @@ func (s *Server) handleUpdatePrecacheConfig(w http.ResponseWriter, r *http.Reque
 // treat it (or a blank field) as "unchanged - use the saved token".
 const plexTokenPlaceholder = "********"
 
+var errPlexTokenForNewURL = errors.New("enter the token for this server")
+
+// samePlexURL reports whether two Plex URLs are the same server, ignoring
+// trailing slashes. The stored token may go only to the stored URL.
+func samePlexURL(a, b string) bool {
+	return strings.TrimRight(strings.TrimSpace(a), "/") == strings.TrimRight(strings.TrimSpace(b), "/")
+}
+
 // handleGetPlexConfig returns config.Plex (see PlexConfig's doc comment)
 // with Token shadowed by plexTokenPlaceholder when set, so the repair page
 // can render "token is set" without the token ever reaching the browser.
@@ -871,6 +880,9 @@ func (s *Server) handleUpdatePlexConfig(w http.ResponseWriter, r *http.Request) 
 	}
 	cfg, err := config.Update(func(next *config.Config) error {
 		if req.Token == "" || req.Token == plexTokenPlaceholder {
+			if !samePlexURL(req.URL, next.Plex.URL) {
+				return errPlexTokenForNewURL
+			}
 			req.Token = next.Plex.Token
 		}
 		if req.ReapMode == "" {
@@ -880,6 +892,10 @@ func (s *Server) handleUpdatePlexConfig(w http.ResponseWriter, r *http.Request) 
 		next.Plex = req
 		return nil
 	})
+	if errors.Is(err, errPlexTokenForNewURL) {
+		http.Error(w, errPlexTokenForNewURL.Error(), http.StatusBadRequest)
+		return
+	}
 	if err != nil {
 		s.logger.Error().Err(err).Msg("Failed to save plex config")
 		http.Error(w, "Failed to save config: "+err.Error(), http.StatusInternalServerError)
@@ -986,7 +1002,12 @@ func (s *Server) handlePlexTestConnection(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if req.Token == "" || req.Token == plexTokenPlaceholder {
-		req.Token = config.Get().Plex.Token
+		stored := config.Get().Plex
+		if !samePlexURL(req.URL, stored.URL) {
+			http.Error(w, errPlexTokenForNewURL.Error(), http.StatusBadRequest)
+			return
+		}
+		req.Token = stored.Token
 	}
 
 	if err := manager.TestPlexConnection(config.PlexConfig{URL: req.URL, Token: req.Token}); err != nil {
