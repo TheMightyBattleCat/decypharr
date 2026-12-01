@@ -2667,7 +2667,15 @@ func (r *Repair) clearBroken(ctx context.Context, run *storage.RepairRun, health
 
 		remaining := make([]storage.BrokenFile, 0, len(h.BrokenFiles))
 		for _, bf := range h.BrokenFiles {
-			if err := r.manager.RemoveTorrentFile(bf.EntryName, bf.FileName); err != nil {
+			if item, err := r.manager.storage.GetEntryItem(bf.EntryName); err == nil && item != nil && bf.InfoHash != "" {
+				if f, ok := item.Files[bf.FileName]; ok && f != nil && f.InfoHash != bf.InfoHash {
+					r.logger.Info().Str("entry", bf.EntryName).Str("file", bf.FileName).
+						Msg("ClearBroken: superseded by a newer copy; removing only the broken copy")
+				}
+			}
+			// The copy the verdict was made on, never whichever copy the
+			// name serves now: a same-name re-grab stays.
+			if err := r.manager.removeBrokenFile(bf.EntryName, bf.FileName, bf.InfoHash); err != nil {
 				if isAlreadyClearedFileError(err) {
 					run.Stats.Cleared++
 					r.saveRun(run)

@@ -308,8 +308,10 @@ func (s *Storage) removeFromEntryItem(entry *Entry) {
 	}
 	item := ProtoToEntryItem(&pb)
 
-	for fileName := range entry.Files {
-		if f, exists := item.Files[fileName]; exists && f.InfoHash == entry.InfoHash {
+	for fileName, own := range entry.Files {
+		// A season split out of a pack has its own InfoHash while its
+		// files (and so the item's rows) carry the pack's.
+		if f, exists := item.Files[fileName]; exists && (f.InfoHash == entry.InfoHash || (own != nil && own.InfoHash != "" && f.InfoHash == own.InfoHash)) {
 			delete(item.Files, fileName)
 		}
 	}

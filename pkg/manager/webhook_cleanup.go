@@ -93,8 +93,10 @@ func (m *Manager) HandleArrWebhookCleanup(ev ArrWebhookEvent) (action string, en
 	infoHash := entry.InfoHash
 
 	if fileName != "" {
-		if err := m.RemoveTorrentFile(entryName, fileName); err != nil {
-			// RemoveTorrentFile errors when the entry or file is already
+		// The resolved entry only: by name, the merged item would name a
+		// same-name re-grab, which would go instead.
+		if err := m.RemoveEntryFile(infoHash, fileName); err != nil {
+			// RemoveEntryFile errors when the entry or file is already
 			// gone - a concurrent sweep, or a duplicate webhook delivery.
 			// Idempotent, not a failure.
 			return "already-gone", entryName, matchedBy
@@ -107,7 +109,7 @@ func (m *Manager) HandleArrWebhookCleanup(ev ArrWebhookEvent) (action string, en
 		}
 	}
 
-	// RemoveTorrentFile only fully deletes the entry once every file in it
+	// RemoveEntryFile only fully deletes the entry once every file in it
 	// is gone (a season pack with other live episodes survives with just
 	// the one file marked deleted) - check which happened before touching
 	// the stored NZB or cache dir, both keyed to the whole download rather
