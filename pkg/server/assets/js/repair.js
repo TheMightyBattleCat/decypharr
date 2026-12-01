@@ -424,7 +424,7 @@ class RepairManager {
     escape(s) {
         const div = document.createElement('div');
         div.textContent = s == null ? '' : String(s);
-        return div.innerHTML;
+        return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
 
     async runNow() {
@@ -856,10 +856,10 @@ class RepairManager {
                 <td class="text-xs">${lastChecked}</td>
                 <td class="text-xs">${lastRepair}</td>
                 <td class="text-right whitespace-nowrap">
-                    <button class="btn btn-xs btn-outline" data-action="recheck" data-name="${this.escapeAttr(h.entry_name)}" aria-label="Recheck ${this.escape(h.entry_name)}">
+                    <button class="btn btn-xs btn-outline" data-action="recheck" data-name="${this.escapeAttr(h.entry_name)}" aria-label="Recheck ${this.escapeAttr(h.entry_name)}">
                         <i class="bi bi-search-heart"></i>
                     </button>
-                    <button class="btn btn-xs btn-error btn-outline" data-action="fix" data-name="${this.escapeAttr(h.entry_name)}" aria-label="Fix ${this.escape(h.entry_name)}">
+                    <button class="btn btn-xs btn-error btn-outline" data-action="fix" data-name="${this.escapeAttr(h.entry_name)}" aria-label="Fix ${this.escapeAttr(h.entry_name)}">
                         <i class="bi bi-bandaid"></i>
                     </button>
                 </td>
@@ -1350,7 +1350,7 @@ class RepairManager {
     }
 
     escapeAttr(s) {
-        return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     }
 
     formatBytes(n) {
@@ -2873,7 +2873,7 @@ class RepairManager {
                 const reason = c.reason ? `<div class="text-xs opacity-70">${this.escape(this.plexReapReasonLabel(c.reason))}</div>` : '';
                 const detail = c.detail ? `<div class="text-xs opacity-50 break-all">${this.escape(c.detail)}</div>` : '';
                 return `<tr>
-                    <td>${selectable ? `<input type="checkbox" class="checkbox checkbox-sm" data-rating-key="${this.escape(c.rating_key)}" ${checked}>` : ''}</td>
+                    <td>${selectable ? `<input type="checkbox" class="checkbox checkbox-sm" data-rating-key="${this.escapeAttr(c.rating_key)}" ${checked}>` : ''}</td>
                     <td class="text-sm">${this.escape(c.title)}</td>
                     <td class="text-xs">${this.escape(c.section_title)}</td>
                     <td class="font-mono text-xs break-all">${staleFiles.map((f) => this.escape(f.split('/').pop())).join('<br>')}</td>
