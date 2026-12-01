@@ -5498,13 +5498,15 @@ type volumeFetchResult struct {
 // fires with fetchable volumes still on the list.
 //
 // Each call to fetchMoreVolumes resumes at nextVolIdx, so no source is
-// re-fetched. The loop stops when a pass adds no new source - the volume list
-// is exhausted, or fetchMoreVolumes' own consecutive-not-found abort tripped.
-// nextVolIdx advances by at least one whenever a source is added, so the loop
-// is bounded by len(vols). A still-short recovery set on return is not an
-// error here; the caller turns it into the verdict. parse re-parses (nil:
-// plainPar2Parse); runRepair's also asks another provider for the articles
-// behind bad-checksum packets.
+// re-fetched. The loop stops when a call adds no new source: one batch that
+// adds nothing does not, as fetchMoreVolumes goes on to the next batch
+// itself, so a call adds nothing only once the volume list is exhausted or
+// par2RecoveryMaxConsecutiveNotFound volumes in a row were gone. nextVolIdx
+// advances by at least one whenever a source is added, so the loop is
+// bounded by len(vols). A still-short recovery set on
+// return is not an error here; the caller turns it into the verdict.
+// parse re-parses (nil: plainPar2Parse); runRepair's also asks another
+// provider for the articles behind bad-checksum packets.
 func topUpParsedRecovery(
 	ctx context.Context,
 	logger zerolog.Logger,
@@ -5629,6 +5631,11 @@ func computeRecoveryBatch(vols []par2Volume, shortfall uint32) []par2Volume {
 // every volume a wave fetched is kept, and when the streak left at the end
 // of a wave reaches par2RecoveryMaxConsecutiveNotFound the remaining waves
 // are skipped. Successes and transport/transient errors reset the streak.
+// A batch that leaves the shortfall open is followed by the next batch,
+// sized on what is still short, with the streak carried over: two gone
+// volumes filling a batch do not end the search with live volumes after
+// them. The call returns once the shortfall is met, no volume is left, or
+// the streak reached par2RecoveryMaxConsecutiveNotFound.
 //
 // Returns the updated position/count/sources so a later call - after
 // discovering MORE damage than originally estimated (see runRepair's retry
@@ -5652,8 +5659,10 @@ func fetchMoreVolumes(
 	return next, slices, out, added, err
 }
 
-// fetchVolumeBatch is fetchMoreVolumes, also returning how many of the
-// volumes tried were gone (430).
+// fetchVolumeBatch is fetchMoreVolumes, also returning the run of gone
+// (430) volumes the call ended on: par2RecoveryMaxConsecutiveNotFound or
+// more means the search gave up, 0 that the last volume tried fetched or
+// failed without a 430.
 func fetchVolumeBatch(
 	ctx context.Context,
 	logger zerolog.Logger,
@@ -5748,6 +5757,12 @@ func fetchVolumeBatch(
 		if consecutiveNotFound >= par2RecoveryMaxConsecutiveNotFound || fetchedSlices >= needed {
 			break
 		}
+		// The batch is done and still short: size the next one on the
+		// volumes left. Each batch moves nextVolIdx past at least one
+		// volume, so this is bounded by len(vols).
+		if waveStart == len(batch) && ctx.Err() == nil {
+			batch, waveStart = computeRecoveryBatch(vols[nextVolIdx:], needed-fetchedSlices), 0
+		}
 	}
 
 	logger.Info().
@@ -5765,9 +5780,9 @@ func fetchVolumeBatch(
 	// short for a reason that says nothing about the recovery data. Say so,
 	// or the caller's "only M recovery slices" shortfall reads as terminal.
 	if err := ctx.Err(); err != nil && fetchedSlices < needed {
-		return nextVolIdx, fetchedSlices, sources, added, volsNotFound, err
+		return nextVolIdx, fetchedSlices, sources, added, consecutiveNotFound, err
 	}
-	return nextVolIdx, fetchedSlices, sources, added, volsNotFound, nil
+	return nextVolIdx, fetchedSlices, sources, added, consecutiveNotFound, nil
 }
 
 // countPar2TransportFails wraps a PAR2 article fetch so that every failure
