@@ -95,6 +95,11 @@ type OverlayFile struct {
 	// both of which a manual pass re-evaluates.
 	ManualRepairAllowed bool `json:"manual_repair_allowed"`
 
+	// ArrNotReferenced: the Arr reference set (cached for up to 5 minutes)
+	// does not list this copy for the file. Shown as a hint only; the list
+	// decides which copy is current from the store (overlayRowReplaced).
+	ArrNotReferenced bool `json:"arr_not_referenced,omitempty"`
+
 	// Par2Coverage is how much PAR2 recovery the release was posted with and
 	// how much one repair could use (see manager.Par2CoverageFor). Nil when
 	// the release retained no PAR2 file list to estimate from.
@@ -227,11 +232,25 @@ func overlayFileIsOrphan(refs map[string]map[string]string, entryName, file, nzb
 	return manager.FileSuperseded(refs, entryName, file, nzbID)
 }
 
+// overlayRowReplaced reports whether the file name now serves another
+// download than nzbID: a same-name re-grab took the slot. item is the stored
+// entry item for the row's entry name. A missing item, or a file that is
+// missing or deleted, proves nothing and keeps the row.
+func overlayRowReplaced(item *storage.EntryItem, file, nzbID string) bool {
+	if item == nil {
+		return false
+	}
+	f, err := item.GetFile(file)
+	return err == nil && f != nil && f.InfoHash != "" && f.InfoHash != nzbID
+}
+
 // handleListOverlayFiles returns every file with recorded overlay state
 // (dead segments and/or patches), across every entry - excluding records
-// whose entry no longer exists, or whose specific file slot has been
-// superseded by a re-grabbed twin (see overlayFileIsOrphan). Those are
-// "ghosts" of a repair or supersession that already happened; use
+// whose entry no longer exists, or whose file name now serves a re-grabbed
+// twin (overlayRowReplaced). Which copy is current comes from the store: the
+// Arr reference set is cached for up to 5 minutes, so right after a re-grab
+// it still names the old copy, and it does not yet name a copy imported
+// since it was built. It only sets ArrNotReferenced. Use
 // handleOverlayGCOrphans to reap the backlog already on disk.
 func (s *Server) handleListOverlayFiles(w http.ResponseWriter, r *http.Request) {
 	u := s.manager.Usenet()
@@ -288,19 +307,21 @@ func (s *Server) handleListOverlayFiles(w http.ResponseWriter, r *http.Request) 
 			lastAttempt = latestAttempts[nzbID]
 		}
 		repairState, _ := s.manager.Storage().GetPar2RepairState(nzbID)
+		item, _ := s.manager.GetEntryItem(entry.Name)
 
 		for file, fe := range manifest.Files {
 			if fe == nil {
 				continue
 			}
-			if overlayFileIsOrphan(refs, entry.Name, file, nzbID) {
+			if overlayRowReplaced(item, file, nzbID) {
 				continue
 			}
 			of := OverlayFile{
-				Entry:   entry.Name,
-				NzbID:   nzbID,
-				File:    file,
-				Verdict: string(fe.Verdict),
+				Entry:            entry.Name,
+				NzbID:            nzbID,
+				File:             file,
+				Verdict:          string(fe.Verdict),
+				ArrNotReferenced: overlayFileIsOrphan(refs, entry.Name, file, nzbID),
 			}
 
 			var fileSize int64
@@ -1093,10 +1114,9 @@ func (s *Server) overlayOrphanScan(ctx context.Context, execute bool) (OverlayGC
 }
 
 // handleOverlayGCOrphans deletes every overlay record that no longer
-// corresponds to a live, Arr-owned file - the same two checks
-// handleListOverlayFiles already applies to hide them, applied here to
-// actually reclaim the backlog already on disk from before that filter
-// existed: overlay.DeleteEntry for a whole nzbID whose backing entry is gone
+// corresponds to a live, Arr-owned file, judged against the Arr reference
+// set (handleListOverlayFiles hides only what the store shows replaced):
+// overlay.DeleteEntry for a whole nzbID whose backing entry is gone
 // entirely, overlay.DeleteFile for an individual file superseded by a
 // re-grabbed twin under the same (entry, file) slot. A manual "clean up
 // ghosts" action - never runs automatically.

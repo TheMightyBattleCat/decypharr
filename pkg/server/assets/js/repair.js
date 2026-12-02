@@ -2138,6 +2138,7 @@ class RepairManager {
                 <td>
                     <div class="font-mono text-xs break-all">${this.escape(f.file)}</div>
                     <div class="text-[10px] opacity-60 break-all">${this.escape(f.entry)}</div>
+                    ${f.arr_not_referenced ? '<div class="text-[10px] text-warning" title="The Arr file list (refreshed every 5 minutes) does not name this copy">not in the Arr file list</div>' : ''}
                 </td>
                 <td>${this.overlayVerdictBadge(f.verdict)}</td>
                 <td class="text-xs whitespace-nowrap">
