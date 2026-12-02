@@ -164,6 +164,10 @@ func (a *Arr) requestWith(ctx context.Context, client *request.Client, method, e
 		if err := request.DecodeJSON(resp, res); err != nil && !errors.Is(err, io.EOF) {
 			return resp, fmt.Errorf("failed to decode response: %w", err)
 		}
+	} else if res != nil {
+		// Not decoded: callers that asked for a result only read the
+		// status, so the body is drained and closed here.
+		request.DrainAndClose(resp.Body)
 	}
 
 	return resp, nil
