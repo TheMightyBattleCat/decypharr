@@ -845,8 +845,12 @@ func (r *RealDebrid) GetDownloadLink(ctx context.Context, id string, file *types
 	return r.accountsManager.GetDownloadLink(ctx, id, file, r.fetchDownloadLink)
 }
 
-func (r *RealDebrid) getTorrents(offset int, limit int) (int, []*types.Torrent, error) {
-	torrents := make([]*types.Torrent, 0)
+// getTorrents reads one page of the torrent list. raw is the number of
+// items the page held, before the downloaded-only filter; total is the
+// list's X-Total-Count, or -1 when the answer has none.
+func (r *RealDebrid) getTorrents(offset int, limit int) (raw int, total int, torrents []*types.Torrent, err error) {
+	torrents = make([]*types.Torrent, 0)
+	total = -1
 
 	queryParams := make(map[string]string)
 	if offset > 0 {
@@ -859,7 +863,7 @@ func (r *RealDebrid) getTorrents(offset int, limit int) (int, []*types.Torrent, 
 	// Need to get headers, so we create request manually
 	u, err := url.Parse(r.Host + "/torrents")
 	if err != nil {
-		return 0, torrents, err
+		return 0, total, torrents, err
 	}
 	q := u.Query()
 	for k, v := range queryParams {
@@ -869,29 +873,31 @@ func (r *RealDebrid) getTorrents(offset int, limit int) (int, []*types.Torrent, 
 
 	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
 	if err != nil {
-		return 0, torrents, err
+		return 0, total, torrents, err
 	}
 
 	resp, err := r.client.Do(req)
 	if err != nil {
-		return 0, torrents, err
+		return 0, total, torrents, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNoContent {
-		return 0, torrents, nil
+		return 0, total, torrents, nil
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return 0, torrents, fmt.Errorf("realdebrid API error: %d", resp.StatusCode)
+		return 0, total, torrents, fmt.Errorf("realdebrid API error: %d", resp.StatusCode)
 	}
 
 	var data []TorrentsResponse
 	if err := request.DecodeJSON(resp, &data); err != nil {
-		return 0, torrents, err
+		return 0, total, torrents, err
 	}
 
-	totalItems, _ := strconv.Atoi(resp.Header.Get("X-Total-Count"))
+	if n, err := strconv.Atoi(resp.Header.Get("X-Total-Count")); err == nil && n >= 0 {
+		total = n
+	}
 	for _, t := range data {
 		if t.Status != "downloaded" {
 			continue
@@ -915,9 +921,16 @@ func (r *RealDebrid) getTorrents(offset int, limit int) (int, []*types.Torrent, 
 		}
 		torrents = append(torrents, t)
 	}
-	return totalItems, torrents, nil
+	return len(data), total, torrents, nil
 }
 
+// GetTorrents reads the whole downloaded-torrent list. Pages are counted by
+// the items they hold (not by the downloaded ones kept), and the list ends
+// once those reach the highest X-Total-Count seen. A page that comes back
+// empty (204 or []) before the total returns the torrents read so far with
+// an error wrapping types.ErrTorrentListIncomplete; the debrid's limit
+// setting returns them with types.ErrTorrentListLimited when the provider
+// holds more.
 func (r *RealDebrid) GetTorrents() ([]*types.Torrent, error) {
 	limit := 1000
 	if r.config.Limit != 0 {
@@ -926,27 +939,36 @@ func (r *RealDebrid) GetTorrents() ([]*types.Torrent, error) {
 	hardLimit := r.config.Limit
 
 	allTorrents := make([]*types.Torrent, 0)
-	var fetchError error
+	total := -1
 	offset := 0
 	for {
-		_, torrents, err := r.getTorrents(offset, limit)
+		raw, pageTotal, torrents, err := r.getTorrents(offset, limit)
 		if err != nil {
-			fetchError = err
-			break
+			return nil, err
 		}
-		totalTorrents := len(torrents)
-		if totalTorrents == 0 {
-			break
+		// The total never goes down: a later page reporting fewer items
+		// (an empty account for a moment, or a torrent removed between
+		// two reads) leaves the list short, so it reads as incomplete.
+		if pageTotal > total {
+			total = pageTotal
 		}
 		allTorrents = append(allTorrents, torrents...)
-		offset += totalTorrents
-		if hardLimit != 0 && len(allTorrents) >= hardLimit {
+		offset += raw
+		if raw == 0 {
+			if offset < total {
+				return allTorrents, fmt.Errorf("realdebrid: short torrent list: %d of %d: %w", offset, total, types.ErrTorrentListIncomplete)
+			}
 			break
 		}
-	}
-
-	if fetchError != nil {
-		return nil, fetchError
+		if total >= 0 && offset >= total {
+			break
+		}
+		if hardLimit != 0 && len(allTorrents) >= hardLimit {
+			if total < 0 || offset < total {
+				return allTorrents, types.ErrTorrentListLimited
+			}
+			break
+		}
 	}
 
 	return allTorrents, nil

@@ -25,6 +25,9 @@ type Client interface {
 	IsAvailable(infohashes []string) (map[string]bool, error)
 	UpdateTorrent(torrent *types.Torrent) error
 	GetTorrent(torrentId string) (*types.Torrent, error)
+	// GetTorrents lists the downloaded torrents on the account. When the
+	// list may miss some (types.ErrTorrentListIncomplete in the error) it
+	// returns the torrents it did read with that error.
 	GetTorrents() ([]*types.Torrent, error)
 	Config() config.Debrid
 	Logger() zerolog.Logger

@@ -317,15 +317,21 @@ func (pm *Premiumize) GetTorrents() ([]*types.Torrent, error) {
 		return nil, err
 	}
 	torrents := make([]*types.Torrent, 0, len(transfers))
+	skipped := 0
 	for _, tr := range transfers {
 		torrent, err := pm.transferToTorrent(tr, "")
 		if err != nil {
 			pm.logger.Warn().Err(err).Str("transfer_id", tr.ID).Msg("Skipping Premiumize transfer")
+			skipped++
 			continue
 		}
 		if torrent.Status == types.TorrentStatusDownloaded {
 			torrents = append(torrents, torrent)
 		}
+	}
+	if skipped > 0 {
+		// A transfer that could not be read is still on the account.
+		return torrents, fmt.Errorf("premiumize: %d of %d transfers could not be read: %w", skipped, len(transfers), types.ErrTorrentListIncomplete)
 	}
 	return torrents, nil
 }

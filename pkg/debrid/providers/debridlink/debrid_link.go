@@ -442,15 +442,17 @@ func (dl *DebridLink) GetTorrents() ([]*types.Torrent, error) {
 	torrents := make([]*types.Torrent, 0)
 	var fetchErr error
 	for {
-		t, err := dl.getTorrents(page, perPage)
+		// Pages end on one with no items, not on one with no downloaded
+		// torrent: a page of torrents still downloading is not the end.
+		raw, t, err := dl.getTorrents(page, perPage)
 		if err != nil {
 			fetchErr = err
 			break
 		}
-		if len(t) == 0 {
+		torrents = append(torrents, t...)
+		if raw == 0 {
 			break
 		}
-		torrents = append(torrents, t...)
 		page++
 	}
 	if fetchErr != nil {
@@ -537,7 +539,9 @@ func (dl *DebridLink) RefreshDownloadLinks() error {
 	return dl.accountsManager.RefreshLinks(dl.fetchDownloadLinks)
 }
 
-func (dl *DebridLink) getTorrents(page, perPage int) ([]*types.Torrent, error) {
+// getTorrents reads one page of the seedbox list. raw is the number of items
+// the page held, before the downloaded-only filter.
+func (dl *DebridLink) getTorrents(page, perPage int) (int, []*types.Torrent, error) {
 	torrents := make([]*types.Torrent, 0)
 	var res torrentInfo
 
@@ -548,21 +552,21 @@ func (dl *DebridLink) getTorrents(page, perPage int) ([]*types.Torrent, error) {
 
 	resp, err := dl.doGet("/seedbox/list", params, &res)
 	if err != nil {
-		return torrents, err
+		return 0, torrents, err
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return torrents, fmt.Errorf("debridlink API error: Status: %d", resp.StatusCode)
+		return 0, torrents, fmt.Errorf("debridlink API error: Status: %d", resp.StatusCode)
 	}
 
 	if !res.Success || res.Value == nil {
-		return nil, fmt.Errorf("error getting torrents")
+		return 0, nil, fmt.Errorf("error getting torrents")
 	}
 
 	data := *res.Value
 
 	if len(data) == 0 {
-		return torrents, nil
+		return 0, torrents, nil
 	}
 	for _, t := range data {
 		if t.Status != 100 {
@@ -610,7 +614,7 @@ func (dl *DebridLink) getTorrents(page, perPage int) ([]*types.Torrent, error) {
 		torrents = append(torrents, torrent)
 	}
 
-	return torrents, nil
+	return len(data), torrents, nil
 }
 
 func (dl *DebridLink) CheckFile(ctx context.Context, _, link string) error {
