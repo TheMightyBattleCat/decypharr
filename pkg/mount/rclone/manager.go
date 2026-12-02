@@ -2,6 +2,8 @@ package rclone
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -40,6 +42,10 @@ type Manager struct {
 	webdavURL     string
 
 	client *rclone.Client
+
+	// Credentials rcd is launched with and the client sends.
+	rcUser string
+	rcPass string
 }
 
 type MountInfo struct {
@@ -95,8 +101,11 @@ func NewManager(manager *manager.Manager) *Manager {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	rcServer := fmt.Sprintf("http://localhost:%s", cfg.Rclone.Port)
-	rcloneClient := rclone.NewClient(rcServer, "", "", _logger)
+	// rcd can read, write and delete files, so it listens on loopback only
+	// and requires credentials.
+	rcUser, rcPass := randomSecret(), randomSecret()
+	rcServer := fmt.Sprintf("http://127.0.0.1:%s", cfg.Rclone.Port)
+	rcloneClient := rclone.NewClient(rcServer, rcUser, rcPass, _logger)
 
 	m := &Manager{
 		configDir:   configDir,
@@ -104,11 +113,20 @@ func NewManager(manager *manager.Manager) *Manager {
 		ctx:         ctx,
 		cancel:      cancel,
 		client:      rcloneClient,
+		rcUser:      rcUser,
+		rcPass:      rcPass,
 		serverReady: make(chan struct{}),
 		webdavURL:   webdavUrl,
 		manager:     manager,
 	}
 	return m
+}
+
+// randomSecret returns 32 random bytes, hex-encoded.
+func randomSecret() string {
+	b := make([]byte, 32)
+	_, _ = rand.Read(b) // never returns an error
+	return hex.EncodeToString(b)
 }
 
 // Start starts the rclone RC server
@@ -128,8 +146,9 @@ func (m *Manager) Start(ctx context.Context) error {
 
 	args := []string{
 		"rcd",
-		"--rc-addr", ":" + cfg.Rclone.Port,
-		"--rc-no-auth", // We'll handle auth at the application level
+		"--rc-addr", "127.0.0.1:" + cfg.Rclone.Port,
+		"--rc-user", m.rcUser,
+		"--rc-pass", m.rcPass,
 		"--config", filepath.Join(config.GetMainPath(), "rclone", "rclone.conf"),
 		// No --log-file, we capture output directly
 	}

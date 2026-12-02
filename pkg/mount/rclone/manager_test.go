@@ -1,0 +1,302 @@
+//go:build !windows
+
+package rclone
+
+// The rclone mount manager against a fake `rclone` first on PATH (a shell
+// script that logs its pid and arguments) and an httptest server
+// standing in for its RC endpoint on the configured port. `umount` and
+// `fusermount` are stubs ahead of the real ones, so nothing here can unmount
+// anything. Config, data and the mount path live under t.TempDir().
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/sirrobot01/decypharr/internal/config"
+)
+
+type fakeRC struct {
+	mu    sync.Mutex
+	calls []string
+	auths []string // Authorization header of every request
+	dead  bool     // rcd gone: every command fails at once
+	srv   *httptest.Server
+	port  string
+}
+
+func newFakeRC(t *testing.T) *fakeRC {
+	t.Helper()
+	rc := &fakeRC{}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc.port = strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	rc.srv = httptest.NewUnstartedServer(http.HandlerFunc(rc.serve))
+	rc.srv.Listener.Close()
+	rc.srv.Listener = ln
+	rc.srv.Start()
+	t.Cleanup(rc.srv.Close)
+	return rc
+}
+
+func (rc *fakeRC) serve(w http.ResponseWriter, r *http.Request) {
+	cmd := strings.TrimPrefix(r.URL.Path, "/")
+	_, _ = io.Copy(io.Discard, r.Body)
+	rc.mu.Lock()
+	rc.calls = append(rc.calls, cmd)
+	rc.auths = append(rc.auths, r.Header.Get("Authorization"))
+	dead := rc.dead
+	rc.mu.Unlock()
+	if dead {
+		w.WriteHeader(http.StatusBadRequest) // fails at once: 400 is not retried
+		return
+	}
+	if cmd == "core/version" {
+		_, _ = w.Write([]byte(`{"version":"v1.68.0"}`))
+		return
+	}
+	_, _ = w.Write([]byte(`{}`))
+}
+
+func (rc *fakeRC) count(cmd string) int {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	n := 0
+	for _, c := range rc.calls {
+		if c == cmd {
+			n++
+		}
+	}
+	return n
+}
+
+func (rc *fakeRC) set(f func(rc *fakeRC)) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	f(rc)
+}
+
+func (rc *fakeRC) summary() string {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	m := map[string]int{}
+	for _, c := range rc.calls {
+		m[c]++
+	}
+	return fmt.Sprint(m)
+}
+
+type fakeRcloneEnv struct {
+	rc      *fakeRC
+	dir     string
+	mnt     string
+	procLog string
+	umntLog string
+}
+
+const fakeRcloneScript = `#!/bin/sh
+echo "start $$ $*" >> "$FAKE_RC_PROC_LOG"
+while :; do sleep 0.1; done
+`
+
+func newFakeRcloneEnv(t *testing.T) *fakeRcloneEnv {
+	t.Helper()
+	e := &fakeRcloneEnv{rc: newFakeRC(t), dir: t.TempDir()}
+	data := filepath.Join(e.dir, "data")
+	bin := filepath.Join(e.dir, "bin")
+	e.mnt = filepath.Join(e.dir, "mnt")
+	e.procLog = filepath.Join(e.dir, "proc.log")
+	e.umntLog = filepath.Join(e.dir, "umount.log")
+	for _, d := range []string{data, bin} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !strings.HasPrefix(e.mnt, e.dir) {
+		t.Fatalf("mount path %s outside the temp dir", e.mnt)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "rclone"), []byte(fakeRcloneScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stub := "#!/bin/sh\necho \"$(basename \"$0\") $*\" >> \"$FAKE_RC_UMOUNT_LOG\"\nexit 1\n"
+	for _, n := range []string{"umount", "fusermount", "fusermount3"} {
+		if err := os.WriteFile(filepath.Join(bin, n), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_RC_PROC_LOG", e.procLog)
+	t.Setenv("FAKE_RC_UMOUNT_LOG", e.umntLog)
+	cfg := map[string]any{
+		"port": "18999", "bind_address": "127.0.0.1",
+		"mount": map[string]any{"type": "rclone", "mount_path": e.mnt, "rclone": map[string]any{"port": e.rc.port}},
+		// The loader takes the RC port from the deprecated top-level block,
+		// not from mount.rclone.
+		"rclone": map[string]any{"port": e.rc.port},
+	}
+	raw, _ := json.Marshal(cfg)
+	if err := os.WriteFile(filepath.Join(data, "config.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config.Reset()
+	config.SetConfigPath(data)
+	t.Cleanup(config.Reset)
+	if got := config.Get().Mount.MountPath; got != e.mnt {
+		t.Fatalf("config mount path %q, want %q", got, e.mnt)
+	}
+	return e
+}
+
+func (e *fakeRcloneEnv) lines() []string {
+	b, _ := os.ReadFile(e.procLog)
+	return strings.Split(strings.TrimSpace(string(b)), "\n")
+}
+
+func (e *fakeRcloneEnv) pids() []int {
+	var out []int
+	for _, l := range e.lines() {
+		f := strings.Fields(l)
+		if len(f) >= 2 && f[0] == "start" {
+			p, _ := strconv.Atoi(f[1])
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func processAlive(pid int) bool { return pid > 0 && syscall.Kill(pid, 0) == nil }
+
+// watch turns the RC endpoint dead once every fake rcd has exited.
+func (e *fakeRcloneEnv) watch(ctx context.Context) {
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			ps := e.pids()
+			alive := false
+			for _, p := range ps {
+				if processAlive(p) {
+					alive = true
+				}
+			}
+			if len(ps) > 0 {
+				e.rc.set(func(rc *fakeRC) { rc.dead = !alive })
+			}
+		}
+	}()
+}
+
+func waitFor(d time.Duration, cond func() bool) bool {
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return true
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return cond()
+}
+
+func (e *fakeRcloneEnv) start(t *testing.T, ctx context.Context) *Manager {
+	t.Helper()
+	m := NewManager(nil)
+	if m == nil {
+		t.Fatal("NewManager returned nil")
+	}
+	t.Cleanup(func() {
+		m.cancel()
+		for _, p := range e.pids() {
+			_ = syscall.Kill(p, syscall.SIGKILL)
+		}
+		// Wait for Start's goroutine to reap the process.
+		waitFor(5*time.Second, func() bool {
+			for _, p := range e.pids() {
+				if processAlive(p) {
+					return false
+				}
+			}
+			return true
+		})
+	})
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if !waitFor(15*time.Second, func() bool { return e.rc.count("mount/mount") > 0 && m.IsMounted() && len(e.pids()) > 0 }) {
+		t.Fatalf("no mount after 15 s: rc %s, proc %q", e.rc.summary(), e.lines())
+	}
+	return m
+}
+
+// TestRCServerIsLoopbackOnlyWithCredentials: rcd listens on loopback only and
+// requires a random user and password, and every RC request sends them.
+func TestRCServerIsLoopbackOnlyWithCredentials(t *testing.T) {
+	e := newFakeRcloneEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	e.watch(ctx)
+	m := e.start(t, ctx)
+	if err := m.Refresh([]string{"__all__"}); err != nil {
+		t.Errorf("Refresh: %v", err)
+	}
+	launch := e.lines()[0]
+	// The unmount request on its own: Stop also reaps the process, which is
+	// not what this test is about.
+	m.stopMount()
+
+	args := strings.Fields(launch)
+	flag := func(name string) string {
+		if i := slices.Index(args, name); i >= 0 && i+1 < len(args) {
+			return args[i+1]
+		}
+		return ""
+	}
+	if got, want := flag("--rc-addr"), "127.0.0.1:"+e.rc.port; got != want {
+		t.Errorf("--rc-addr %q, want %q", got, want)
+	}
+	if slices.Contains(args, "--rc-no-auth") {
+		t.Error("rcd launched with --rc-no-auth")
+	}
+	user, pass := flag("--rc-user"), flag("--rc-pass")
+	for name, v := range map[string]string{"--rc-user": user, "--rc-pass": pass} {
+		if b, err := hex.DecodeString(v); err != nil || len(b) != 32 {
+			t.Errorf("%s is not 32 hex-encoded bytes (length %d)", name, len(v))
+		}
+	}
+	if user == pass {
+		t.Error("user and password are the same value")
+	}
+
+	want := "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
+	e.rc.mu.Lock()
+	defer e.rc.mu.Unlock()
+	for i, got := range e.rc.auths {
+		if got != want {
+			t.Errorf("RC request %s did not carry the launch credentials", e.rc.calls[i])
+		}
+	}
+	for _, cmd := range []string{"core/version", "config/create", "mount/mount", "vfs/refresh", "mount/unmount"} {
+		if !slices.Contains(e.rc.calls, cmd) {
+			t.Errorf("no %s request seen", cmd)
+		}
+	}
+}
