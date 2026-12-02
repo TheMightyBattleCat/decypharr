@@ -381,14 +381,14 @@ func findMagnet(magnets Magnets, torrentId string) (magnetInfo, error) {
 	return magnetInfo{}, customerror.TorrentNotFoundError
 }
 
-func (ad *AllDebrid) CheckStatus(torrent *types.Torrent) (*types.Torrent, error) {
+func (ad *AllDebrid) CheckStatus(ctx context.Context, torrent *types.Torrent) (*types.Torrent, error) {
 	if torrent == nil {
 		return nil, fmt.Errorf("torrent is required")
 	}
 
 	statusCode, err := ad.updateTorrent(torrent)
 	if err != nil {
-		return torrent, err
+		return torrent, customerror.NewProviderTransientError(err)
 	}
 
 	if statusCode == allDebridNoPeerStatusCode {

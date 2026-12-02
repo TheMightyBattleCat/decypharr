@@ -11,7 +11,11 @@ import (
 
 type Client interface {
 	SubmitMagnet(tr *types.Torrent) (*types.Torrent, error)
-	CheckStatus(tr *types.Torrent) (*types.Torrent, error)
+	// CheckStatus reads a submitted torrent's status. A
+	// customerror.ProviderTransientError means the answer said nothing
+	// about the torrent (ask again later); customerror.TorrentNotFoundError
+	// means the provider no longer has it. ctx ends any wait inside.
+	CheckStatus(ctx context.Context, tr *types.Torrent) (*types.Torrent, error)
 	GetDownloadLink(ctx context.Context, torrentID string, file *types.File) (types.DownloadLink, error)
 	DeleteTorrent(torrentId string) error
 	// IsAvailable returns one result for each checked, nonempty input hash.

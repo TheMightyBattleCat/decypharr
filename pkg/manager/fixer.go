@@ -266,7 +266,11 @@ func (f *Fixer) MoveTorrent(entry *storage.Entry, debridName string, reinsert bo
 
 	// Check status
 	newDebridTorrent.DownloadUncached = false
-	newDebridTorrent, err = client.CheckStatus(newDebridTorrent)
+	ctx := f.manager.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	newDebridTorrent, err = client.CheckStatus(ctx, newDebridTorrent)
 	if errors.Is(err, customerror.TorrentNotCachedError) {
 		f.manager.hearsay.ReportAdd(client.Config().Provider, entry.InfoHash, false)
 	}

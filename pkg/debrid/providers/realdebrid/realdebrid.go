@@ -51,7 +51,17 @@ type RealDebrid struct {
 	profileLastFetched time.Time
 	config             config.Debrid
 	retries            int
+	// statusPollInterval is CheckStatus's wait before each status read
+	// (0: defaultStatusPollInterval). Tests shorten it.
+	statusPollInterval time.Duration
 }
+
+const (
+	defaultStatusPollInterval = 2 * time.Second
+	// maxFileSelectionRounds bounds how often CheckStatus selects files
+	// for a torrent the provider keeps in waiting_files_selection.
+	maxFileSelectionRounds = 5
+)
 
 func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*RealDebrid, error) {
 	headers := map[string]string{
@@ -177,6 +187,10 @@ func (r *RealDebrid) doPut(endpoint string, body []byte, contentType string, res
 
 // doGetWithClient performs a GET using a specific client
 func (r *RealDebrid) doGetWithClient(client *request.Client, fullURL string, queryParams map[string]string, result any) (*http.Response, error) {
+	return r.doGetWithClientCtx(context.Background(), client, fullURL, queryParams, result)
+}
+
+func (r *RealDebrid) doGetWithClientCtx(ctx context.Context, client *request.Client, fullURL string, queryParams map[string]string, result any) (*http.Response, error) {
 	u, err := url.Parse(fullURL)
 	if err != nil {
 		return nil, err
@@ -190,7 +204,7 @@ func (r *RealDebrid) doGetWithClient(client *request.Client, fullURL string, que
 		u.RawQuery = q.Encode()
 	}
 
-	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -576,20 +590,47 @@ func (r *RealDebrid) UpdateTorrent(t *types.Torrent) error {
 	}
 }
 
-func (r *RealDebrid) CheckStatus(t *types.Torrent) (*types.Torrent, error) {
+// CheckStatus reads the torrent's status, selecting its files while the
+// provider waits for that. Errors are typed: TorrentNotFoundError when the
+// provider answers 404, a ProviderTransientError when the answer says
+// nothing about the torrent (transport error, other non-2xx, a body that
+// cannot be decoded), and a plain error for a status the provider
+// reports as failed. The file selection is tried at most
+// maxFileSelectionRounds times, and ctx ends the wait.
+func (r *RealDebrid) CheckStatus(ctx context.Context, t *types.Torrent) (*types.Torrent, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	interval := r.statusPollInterval
+	if interval <= 0 {
+		interval = defaultStatusPollInterval
+	}
+	selections := 0
 	for {
-		time.Sleep(2 * time.Second)
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return t, ctx.Err()
+		case <-timer.C:
+		}
 
 		var data torrentInfo
 
-		resp, err := r.doGet(fmt.Sprintf("/torrents/info/%s", t.Id), &data)
+		resp, err := r.doGetWithClientCtx(ctx, r.client, r.Host+fmt.Sprintf("/torrents/info/%s", t.Id), nil, &data)
 		if err != nil {
+			if ctx.Err() != nil {
+				return t, ctx.Err()
+			}
 			r.logger.Info().Msgf("ERROR Checking file: %v", err)
-			return t, err
+			return t, customerror.NewProviderTransientError(err)
 		}
 
+		if resp.StatusCode == http.StatusNotFound {
+			return t, customerror.TorrentNotFoundError
+		}
 		if resp.StatusCode != http.StatusOK {
-			return t, fmt.Errorf("realdebrid API error: Status: %d", resp.StatusCode)
+			return t, customerror.NewProviderTransientError(fmt.Errorf("realdebrid API error: Status: %d", resp.StatusCode))
 		}
 
 		debridStatus := data.Status
@@ -614,22 +655,29 @@ func (r *RealDebrid) CheckStatus(t *types.Torrent) (*types.Torrent, error) {
 			if len(t.Files) == 0 {
 				return t, fmt.Errorf("no valid files found")
 			}
+			if selections >= maxFileSelectionRounds {
+				return t, customerror.NewError(fmt.Errorf("torrent %s: file selection did not take after %d tries", t.Name, selections), http.StatusBadGateway, "file_selection_stuck", false, false)
+			}
+			selections++
 			filesId := make([]string, 0)
 			for _, f := range t.Files {
 				filesId = append(filesId, f.Id)
 			}
 
 			selectURL := fmt.Sprintf("/torrents/selectFiles/%s", t.Id)
-			selectResp, err := r.doPostForm(selectURL, map[string]string{"files": strings.Join(filesId, ",")}, nil)
+			selectResp, err := r.doPostFormWithClient(ctx, r.client, r.Host+selectURL, map[string]string{"files": strings.Join(filesId, ",")}, nil, nil)
 			if err != nil {
-				return t, err
+				if ctx.Err() != nil {
+					return t, ctx.Err()
+				}
+				return t, customerror.NewProviderTransientError(err)
 			}
 
 			if selectResp.StatusCode != http.StatusNoContent {
 				if selectResp.StatusCode == 509 {
 					return nil, customerror.TooManyActiveDownloadsError
 				}
-				return t, fmt.Errorf("realdebrid API error: Status: %d", selectResp.StatusCode)
+				return t, customerror.NewProviderTransientError(fmt.Errorf("realdebrid API error: Status: %d", selectResp.StatusCode))
 			}
 			continue
 		} else if debridStatus == "downloaded" {

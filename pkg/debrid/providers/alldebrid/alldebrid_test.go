@@ -1,6 +1,7 @@
 package alldebrid
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -141,7 +142,7 @@ func TestCheckStatusRestartsStatusSeven(t *testing.T) {
 
 	ad := testAllDebrid(server.URL + "/v4.1")
 	torrent := &debridTypes.Torrent{Id: "42", DownloadUncached: true}
-	got, err := ad.CheckStatus(torrent)
+	got, err := ad.CheckStatus(context.Background(), torrent)
 	if err != nil {
 		t.Fatalf("CheckStatus() error = %v", err)
 	}
@@ -177,7 +178,7 @@ func TestCheckStatusBoundsStatusSevenRetries(t *testing.T) {
 
 	ad := testAllDebrid(server.URL)
 	torrent := &debridTypes.Torrent{Id: "42", DownloadUncached: true}
-	got, err := ad.CheckStatus(torrent)
+	got, err := ad.CheckStatus(context.Background(), torrent)
 	if err == nil || !strings.Contains(err.Error(), "remained at status code 7") {
 		t.Fatalf("CheckStatus() error = %v, want bounded status code 7 error", err)
 	}
@@ -210,7 +211,7 @@ func TestCheckStatusDoesNotRestartTerminalStatus(t *testing.T) {
 
 	ad := testAllDebrid(server.URL)
 	torrent := &debridTypes.Torrent{Id: "42", DownloadUncached: true}
-	got, err := ad.CheckStatus(torrent)
+	got, err := ad.CheckStatus(context.Background(), torrent)
 	if err == nil || !strings.Contains(err.Error(), "status code 10") {
 		t.Fatalf("CheckStatus() error = %v, want terminal status code 10 error", err)
 	}

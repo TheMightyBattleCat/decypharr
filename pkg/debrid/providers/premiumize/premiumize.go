@@ -212,14 +212,15 @@ func (pm *Premiumize) applySubmittedTorrent(t *types.Torrent, data transferCreat
 	}
 }
 
-func (pm *Premiumize) CheckStatus(t *types.Torrent) (*types.Torrent, error) {
-	return pm.UpdateAndReturnTorrent(t)
+func (pm *Premiumize) CheckStatus(ctx context.Context, t *types.Torrent) (*types.Torrent, error) {
+	if err := pm.UpdateTorrent(t); err != nil {
+		return t, customerror.NewProviderTransientError(err)
+	}
+	return pm.statusResult(t)
 }
 
-func (pm *Premiumize) UpdateAndReturnTorrent(t *types.Torrent) (*types.Torrent, error) {
-	if err := pm.UpdateTorrent(t); err != nil {
-		return t, err
-	}
+// statusResult turns a freshly read status into CheckStatus's answer.
+func (pm *Premiumize) statusResult(t *types.Torrent) (*types.Torrent, error) {
 	if t.Status == types.TorrentStatusDownloaded {
 		return t, nil
 	}

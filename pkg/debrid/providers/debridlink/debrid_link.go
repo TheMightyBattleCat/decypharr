@@ -238,12 +238,12 @@ func (dl *DebridLink) UpdateTorrent(t *types.Torrent) error {
 		return fmt.Errorf("error getting torrent")
 	}
 	if res.Value == nil {
-		return fmt.Errorf("torrent not found")
+		return customerror.TorrentNotFoundError
 	}
 	dt := *res.Value
 
 	if len(dt) == 0 {
-		return fmt.Errorf("torrent not found")
+		return customerror.TorrentNotFoundError
 	}
 	data := dt[0]
 	status := types.TorrentStatusDownloading
@@ -371,11 +371,11 @@ func (dl *DebridLink) SubmitMagnet(t *types.Torrent) (*types.Torrent, error) {
 	return t, nil
 }
 
-func (dl *DebridLink) CheckStatus(torrent *types.Torrent) (*types.Torrent, error) {
+func (dl *DebridLink) CheckStatus(ctx context.Context, torrent *types.Torrent) (*types.Torrent, error) {
 	for {
 		err := dl.UpdateTorrent(torrent)
 		if err != nil || torrent == nil {
-			return torrent, err
+			return torrent, customerror.NewProviderTransientError(err)
 		}
 		switch torrent.Status {
 		case types.TorrentStatusDownloading:

@@ -510,12 +510,12 @@ func (tb *Torbox) updateTorrentWithClient(client *request.Client, t *types.Torre
 	return nil
 }
 
-func (tb *Torbox) CheckStatus(torrent *types.Torrent) (*types.Torrent, error) {
+func (tb *Torbox) CheckStatus(ctx context.Context, torrent *types.Torrent) (*types.Torrent, error) {
 	for {
 		err := tb.updateTorrentWithClient(tb.submissionClient(), torrent)
 
 		if err != nil || torrent == nil {
-			return torrent, err
+			return torrent, customerror.NewProviderTransientError(err)
 		}
 
 		switch torrent.Status {

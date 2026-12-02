@@ -1,6 +1,7 @@
 package torbox
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -58,7 +59,7 @@ func TestSubmissionRequestsUseDedicatedClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SubmitMagnet() error = %v", err)
 	}
-	if _, err := tb.CheckStatus(added); err != nil {
+	if _, err := tb.CheckStatus(context.Background(), added); err != nil {
 		t.Fatalf("CheckStatus() error = %v", err)
 	}
 

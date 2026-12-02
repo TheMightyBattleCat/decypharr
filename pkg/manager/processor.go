@@ -290,18 +290,35 @@ func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
 		DownloadUncached: entry.DownloadUncached,
 	}
 
-	dbT, err := client.CheckStatus(debridTorrent)
+	ctx := m.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dbT, err := client.CheckStatus(ctx, debridTorrent)
 	if err != nil {
-		m.logger.Error().Err(err).Str("name", entry.Name).Msg("Error checking status")
-		entry.MarkAsError(err)
+		// Only a complete answer ends the download: the provider no
+		// longer has the torrent, or reports it failed. Anything else (an
+		// outage, an unreadable answer, a stuck file selection, shutdown)
+		// keeps the row downloading for the next pass. The provider's
+		// copy is never deleted here: a long uncached download would lose
+		// its progress.
+		dead := dbT != nil && dbT.Status == debridTypes.TorrentStatusError
+		if errors.Is(err, customerror.TorrentNotFoundError) || dead {
+			m.logger.Error().Err(err).Str("name", entry.Name).Msg("Error checking status")
+			entry.MarkAsError(err)
+			_ = m.queue.Update(entry)
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		entry.ErrorCount++
+		entry.LastError = err.Error()
+		now := time.Now()
+		entry.LastErrorTime = &now
+		m.logger.Warn().Err(err).Str("name", entry.Name).Int("failed_polls", entry.ErrorCount).
+			Msg("Status check failed; the download stays queued and is asked again")
 		_ = m.queue.Update(entry)
-
-		// Delete from debrid on error
-		go func() {
-			if dbT != nil && dbT.Id != "" {
-				_ = client.DeleteTorrent(dbT.Id)
-			}
-		}()
 		return
 	}
 
@@ -516,7 +533,7 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 		}
 		_logger.Info().Str("id", dbt.Id).Msgf("Entry: %s submitted to %s", dbt.Name, db.Config().Name)
 
-		torrent, err := db.CheckStatus(dbt)
+		torrent, err := db.CheckStatus(ctx, dbt)
 		reported := errors.Is(err, customerror.TorrentNotCachedError)
 		if reported {
 			m.hearsay.RecordAdd(decision, false)
