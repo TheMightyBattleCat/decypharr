@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,6 +73,22 @@ func isForcedMissing(messageID string) bool {
 // DownloadTimeout windows to land, and any success clears the streak.
 const maxDownloadTimeoutStreak = 3
 
+// bodyIdleDivisor sets a fetch's body idle deadline to DownloadTimeout
+// divided by it (20 s of the default 60 s): a provider that stops sending,
+// before the status line or partway through the body, then fails inside
+// the fetch's window and failover asks the next provider. At the full
+// NNTP idle deadline (60 s plus the janitor's sweep) DownloadTimeout ran
+// out first, and every try began on the stalled provider again.
+const bodyIdleDivisor = 3
+
+// segmentTimeouts is what the timed-out fetches of one segment heard:
+// the providers that timed out on it (the next fetch asks them last) and
+// every provider that gave any outcome for it (the pad waits for them all).
+type segmentTimeouts struct {
+	timedOut []string
+	heard    []string
+}
+
 // noteDownloadTimeout records one DownloadTimeout expiry for segIdx and returns
 // the resulting consecutive count.
 func (sf *SegmentFetcher) noteDownloadTimeout(segIdx int) int {
@@ -81,16 +98,80 @@ func (sf *SegmentFetcher) noteDownloadTimeout(segIdx int) int {
 	return sf.timeoutStreak[segIdx]
 }
 
+// noteTimeoutOutcomes adds what each provider answered in one timed-out
+// fetch of segIdx to its record.
+func (sf *SegmentFetcher) noteTimeoutOutcomes(segIdx int, outcomes []nntp.ProviderOutcome) {
+	if len(outcomes) == 0 {
+		return
+	}
+	sf.timeoutStreakMu.Lock()
+	defer sf.timeoutStreakMu.Unlock()
+	if sf.timeoutHosts == nil {
+		sf.timeoutHosts = make(map[int]*segmentTimeouts)
+	}
+	rec := sf.timeoutHosts[segIdx]
+	if rec == nil {
+		rec = &segmentTimeouts{}
+		sf.timeoutHosts[segIdx] = rec
+	}
+	for _, o := range outcomes {
+		if o.Kind == "timeout" && !slices.Contains(rec.timedOut, o.Host) {
+			rec.timedOut = append(rec.timedOut, o.Host)
+		}
+		if !slices.Contains(rec.heard, o.Host) {
+			rec.heard = append(rec.heard, o.Host)
+		}
+	}
+}
+
+// timedOutHosts returns the providers that timed out on segIdx since its
+// last success, for the next fetch to ask last.
+func (sf *SegmentFetcher) timedOutHosts(segIdx int) []string {
+	sf.timeoutStreakMu.Lock()
+	defer sf.timeoutStreakMu.Unlock()
+	if rec := sf.timeoutHosts[segIdx]; rec != nil {
+		return slices.Clone(rec.timedOut)
+	}
+	return nil
+}
+
+// unheardProviders returns the configured providers no timed-out fetch of
+// segIdx has had an outcome from (nil without a client).
+func (sf *SegmentFetcher) unheardProviders(segIdx int) []string {
+	if sf.client == nil {
+		return nil
+	}
+	sf.timeoutStreakMu.Lock()
+	defer sf.timeoutStreakMu.Unlock()
+	var heard []string
+	if rec := sf.timeoutHosts[segIdx]; rec != nil {
+		heard = rec.heard
+	}
+	var unheard []string
+	for _, h := range sf.client.ProviderHosts() {
+		if !slices.Contains(heard, h) {
+			unheard = append(unheard, h)
+		}
+	}
+	return unheard
+}
+
 // clearDownloadTimeout forgets any timeout streak for segIdx. Called on every
 // successful download so a segment that is merely slow (or briefly unreachable)
 // never accumulates its way to a permanent verdict.
 func (sf *SegmentFetcher) clearDownloadTimeout(segIdx int) {
 	sf.timeoutStreakMu.Lock()
 	defer sf.timeoutStreakMu.Unlock()
-	if len(sf.timeoutStreak) == 0 {
+	if len(sf.timeoutStreak) == 0 && len(sf.timeoutHosts) == 0 {
 		return
 	}
 	delete(sf.timeoutStreak, segIdx)
+	delete(sf.timeoutHosts, segIdx)
+}
+
+// hadTimeout reports whether some provider timed out in outcomes.
+func hadTimeout(outcomes []nntp.ProviderOutcome) bool {
+	return slices.ContainsFunc(outcomes, func(o nntp.ProviderOutcome) bool { return o.Kind == "timeout" })
 }
 
 // articleUnservable reports whether err means no provider can serve the
@@ -111,10 +192,17 @@ func articleUnservable(err error) bool {
 //
 // A fetch the caller walked away from (DFS's no-progress watchdog, a closed
 // player) or the fetcher's own shutdown says nothing about the article and is
-// not counted. "Ran out of time" arrives in two shapes that both count:
+// not counted. "Ran out of time" arrives in three shapes that all count:
 // context.DeadlineExceeded when DownloadTimeout expires on an article that
-// keeps trickling just under the NNTP idle deadline, and
-// *nntp.Error{ErrorTypeTimeout} when the connection goes idle first.
+// keeps trickling just under the body idle deadline,
+// *nntp.Error{ErrorTypeTimeout} when the connection goes idle first, and
+// another provider's failure (a refusal, a hang-up) after one timed out.
+//
+// The pad also waits until every configured provider has had an outcome
+// in one of the segment's timed-out fetches: a provider the earlier tries
+// never reached may hold the article. A provider that is never reached
+// (down for good, over its quota) holds the pad back for at most
+// maxDownloadTimeoutStreak more tries, so no segment loops for good.
 //
 // Never on a verification read (ContextWithoutPadding): the conversion exists
 // so playback can pad a wedged article, and a verification read never pads -
@@ -125,25 +213,38 @@ func articleUnservable(err error) bool {
 // streak still counts, so the next playback read escalates as before.
 func (sf *SegmentFetcher) escalateTimeoutStreak(ctx context.Context, segIdx int, err error, timeout time.Duration) error {
 	isCtxDeadline := errors.Is(err, context.DeadlineExceeded)
-	if !isCtxDeadline && !nntp.IsTimeoutError(err) {
+	outcomes := nntp.FailoverOutcomes(err)
+	if !isCtxDeadline && !nntp.IsTimeoutError(err) && (!hadTimeout(outcomes) || articleUnservable(err)) {
 		return err
 	}
 	if ctx.Err() != nil || sf.ctx.Err() != nil {
 		return err
 	}
 	streak := sf.noteDownloadTimeout(segIdx)
+	sf.noteTimeoutOutcomes(segIdx, outcomes)
 	if streak < maxDownloadTimeoutStreak || paddingDisabled(ctx) {
+		return err
+	}
+	if unheard := sf.unheardProviders(segIdx); len(unheard) > 0 && streak < 2*maxDownloadTimeoutStreak {
+		sf.logger.Debug().
+			Int("segment", segIdx).
+			Int("timeouts", streak).
+			Strs("unheard", unheard).
+			Msg("segment timed out again; not padding before every provider was asked")
 		return err
 	}
 	shape := "nntp_idle_timeout"
 	if isCtxDeadline {
 		shape = "download_timeout"
+	} else if !nntp.IsTimeoutError(err) {
+		shape = "timeout_then_failure"
 	}
 	sf.logger.Warn().
 		Int("segment", segIdx).
 		Int("timeouts", streak).
 		Dur("download_timeout", timeout).
 		Str("shape", shape).
+		Strs("timed_out", sf.timedOutHosts(segIdx)).
 		Msg("segment repeatedly timed out; treating as unfetchable")
 	// The verdict is made and the slot ends up OnDisk (padded) or Failed
 	// either way, so stop tracking this segment rather than retaining an
@@ -183,6 +284,10 @@ type SegmentFetcher struct {
 	// be retried forever - see noteDownloadTimeout.
 	timeoutStreak   map[int]int
 	timeoutStreakMu sync.Mutex
+	// timeoutHosts is, per segment with a streak, which providers timed
+	// out and which had any outcome; under timeoutStreakMu, made on first
+	// use and cleared with the streak.
+	timeoutHosts map[int]*segmentTimeouts
 
 	// Committed articles whose yEnc part number matched their segment number,
 	// counted up to partNumberTrust - see articleMismatch.
@@ -520,6 +625,7 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 
 	downloadCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	bodyIdle := timeout / bodyIdleDivisor
 
 	// Test hook (DECYPHARR_FORCE_MISSING_SEGMENTS): treat this article as
 	// permanently missing without ever touching the network, so E2E tests can
@@ -533,8 +639,10 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 		// ExecuteWithFailover already retries per provider and across providers —
 		// a single call is sufficient.  An outer retry loop would multiply the
 		// total attempts by retries×providers, leading to very long failure times.
+		// A provider that timed out on this segment since its last
+		// success is asked last, so this try starts elsewhere.
 		execStart := time.Now()
-		err = sf.client.ExecuteWithFailover(downloadCtx, func(conn *nntp.Connection) error {
+		err = sf.client.ExecuteWithFailoverAvoiding(downloadCtx, sf.timedOutHosts(segIdx), func(conn *nntp.Connection) error {
 			connStart := time.Now()
 			defer func() { phases.onConn += time.Since(connStart) }()
 
@@ -553,7 +661,7 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 
 			// Stream the decoded body into the chosen tier.
 			timed := &timedWriter{w: writer}
-			n, meta, err := conn.StreamBodyMeta(messageID, timed)
+			n, meta, err := conn.StreamBodyMetaIdle(messageID, timed, bodyIdle)
 			phases.store += timed.spent
 			if err != nil {
 				writer.Discard()

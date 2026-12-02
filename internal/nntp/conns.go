@@ -81,6 +81,10 @@ const (
 // connection.
 var errBodyNotConsumed = fmt.Errorf("yEnc decoder did not read the reply to its end: %w", nntpyenc.ErrDataCorruption)
 
+// errStreamIdle marks a reply that stopped arriving for a whole idle
+// deadline, before its status line or partway through its body.
+var errStreamIdle = errors.New("no bytes arrived")
+
 func (b *bodyReader) Read(p []byte) (int, error) {
 	if b.c.bodyTail&respTerminatorMask == respTerminator {
 		// The reply's terminator has been handed over and the decoder
@@ -169,7 +173,7 @@ func (c *Connection) nextBodyWithIdleDeadline(idle time.Duration) (nntpyenc.Body
 		// the race-free signal is "did we make progress within the
 		// deadline?". If not, format as a stall error.
 		if nanotimeNow()-c.lastProgressNS.Load() > int64(idle) {
-			err = fmt.Errorf("stream idle for %s: %w", idle, err)
+			err = fmt.Errorf("stream idle for %s: %w: %w", idle, errStreamIdle, err)
 		}
 	}
 	return res, err
@@ -793,9 +797,33 @@ func (c *Connection) StreamBody(messageID string, w io.Writer) (int64, error) {
 // pwrite plus an exclusive buffer-lock acquisition; segment readers only see
 // bytes after Finalize, so one Write per article adds no visible latency.
 func (c *Connection) StreamBodyMeta(messageID string, w io.Writer) (int64, *YencMetadata, error) {
+	return c.streamBodyMeta(messageID, w, timeouts.StreamBodyTimeout, false)
+}
+
+// StreamBodyMetaIdle is StreamBodyMeta with its own idle deadline, for a
+// caller whose whole fetch has a deadline of its own: a server that stops
+// sending (before the status line or partway through the body) for idle
+// fails with a timeout, which failover answers by asking the next
+// provider. With the default deadline the caller's own ran out first, so
+// the stalled provider was asked again on every try.
+func (c *Connection) StreamBodyMetaIdle(messageID string, w io.Writer, idle time.Duration) (int64, *YencMetadata, error) {
+	return c.streamBodyMeta(messageID, w, idle, true)
+}
+
+func (c *Connection) streamBodyMeta(messageID string, w io.Writer, idle time.Duration, stallIsTimeout bool) (int64, *YencMetadata, error) {
 	start := time.Now()
-	res, err := c.requestBody(messageID, timeouts.StreamBodyTimeout)
+	res, err := c.requestBody(messageID, idle)
 	if err != nil {
+		if stallIsTimeout && errors.Is(err, errStreamIdle) {
+			// The janitor's close reads as a connection error; the
+			// provider gave no answer in time, and the reader counts
+			// timeouts towards a pad.
+			var ne *Error
+			if errors.As(err, &ne) && ne.Err != nil {
+				err = ne.Err
+			}
+			return 0, nil, NewTimeoutError(err)
+		}
 		return 0, nil, err
 	}
 	// Body routing times the download, not the caller: the write to w (a

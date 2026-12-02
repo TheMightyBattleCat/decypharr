@@ -452,8 +452,28 @@ func isIdleExpired(lastUsed time.Time, now time.Time) bool {
 // marked partial (PartialNotFoundError), unless a provider on its backbone
 // answered for it.
 func (c *Client) ExecuteWithFailover(ctx context.Context, fn func(conn *Connection) error) error {
-	_, err := c.executeWithFailover(ctx, providerExclusions{}, fn)
+	_, err := c.executeWithFailover(ctx, providerExclusions{}, nil, fn)
 	return err
+}
+
+// ExecuteWithFailoverAvoiding is ExecuteWithFailover that asks the providers
+// named by avoidHosts only once no other provider can give a connection: for
+// a caller retrying an article those providers timed out on, so its next
+// try starts elsewhere. They are put back, not left out: if the others are
+// excluded (430), busy-failed or cooling down, the avoided ones are asked
+// as usual, and what they answer counts as it always does.
+func (c *Client) ExecuteWithFailoverAvoiding(ctx context.Context, avoidHosts []string, fn func(conn *Connection) error) error {
+	_, err := c.executeWithFailover(ctx, providerExclusions{}, avoidHosts, fn)
+	return err
+}
+
+// ProviderHosts returns the configured providers' hosts, in priority order.
+func (c *Client) ProviderHosts() []string {
+	hosts := make([]string, 0, len(c.providers))
+	for _, p := range c.providers {
+		hosts = append(hosts, p.Host)
+	}
+	return hosts
 }
 
 // ExecuteWithFailoverExcept is ExecuteWithFailover with the providers named
@@ -478,12 +498,33 @@ func (c *Client) ExecuteWithFailoverExcept(ctx context.Context, exceptHosts []st
 			exclusions.excludeHost(h)
 		}
 	}
-	return c.executeWithFailover(ctx, exclusions, fn)
+	return c.executeWithFailover(ctx, exclusions, nil, fn)
 }
 
 // executeWithFailover is ExecuteWithFailover starting from exclusions, and
-// returning the host of the provider fn succeeded on.
-func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExclusions, fn func(conn *Connection) error) (string, error) {
+// returning the host of the provider fn succeeded on. The providers named
+// by avoid are left out until no other one gives a connection, then put
+// back (see ExecuteWithFailoverAvoiding).
+func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExclusions, avoid []string, fn func(conn *Connection) error) (string, error) {
+	// avoided holds the avoid hosts still left out. None of them is asked
+	// while it is, so none can be in exclusions for an answer of its own.
+	var avoided []string
+	for _, h := range avoid {
+		if h == "" || slices.Contains(avoided, h) {
+			continue
+		}
+		if _, already := exclusions.hosts[h]; already {
+			continue
+		}
+		exclusions.excludeHost(h)
+		avoided = append(avoided, h)
+	}
+	putBackAvoided := func() {
+		for _, h := range avoided {
+			delete(exclusions.hosts, h)
+		}
+		avoided = nil
+	}
 	var lastErr error
 	// outcomes records what each provider actually answered, so a caller
 	// that turns this into a verdict - the reader pads a segment and queues
@@ -565,13 +606,22 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 
 	for providerAttempts := 0; providerAttempts < len(c.providers); providerAttempts++ {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			// Ran out of time: the outcomes say which providers were
+			// asked, so a caller trying again can start elsewhere.
+			return "", withOutcomes(ctx.Err(), outcomes)
 		}
 
 		checkoutStart := nanotimeNow()
 		conn, connProvider, err := c.getAnyAvailableConnection(ctx, exclusions)
 		if err == nil {
 			c.timing.checkout.observe(time.Duration(nanotimeNow() - checkoutStart))
+		}
+		if err != nil && len(avoided) > 0 && ctx.Err() == nil {
+			// No other provider gives a connection: ask the avoided ones
+			// after all. This pass asked nobody, so it does not count.
+			putBackAvoided()
+			providerAttempts--
+			continue
 		}
 		if err != nil {
 			// Not an answer about the article: keep the last provider's
@@ -651,6 +701,10 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 						retryExclusions.excludeHost(failedProvider.Host)
 						newConn, newProvider, connErr := c.getAnyAvailableConnection(ctx, retryExclusions)
 						if connErr != nil {
+							newConn, newProvider, connErr = c.getAnyAvailableConnection(ctx, exclusions)
+						}
+						if connErr != nil && len(avoided) > 0 && ctx.Err() == nil {
+							putBackAvoided()
 							newConn, newProvider, connErr = c.getAnyAvailableConnection(ctx, exclusions)
 						}
 						if connErr != nil {
@@ -761,8 +815,9 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 		} else if customerror.IsPanicError(err) {
 			exclusions.excludeHost(failedProvider.Host)
 		} else {
-			// Unknown error type - return immediately
-			return "", err
+			// Unknown error type (fn's own, such as its deadline) -
+			// return immediately, with what each provider answered.
+			return "", withOutcomes(err, outcomes)
 		}
 	}
 
@@ -860,6 +915,9 @@ func outcomeKind(err error) string {
 	}
 	var nntpErr *Error
 	if !errors.As(err, &nntpErr) {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "timeout" // fn ran out of its caller's time on this provider
+		}
 		return "other"
 	}
 	switch nntpErr.Type {
