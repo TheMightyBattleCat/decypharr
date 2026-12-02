@@ -191,7 +191,7 @@ func TestTorrentEntryNameIsOneFolderName(t *testing.T) {
 	g := newGuardTree(t)
 	req := &ImportRequest{DownloadFolder: g.downloads, Magnet: &utils.Magnet{InfoHash: "abc", Name: ""}}
 	req.Arr = arr.New("sonarr", "", "", false, nil, "", "")
-	entry := newTorrentQueueEntry(req, debridTypes.TorrentStatusQueued)
+	entry := newTorrentQueueEntry(req, filepath.Join(g.downloads, "sonarr"), debridTypes.TorrentStatusQueued)
 	if entry.Name != "abc" || filepath.Dir(entry.ContentPath) != filepath.Join(g.downloads, "sonarr") {
 		t.Fatalf("no dn: name %q content path %q", entry.Name, entry.ContentPath)
 	}

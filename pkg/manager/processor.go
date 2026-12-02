@@ -41,16 +41,20 @@ func (m *Manager) AddNewTorrent(ctx context.Context, importReq *ImportRequest) e
 }
 
 func (m *Manager) addNewTorrent(ctx context.Context, importReq *ImportRequest) error {
+	savePath, err := entrySavePath(importReq.DownloadFolder, importReq.Arr.Name)
+	if err != nil {
+		return err
+	}
 	debridTorrent, err := m.SendToDebrid(ctx, importReq)
 	if err != nil {
 		if isTooManyActiveDownloads(err) {
 			m.logger.Warn().Msgf("Too many active downloads, marking as queued: %s", importReq.Magnet.Name)
-			return m.queueTorrentRetry(importReq)
+			return m.queueTorrentRetry(importReq, savePath)
 		}
 		return fmt.Errorf("failed to submit torrent to debrid: %w", err)
 	}
 
-	torrent := newTorrentQueueEntry(importReq, debridTypes.TorrentStatusQueued)
+	torrent := newTorrentQueueEntry(importReq, savePath, debridTypes.TorrentStatusQueued)
 	torrent.DownloadUncached = debridTorrent.DownloadUncached
 	applyDebridTorrentToEntry(torrent, debridTorrent)
 
@@ -105,8 +109,8 @@ func (m *Manager) processTorrentJob(ctx context.Context, job *Job) error {
 	return nil
 }
 
-func (m *Manager) queueTorrentRetry(importReq *ImportRequest) error {
-	torrent := newTorrentQueueEntry(importReq, debridTypes.TorrentStatusQueued)
+func (m *Manager) queueTorrentRetry(importReq *ImportRequest, savePath string) error {
+	torrent := newTorrentQueueEntry(importReq, savePath, debridTypes.TorrentStatusQueued)
 	if err := m.queue.Add(torrent); err != nil {
 		return fmt.Errorf("failed to add torrent to queue: %w", err)
 	}
@@ -125,7 +129,19 @@ func (m *Manager) queueTorrentRetry(importReq *ImportRequest) error {
 	return nil
 }
 
-func newTorrentQueueEntry(importReq *ImportRequest, status debridTypes.TorrentStatus) *storage.Entry {
+// entrySavePath is the folder a new entry is saved under: root joined with
+// its category. The category must be empty (root itself) or one plain folder
+// name, so it can never lead outside root.
+func entrySavePath(root, category string) (string, error) {
+	if category != "" && !utils.IsPathElement(category) {
+		return "", fmt.Errorf("invalid category %q: it must be one folder name", category)
+	}
+	return filepath.Join(root, category), nil
+}
+
+// newTorrentQueueEntry builds the queue row for importReq; savePath comes
+// from entrySavePath.
+func newTorrentQueueEntry(importReq *ImportRequest, savePath string, status debridTypes.TorrentStatus) *storage.Entry {
 	now := time.Now()
 	torrent := &storage.Entry{
 		InfoHash:         importReq.Magnet.InfoHash,
@@ -136,7 +152,7 @@ func newTorrentQueueEntry(importReq *ImportRequest, status debridTypes.TorrentSt
 		Bytes:            importReq.Magnet.Size,
 		Magnet:           importReq.Magnet.Link,
 		Category:         importReq.Arr.Name,
-		SavePath:         filepath.Join(importReq.DownloadFolder, importReq.Arr.Name),
+		SavePath:         savePath,
 		Status:           status,
 		State:            storage.EntryStateDownloading,
 		Progress:         0,

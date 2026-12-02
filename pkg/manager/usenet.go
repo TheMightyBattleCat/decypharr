@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -31,6 +30,10 @@ func (m *Manager) AddNewNZB(ctx context.Context, req *ImportRequest) (string, er
 	if req.Arr == nil {
 		return "", fmt.Errorf("arr is required")
 	}
+	savePath, err := entrySavePath(req.DownloadFolder, req.Arr.Name)
+	if err != nil {
+		return "", err
+	}
 
 	m.logger.Info().
 		Str("name", req.Name).
@@ -52,7 +55,7 @@ func (m *Manager) AddNewNZB(ctx context.Context, req *ImportRequest) (string, er
 		Protocol:         config.ProtocolNZB,
 		Magnet:           stagedPath,
 		Category:         req.Arr.Name,
-		SavePath:         filepath.Join(req.DownloadFolder, req.Arr.Name),
+		SavePath:         savePath,
 		Status:           debridTypes.TorrentStatusQueued,
 		State:            storage.EntryStateDownloading,
 		Progress:         0,
