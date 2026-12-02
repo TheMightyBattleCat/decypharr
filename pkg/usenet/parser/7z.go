@@ -68,7 +68,12 @@ func (p *SevenZParser) Process(ctx context.Context, group *FileGroup, passwords 
 	defer cleanup()
 
 	// An encrypted header (7z -mhe) needs the password before anything can
-	// be listed; a plain one opens with any candidate.
+	// be listed; a plain one opens with any candidate. The library derives
+	// that key at the archive's stated cost and cannot be stopped, so a
+	// header that asks for more rounds than 7-Zip writes is refused first.
+	if cycles, ok := sevenZipHeaderKDFCycles(readerAt, size); ok && 1<<cycles > max7zKDFIterations {
+		return nil, fmt.Errorf("7z header asks for 2^%d key rounds; refused", cycles)
+	}
 	tries := passwords
 	if len(tries) == 0 {
 		tries = []string{""}
