@@ -172,6 +172,10 @@ func (c *Collector) collect() *Snapshot {
 			Active:  queue.ActiveCount(),
 		}
 	}
+	if since, lastErr := c.mgr.DataDiskFull(); !since.IsZero() {
+		snap.Queue.DiskFullSince = &since
+		snap.Queue.DiskFullError = lastErr
+	}
 
 	// --- Arrs ---
 	arrs := c.mgr.Arr().GetAll()

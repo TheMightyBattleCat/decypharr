@@ -128,6 +128,10 @@ type Manager struct {
 	// re-fires before the previous pass has updated the queue row.
 	processingEntries *xsync.Map[string, struct{}]
 
+	// Finished downloads whose entry could not be written to the data
+	// disk: they stay queued and are tried again after a back-off.
+	entrySave entrySaveState
+
 	// Set when restoreActiveDownloadJobs has resubmitted the persisted queue.
 	// Until then a Queued entry may still be waiting for its job.
 	queueRestored atomic.Bool

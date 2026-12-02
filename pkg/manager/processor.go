@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
@@ -186,6 +189,11 @@ func (m *Manager) processQueuedEntries() {
 		if entry.IsDownloading {
 			continue
 		}
+		// A finished download whose entry save failed on the data disk
+		// waits out its back-off before the save is tried again.
+		if m.entrySave.waiting(entry.InfoHash, time.Now()) {
+			continue
+		}
 		// Skip if a previous tick's goroutine hasn't finished yet for this hash.
 		if _, loaded := m.processingEntries.LoadOrStore(entry.InfoHash, struct{}{}); loaded {
 			continue
@@ -353,17 +361,29 @@ func (m *Manager) processAction(entry *storage.Entry) {
 	}
 
 	// Now add entry to the main storage
-	if err := m.AddOrUpdate(entry, func(t *storage.Entry) {
+	if err := saveCompletedEntry(m, entry, func(t *storage.Entry) {
 		m.InvalidateEntryCache()
 		if err := m.RefreshMount(); err != nil {
 			m.logger.Error().Err(err).Msg("Mount refresh failed")
 		}
 	}); err != nil {
+		if isDataDiskWriteError(err) {
+			// Our own state could not be written: the release is fine.
+			// The job stays queued (never Failed, which the Arr would
+			// blocklist) and the queue pass saves it again later.
+			retryIn := m.entrySave.failed(entry.InfoHash, err, time.Now())
+			m.logger.Error().Err(err).Str("name", entry.Name).Dur("retry_in", retryIn).
+				Msg("Data disk full or not writable: the completed download stays queued and is saved again later")
+			entry.IsDownloading = false
+			_ = m.queue.Update(entry)
+			return
+		}
 		m.logger.Error().Err(err).Str("name", entry.Name).Msg("Failed to persist completed download")
 		entry.MarkAsError(err)
 		_ = m.queue.Update(entry)
 		return
 	}
+	m.entrySave.saved(entry.InfoHash)
 	err := m.downloader.download(entry)
 	if err != nil {
 		if errors.Is(err, context.Canceled) && m.ctx.Err() != nil {
@@ -527,4 +547,95 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 	}
 	joinedErrors := errors.Join(errs...)
 	return nil, fmt.Errorf("failed to process torrent: %w", joinedErrors)
+}
+
+// saveCompletedEntry writes a finished download's entry to the main
+// store. Tests replace it to make that one write fail.
+var saveCompletedEntry = func(m *Manager, entry *storage.Entry, callback func(t *storage.Entry)) error {
+	return m.AddOrUpdate(entry, callback)
+}
+
+// Back-off between tries to save a finished download's entry after the
+// data disk refused the write. Kept short: the queue pass (30 s by
+// default) sets the pace; this only stops a fast pass from hammering a
+// full disk.
+const (
+	entrySaveRetryFirst = 5 * time.Second
+	entrySaveRetryMax   = 20 * time.Second
+)
+
+// isDataDiskWriteError reports whether a store error is the disk refusing
+// a write (full, over quota, file too large, or another I/O error on a
+// store file), as opposed to an entry that cannot be encoded.
+func isDataDiskWriteError(err error) bool {
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EFBIG) || errors.Is(err, syscall.EDQUOT) {
+		return true
+	}
+	_, ok := errors.AsType[*fs.PathError](err)
+	return ok
+}
+
+type entrySaveRetry struct {
+	next  time.Time
+	delay time.Duration
+}
+
+// entrySaveState tracks finished downloads whose entry save failed on the
+// data disk. The zero value is ready to use.
+type entrySaveState struct {
+	mu      sync.Mutex
+	retry   map[string]entrySaveRetry
+	since   time.Time // first failed save since the last good one; zero when none
+	lastErr string
+}
+
+// failed records a failed save and returns the wait before the next try.
+func (s *entrySaveState) failed(infoHash string, err error, now time.Time) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.retry == nil {
+		s.retry = make(map[string]entrySaveRetry)
+	}
+	for h, r := range s.retry {
+		if now.Sub(r.next) > time.Hour { // the row went away meanwhile
+			delete(s.retry, h)
+		}
+	}
+	delay := entrySaveRetryFirst
+	if r, ok := s.retry[infoHash]; ok {
+		delay = min(2*r.delay, entrySaveRetryMax)
+	}
+	s.retry[infoHash] = entrySaveRetry{next: now.Add(delay), delay: delay}
+	if s.since.IsZero() {
+		s.since = now
+	}
+	s.lastErr = err.Error()
+	return delay
+}
+
+// saved clears the back-off for infoHash and the disk-full flag: a write
+// went through.
+func (s *entrySaveState) saved(infoHash string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.retry, infoHash)
+	s.since = time.Time{}
+	s.lastErr = ""
+}
+
+// waiting reports whether infoHash's next save try is still in the future.
+func (s *entrySaveState) waiting(infoHash string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.retry[infoHash]
+	return ok && now.Before(r.next)
+}
+
+// DataDiskFull reports since when finished downloads could not be saved
+// to the data disk, with the last write error; a zero time when the last
+// save went through.
+func (m *Manager) DataDiskFull() (since time.Time, lastErr string) {
+	m.entrySave.mu.Lock()
+	defer m.entrySave.mu.Unlock()
+	return m.entrySave.since, m.entrySave.lastErr
 }

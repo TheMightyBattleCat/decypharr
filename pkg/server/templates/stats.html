@@ -236,6 +236,7 @@
                             <div class="text-xs text-base-content/70">Pending</div>
                             <div class="font-bold text-warning text-xl" id="queue-pending">-</div>
                         </div>
+                        <div class="mt-2 text-error text-sm font-bold hidden" id="queue-disk-full">Data disk full: finished downloads wait to be saved</div>
                     </div>
                 </div>
 
@@ -1481,6 +1482,9 @@
             // Queue stats
             if (stats.queue) {
                 document.getElementById('queue-pending').textContent = formatNumber(stats.queue.pending || 0);
+                const diskFull = document.getElementById('queue-disk-full');
+                diskFull.classList.toggle('hidden', !stats.queue.disk_full_since);
+                diskFull.title = stats.queue.disk_full_error || '';
             }
 
             // Hearsay stats

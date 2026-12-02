@@ -1,6 +1,8 @@
 package stats
 
 import (
+	"time"
+
 	"github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/hearsay"
 	"github.com/sirrobot01/decypharr/pkg/manager"
@@ -103,6 +105,9 @@ type StorageStats struct {
 type QueueStats struct {
 	Pending int `json:"pending"`
 	Active  int `json:"active"`
+	// Set while finished downloads cannot be saved to the data disk.
+	DiskFullSince *time.Time `json:"disk_full_since,omitempty"`
+	DiskFullError string     `json:"disk_full_error,omitempty"`
 }
 
 type ArrStats struct {
