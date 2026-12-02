@@ -2880,7 +2880,16 @@ func (r *Repair) ReleaseManualAutoRepairOverride(nzbID string) {
 // kind of manual override. Automatic callers (playback-failure escalation)
 // go through HandlePlaybackFailure, which calls the gated, auto=true form
 // of repairPlaybackFileNow instead.
-func (r *Repair) RepairPlaybackFileNow(ctx context.Context, entryName, fileName string) error {
+//
+// nzbID is the download the caller's row names ("" when it names none). The
+// repair resolves the file by name, so once a re-grab took over the name it
+// would delete, blocklist and re-search the replacement; with nzbID set it
+// refuses with ErrPlaybackCopyReplaced instead, before the cooldown or any
+// Arr call.
+func (r *Repair) RepairPlaybackFileNow(ctx context.Context, entryName, fileName, nzbID string) error {
+	if err := r.refuseReplacedCopy(entryName, fileName, nzbID); err != nil {
+		return err
+	}
 	_, _, err := r.repairPlaybackFileNow(ctx, entryName, fileName, false, false)
 	return err
 }
@@ -2892,9 +2901,35 @@ func (r *Repair) RepairPlaybackFileNow(ctx context.Context, entryName, fileName 
 // repair they don't want) and bypasses the per-entry playbackRepairCooldown
 // (a selection spanning several files of one season-pack entry must action
 // every one, not collapse to the first under the 2-minute anti-churn timer).
-func (r *Repair) RepairPlaybackFileNowForBulkResearch(ctx context.Context, entryName, fileName string) error {
+func (r *Repair) RepairPlaybackFileNowForBulkResearch(ctx context.Context, entryName, fileName, nzbID string) error {
+	if err := r.refuseReplacedCopy(entryName, fileName, nzbID); err != nil {
+		return err
+	}
 	_, _, err := r.repairPlaybackFileNow(ctx, entryName, fileName, false, true)
 	return err
+}
+
+// ErrPlaybackCopyReplaced: the download a manual repair named no longer
+// serves the file under that name (a re-grab replaced it, or it is gone).
+var ErrPlaybackCopyReplaced = errors.New("this copy was replaced since the list loaded; reload")
+
+// refuseReplacedCopy returns ErrPlaybackCopyReplaced unless the file the
+// name serves still belongs to nzbID. A missing or deleted file refuses too:
+// with no match the repair would act on every Arr-known file of the entry.
+// nzbID "" checks nothing.
+func (r *Repair) refuseReplacedCopy(entryName, fileName, nzbID string) error {
+	if nzbID == "" {
+		return nil
+	}
+	item, err := r.manager.GetEntryItem(entryName)
+	if err != nil || item == nil {
+		return ErrPlaybackCopyReplaced
+	}
+	f, err := item.GetFile(fileName)
+	if err != nil || f == nil || f.InfoHash != nzbID {
+		return ErrPlaybackCopyReplaced
+	}
+	return nil
 }
 
 // repairPlaybackFileNow repairs a file that just failed playback WITHOUT

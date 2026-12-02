@@ -8,6 +8,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/sirrobot01/decypharr/pkg/backup"
 	"net/http"
@@ -958,6 +959,13 @@ func (s *Server) handleOverlayResearch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Entry not found", http.StatusNotFound)
 		return
 	}
+	// The name resolves to whichever copy serves it now. When that is not
+	// the row's download, a re-grab replaced the row's copy: acting by name
+	// would clear, blocklist and re-search the replacement.
+	if req.NzbID != "" && entry.InfoHash != req.NzbID {
+		http.Error(w, manager.ErrPlaybackCopyReplaced.Error(), http.StatusConflict)
+		return
+	}
 
 	if u := s.manager.Usenet(); u != nil {
 		if _, err := u.OverlayDeleteFile(entry.InfoHash, req.File); err != nil {
@@ -989,7 +997,11 @@ func (s *Server) handleOverlayResearch(w http.ResponseWriter, r *http.Request) {
 		// in a multi-file selection is actioned.
 		research = svc.RepairPlaybackFileNowForBulkResearch
 	}
-	if err := research(s.manager.Context(), entry.Name, req.File); err != nil {
+	if err := research(s.manager.Context(), entry.Name, req.File, req.NzbID); err != nil {
+		if errors.Is(err, manager.ErrPlaybackCopyReplaced) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}

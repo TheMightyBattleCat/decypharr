@@ -2277,6 +2277,13 @@ class RepairManager {
                 headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({entry: f.entry, file: f.file, nzb_id: f.nzb_id}),
             });
+            if (res.status === 409) {
+                // A re-grab replaced this row's copy: nothing was done.
+                window.decypharrUtils.createToast((await res.text()).trim() || 'This copy was replaced; reload', 'warning');
+                this.overlaySelected.delete(this.overlayKey(f));
+                await this.loadOverlayFiles();
+                return;
+            }
             const data = await this.parseJSONSafe(res);
             if (!res.ok) throw new Error((data && (data.error || data.message)) || `HTTP ${res.status}`);
             window.decypharrUtils.createToast(`Blocklisted and re-searching for ${f.entry}`, 'success');
@@ -2416,7 +2423,7 @@ class RepairManager {
         }
 
         window.decypharrUtils.createToast(`Deleting & re-searching ${items.length} file(s)…`, 'info');
-        let ok = 0, fail = 0;
+        let ok = 0, fail = 0, replaced = 0;
         for (const f of items) {
             try {
                 const res = await fetch(`${this.api}/overlay/research`, {
@@ -2424,6 +2431,7 @@ class RepairManager {
                     headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify({entry: f.entry, file: f.file, nzb_id: f.nzb_id, skip_repair: true}),
                 });
+                if (res.status === 409) { replaced++; this.overlaySelected.delete(this.overlayKey(f)); continue; }
                 if (!res.ok) throw new Error(await res.text() || `HTTP ${res.status}`);
                 ok++;
                 this.overlaySelected.delete(this.overlayKey(f));
@@ -2432,14 +2440,14 @@ class RepairManager {
                 console.error('Bulk delete & re-search failed for', f.file, e);
             }
         }
-        window.decypharrUtils.createToast(`Delete & re-search: ${ok} started, ${fail} failed`, fail ? 'warning' : 'success');
+        window.decypharrUtils.createToast(`Delete & re-search: ${ok} started, ${fail} failed` + (replaced ? `, ${replaced} skipped (replaced since the list loaded)` : ''), fail || replaced ? 'warning' : 'success');
         this.clearOverlaySelection();
         await this.loadOverlayFiles();
     }
 
     async runOverlayBulkResearch(items) {
         window.decypharrUtils.createToast(`Re-searching ${items.length} file(s)…`, 'info');
-        let ok = 0, fail = 0;
+        let ok = 0, fail = 0, replaced = 0;
         for (const f of items) {
             try {
                 const res = await fetch(`${this.api}/overlay/research`, {
@@ -2447,6 +2455,7 @@ class RepairManager {
                     headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify({entry: f.entry, file: f.file, nzb_id: f.nzb_id}),
                 });
+                if (res.status === 409) { replaced++; this.overlaySelected.delete(this.overlayKey(f)); continue; }
                 if (!res.ok) throw new Error(await res.text() || `HTTP ${res.status}`);
                 ok++;
                 this.overlaySelected.delete(this.overlayKey(f));
@@ -2455,7 +2464,7 @@ class RepairManager {
                 console.error('Bulk research failed for', f.file, e);
             }
         }
-        window.decypharrUtils.createToast(`Re-search: ${ok} started, ${fail} failed`, fail ? 'warning' : 'success');
+        window.decypharrUtils.createToast(`Re-search: ${ok} started, ${fail} failed` + (replaced ? `, ${replaced} skipped (replaced since the list loaded)` : ''), fail || replaced ? 'warning' : 'success');
         await this.loadOverlayFiles();
     }
 
