@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
@@ -106,7 +107,7 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurren
 	// Build debrid attempt order: current debrid first, then others in config order
 	attemptOrder := f.buildAttemptOrder(entry, skipCurrent)
 
-	var lastErr error
+	var lastErr, transientErr error
 	totalAttempts := 0
 
 	for _, debridName := range attemptOrder {
@@ -160,8 +161,32 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurren
 		}
 
 		lastErr = err
+		if isTransientReinsertError(err) {
+			// The provider gave no answer about the torrent (an outage, a
+			// rate or slot limit, a cancelled request): try the next debrid,
+			// but mark nothing, so a later read asks again.
+			transientErr = err
+			f.manager.logger.Warn().
+				Err(err).
+				Str("debrid", debridName).
+				Str("infohash", entry.InfoHash).
+				Msg("Re-insertion got no answer from the provider; will retry later")
+			continue
+		}
 		// Add failed state for this debrid
 		f.failedToReinsert.Store(fmt.Sprintf("%s:%s", entry.InfoHash, debridName), struct{}{})
+	}
+
+	if transientErr != nil {
+		// At least one debrid could not answer. The entry may still be
+		// fine there, so it is not marked bad.
+		result := &FixResult{
+			Success:       false,
+			Error:         fmt.Errorf("re-insertion incomplete, provider unavailable: %w", transientErr),
+			AttemptsCount: totalAttempts,
+		}
+		req.result <- result
+		return result, result.Error
 	}
 
 	// All debrids failed - mark as completely failed
@@ -257,7 +282,10 @@ func (f *Fixer) MoveTorrent(entry *storage.Entry, debridName string, reinsert bo
 
 	newDebridTorrent, err = client.SubmitMagnet(newDebridTorrent)
 	if err != nil {
-		return false, fmt.Errorf("failed to submit magnet: %w", err)
+		// A provider's own answer (blocked, not cached, slots full) is
+		// typed; anything else (transport, 5xx, a body that cannot be
+		// read) says nothing about the torrent.
+		return false, fmt.Errorf("failed to submit magnet: %w", customerror.NewProviderTransientError(err))
 	}
 
 	if newDebridTorrent == nil || newDebridTorrent.Id == "" {
@@ -367,7 +395,26 @@ func (f *Fixer) IsFailedToReinsert(infohash, debrid string) bool {
 	return failed
 }
 
-// ResetFailureState manually resets the failure state for a torrent
+// ResetFailureState manually resets the failure state for a torrent: the
+// all-failed mark and every per-debrid mark.
 func (f *Fixer) ResetFailureState(infohash string) {
 	f.failedToReinsert.Delete(infohash)
+	prefix := infohash + ":"
+	f.failedToReinsert.Range(func(key string, _ struct{}) bool {
+		if strings.HasPrefix(key, prefix) {
+			f.failedToReinsert.Delete(key)
+		}
+		return true
+	})
+}
+
+// isTransientReinsertError reports whether a re-insert failed without a
+// complete answer from the provider: an outage or unreadable answer, a
+// full set of download slots, or a cancelled or timed-out request. A
+// not-cached, blocked or empty torrent is a complete answer.
+func isTransientReinsertError(err error) bool {
+	return errors.Is(err, customerror.ProviderTransientError) ||
+		errors.Is(err, customerror.TooManyActiveDownloadsError) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
 }

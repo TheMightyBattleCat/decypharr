@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/rs/zerolog"
@@ -43,7 +44,7 @@ func TestHandleBadLinkReinsertsOnlyWhenTheProviderLostTheFile(t *testing.T) {
 			}
 			entry := &storage.Entry{InfoHash: "abc", Name: "release"}
 
-			_, err := s.handleBadLink(t.Context(), tc.err, entry, types.DownloadLink{Filename: "file.mkv"}, 0)
+			_, err := s.handleBadLink(t.Context(), tc.err, entry, "file.mkv", types.DownloadLink{}, 0)
 			if err == nil {
 				t.Fatal("handleBadLink returned no error for a link it could not serve")
 			}
@@ -51,5 +52,23 @@ func TestHandleBadLinkReinsertsOnlyWhenTheProviderLostTheFile(t *testing.T) {
 				t.Fatalf("re-inserts = %d, want re-insert %v", reinserts, tc.reinsert)
 			}
 		})
+	}
+}
+
+// After a successful re-insert the retry asks for the file the caller
+// wanted, not the blank name of the empty link that came back with the
+// error.
+func TestHandleBadLinkRetriesTheRequestedFile(t *testing.T) {
+	s := &Service{
+		repairer: func(_ context.Context, entry *storage.Entry) error { return nil },
+		logger:   zerolog.Nop(),
+	}
+	entry := &storage.Entry{InfoHash: "abc", Name: "release"}
+	_, err := s.handleBadLink(t.Context(), customerror.HosterUnavailableError, entry, "file.mkv", types.DownloadLink{}, 0)
+	if err == nil {
+		t.Fatal("no error for a file the entry does not hold")
+	}
+	if !strings.Contains(err.Error(), "file file.mkv not found") {
+		t.Fatalf("retry error %q does not name the requested file", err)
 	}
 }
