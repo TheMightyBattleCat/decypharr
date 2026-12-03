@@ -59,7 +59,8 @@ func FileURL(base, secret, infohash, fileID, displayName string) string {
 
 // ParseURL extracts the identity from a canonical stream URL. It returns
 // ok=false for anything else (foreign .strm files, legacy WebDAV URLs), keyed
-// on the /stream/{infohash}/{fileID}/{name} path shape with hex identifiers.
+// on the /stream/{infohash}/{fileID}/{name} path shape. The infohash is hex
+// (torrents) or a UUID (NZB entries); the file ID is hex.
 func ParseURL(raw string) (infohash, fileID string, ok bool) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
@@ -67,7 +68,7 @@ func ParseURL(raw string) (infohash, fileID string, ok bool) {
 	}
 	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
 	for i := 0; i+3 < len(segs); i++ {
-		if segs[i] == "stream" && isHex(segs[i+1]) && isHex(segs[i+2]) {
+		if segs[i] == "stream" && (isHex(segs[i+1]) || isUUID(segs[i+1])) && isHex(segs[i+2]) {
 			return segs[i+1], segs[i+2], true
 		}
 	}
@@ -79,11 +80,35 @@ func isHex(s string) bool {
 		return false
 	}
 	for _, r := range s {
-		if (r < '0' || r > '9') && (r < 'a' || r > 'f') && (r < 'A' || r > 'F') {
+		if !isHexDigit(r) {
 			return false
 		}
 	}
 	return true
+}
+
+// isUUID reports whether s has the canonical 8-4-4-4-12 UUID form.
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i, r := range s {
+		switch i {
+		case 8, 13, 18, 23:
+			if r != '-' {
+				return false
+			}
+		default:
+			if !isHexDigit(r) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isHexDigit(r rune) bool {
+	return (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')
 }
 
 // FileName maps a media file name to its .strm name. By default the media

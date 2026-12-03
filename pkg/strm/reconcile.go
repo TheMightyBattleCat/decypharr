@@ -2,6 +2,7 @@ package strm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -11,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/rs/zerolog"
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -222,7 +224,8 @@ func (s *Reconciler) downloadSidecar(ctx context.Context, entry *storage.Entry, 
 // Sweep reconciles the whole export tree: every entry's folder is synced,
 // then any .strm left in the tree that is ours but no longer desired —
 // deleted entries, renamed files, stale folder names — is removed, pruning
-// directories that become empty.
+// directories that become empty. Entries stored or renamed while the sweep
+// runs are judged by what storage holds at the time of the removal.
 func (s *Reconciler) Sweep(ctx context.Context) (*Report, error) {
 	cfg := config.Get()
 	if !cfg.Strm.Active() {
@@ -266,6 +269,9 @@ func (s *Reconciler) Sweep(ctx context.Context) (*Report, error) {
 		return ctx.Err()
 	})
 	for _, path := range stale {
+		if !s.isStale(path) {
+			continue
+		}
 		if err := os.Remove(path); err != nil {
 			rep.addError(err)
 			continue
@@ -275,6 +281,32 @@ func (s *Reconciler) Sweep(ctx context.Context) (*Report, error) {
 	}
 
 	return rep, nil
+}
+
+// isStale reports whether the .strm at path is ours and no longer wanted. The
+// sweep's entry list may be old by now (imports and renames sync on their own
+// goroutines), so the file and its entry are read again here. A lookup that
+// fails for any reason but a missing key proves nothing, and the file stays.
+func (s *Reconciler) isStale(path string) bool {
+	content, err := readStrm(path)
+	if err != nil {
+		return false
+	}
+	infohash, _, ok := ParseURL(content)
+	if !ok {
+		return false
+	}
+	entry, err := s.storage.Get(infohash)
+	if err != nil {
+		return errors.Is(err, appendstore.ErrKeyNotFound)
+	}
+	targets, _ := s.desired(entry)
+	for _, t := range targets {
+		if t.path == path {
+			return false
+		}
+	}
+	return true
 }
 
 // SweepAsync runs a background sweep — the regenerate, config-change, and

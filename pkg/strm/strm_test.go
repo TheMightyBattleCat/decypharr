@@ -30,6 +30,8 @@ func TestParseURLRejectsForeign(t *testing.T) {
 		"http://host:8282/webdav/stream/__all__/Some.Release/file.mkv", // legacy shape
 		"http://host/stream/short/xyz/name.mkv",
 		"file:///stream/aabbccddeeff00112233445566778899aabbccdd/0123456789abcdef/x.mkv",
+		"http://host/stream/0b5c2a8e4f1d-4c3b-9a7e-2d6f-8b1c0e9a0000/0123456789abcdef/x.mkv",
+		"http://host/stream/0b5c2a8e-4f1d-4c3b-9a7e-2d6f8b1c0e9z/0123456789abcdef/x.mkv",
 	}
 	for _, raw := range bad {
 		if _, _, ok := ParseURL(raw); ok {
