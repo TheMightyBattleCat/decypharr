@@ -314,22 +314,7 @@ func (d *Downloader) finishEntry(entry *storage.Entry) error {
 // guard is deliberately skipped because the entry is confirmed broken and
 // being discarded here.
 func (d *Downloader) cleanupRejectedImport(entry *storage.Entry) {
-	if symlinkPath, err := entryRemovablePath(entry); err != nil {
-		d.logger.Warn().Err(err).Str("entry", entry.Name).
-			Msg("Import: not removing files for rejected import")
-	} else if sharers := d.manager.queue.downloadPathSharers(entry, symlinkPath, nil); len(sharers) > 0 {
-		// Another grab of this release name imports into the same folder:
-		// take only this grab's links out of it.
-		removed := removeOwnLinks(entry, symlinkPath, sharers)
-		d.logger.Info().Str("entry", entry.Name).Str("path", symlinkPath).Int("links_removed", removed).
-			Str("kept_for", sharers[0].Name).Msg("Import: folder is used by another download of this name; removed only this import's links")
-	} else if err := os.RemoveAll(symlinkPath); err != nil {
-		d.logger.Warn().Err(err).Str("entry", entry.Name).Str("path", symlinkPath).
-			Msg("Import: failed to remove files for rejected import")
-	} else {
-		d.logger.Info().Str("entry", entry.Name).Str("path", symlinkPath).
-			Msg("Import: removed files for rejected import")
-	}
+	d.removeImportFolder(entry)
 
 	nzbID := entryNZBID(entry)
 	if freed, ok := d.manager.Repair().RemoveEntryCache(entry); ok {
@@ -375,6 +360,28 @@ func (d *Downloader) cleanupRejectedImport(entry *storage.Entry) {
 			d.logger.Info().Str("entry", entry.Name).Str("infohash", entry.InfoHash).
 				Msg("Import: removed overlay dir for rejected import")
 		}
+	}
+}
+
+// removeImportFolder removes the release folder of an import that has failed
+// (the symlink tree or the downloaded files). A folder another download of
+// the same name also uses stays, and only this entry's links are taken out.
+func (d *Downloader) removeImportFolder(entry *storage.Entry) {
+	if symlinkPath, err := entryRemovablePath(entry); err != nil {
+		d.logger.Warn().Err(err).Str("entry", entry.Name).
+			Msg("Import: not removing files for failed import")
+	} else if sharers := d.manager.queue.downloadPathSharers(entry, symlinkPath, nil); len(sharers) > 0 {
+		// Another grab of this release name imports into the same folder:
+		// take only this grab's links out of it.
+		removed := removeOwnLinks(entry, symlinkPath, sharers)
+		d.logger.Info().Str("entry", entry.Name).Str("path", symlinkPath).Int("links_removed", removed).
+			Str("kept_for", sharers[0].Name).Msg("Import: folder is used by another download of this name; removed only this import's links")
+	} else if err := os.RemoveAll(symlinkPath); err != nil {
+		d.logger.Warn().Err(err).Str("entry", entry.Name).Str("path", symlinkPath).
+			Msg("Import: failed to remove files for failed import")
+	} else {
+		d.logger.Info().Str("entry", entry.Name).Str("path", symlinkPath).
+			Msg("Import: removed files for failed import")
 	}
 }
 
@@ -1179,6 +1186,12 @@ func (d *Downloader) processUsenetDownload(entry *storage.Entry) error {
 	err = p.Wait()
 
 	if err != nil {
+		// The Arr sees a failed download and may never ask for its files to
+		// be removed. A download cut short by a shutdown is kept (the same
+		// test processAction uses to keep the job).
+		if !(errors.Is(err, context.Canceled) && d.operationContext().Err() != nil) {
+			d.removeImportFolder(entry)
+		}
 		return fmt.Errorf("NZB download failed: %w", err)
 	}
 
