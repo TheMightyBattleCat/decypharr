@@ -32,6 +32,16 @@ type Par2RepairState struct {
 	UnconfirmedFile  string `json:"unconfirmed_file,omitempty"`
 	UnconfirmedCount int    `json:"unconfirmed_count,omitempty"`
 
+	// ShortfallReason, ShortfallCount and ShortfallSince track consecutive
+	// attempts that ended on the same transient PAR2 shortfall (PAR2 fetches
+	// that failed without a 430; see pkg/manager.par2TransportShortfall), and
+	// when the first of them ran. A different shortfall or any other outcome
+	// starts the count again; at the limit, once the streak is old enough,
+	// the outcome is terminal.
+	ShortfallReason string    `json:"shortfall_reason,omitempty"`
+	ShortfallCount  int       `json:"shortfall_count,omitempty"`
+	ShortfallSince  time.Time `json:"shortfall_since,omitempty"`
+
 	// Terminal, once true, means the last failure was classified as one no
 	// amount of retrying can fix on its own (see
 	// pkg/manager.classifyPar2Failure) - the automatic path stops

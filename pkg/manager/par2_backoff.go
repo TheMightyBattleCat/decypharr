@@ -38,6 +38,18 @@ const (
 	// before the outcome is terminal: a file none of whose slices can be
 	// read is never confirmed by another pass.
 	par2UnconfirmedPairingLimit = 3
+	// par2TransportShortfallLimit is how many consecutive attempts may end on
+	// the same transient shortfall (see par2TransportShortfall) before the
+	// outcome is terminal, provided the first of them is at least
+	// par2TransportShortfallWindow old. PAR2 articles that time out or reset
+	// on every provider pass after pass for that long are not coming back on
+	// the next one.
+	par2TransportShortfallLimit = 6
+	// par2TransportShortfallWindow is how long the same transient shortfall
+	// must keep coming back before it can turn terminal. The backoff puts
+	// six passes about 2.5 hours apart from the first, which a provider
+	// outage can outlast; a whole day cannot be that.
+	par2TransportShortfallWindow = 24 * time.Hour
 )
 
 // par2BackoffDuration returns how long to wait before the next automatic
@@ -389,6 +401,28 @@ func (p *Par2Repair) recordPar2Outcome(nzbID string, err error, deadSegmentsDisc
 		}
 	} else {
 		state.UnconfirmedFile, state.UnconfirmedCount = "", 0
+	}
+
+	// A shortfall left by PAR2 fetches that failed without a 430 is
+	// transient: the data may still be there. The same shortfall (same
+	// damaged and fetched counts) par2TransportShortfallLimit times in a row,
+	// over at least par2TransportShortfallWindow, means it is not coming
+	// back: only a re-grab replaces the release.
+	var shortfall *par2TransportShortfall
+	if errors.As(err, &shortfall) {
+		if state.ShortfallReason == shortfall.shortfall && !state.ShortfallSince.IsZero() {
+			state.ShortfallCount++
+		} else {
+			state.ShortfallReason, state.ShortfallCount, state.ShortfallSince = shortfall.shortfall, 1, state.LastAttempt
+		}
+		if !class.terminal && state.ShortfallCount >= par2TransportShortfallLimit &&
+			state.LastAttempt.Sub(state.ShortfallSince) >= par2TransportShortfallWindow {
+			class.terminal = true
+			class.reason = fmt.Sprintf("%s (the same shortfall %d passes in a row since %s: re-grab the release)",
+				err.Error(), state.ShortfallCount, state.ShortfallSince.UTC().Format(time.RFC3339))
+		}
+	} else {
+		state.ShortfallReason, state.ShortfallCount, state.ShortfallSince = "", 0, time.Time{}
 	}
 
 	state.Terminal = class.terminal

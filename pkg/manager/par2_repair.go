@@ -2812,7 +2812,7 @@ func (p *Par2Repair) runRepair(ctx context.Context, nzbID, entryName string, pen
 	}
 	// recoveryShortfall is the "not enough recovery slices" failure for idx,
 	// the index the count came from, parsed from srcs: its skipped packets
-	// make it transient, except those a 430'd PAR2 article explains.
+	// make it suspect, except those a 430'd PAR2 article explains.
 	recoveryShortfall := func(damaged, got int, idx *par2.Index, srcs []par2.Source) error {
 		skipped := par2UnexplainedSkips(idx, srcs, par2Refs, prov)
 		if idx != nil && skipped < len(idx.SkippedPackets) {
@@ -6766,7 +6766,7 @@ func par2SkippedPacketRange(data []byte, offset int64) (int, int) {
 // slice handed in is not modified) and how many articles changed; the
 // caller re-parses when that is non-zero. With no other provider, or an
 // unmapped source, nothing changes and the shortfall that follows is
-// transient (see par2RecoveryShortfall).
+// suspect (see par2RecoveryShortfall).
 func refetchMisservedPar2Articles(ctx context.Context, logger zerolog.Logger, idx *par2.Index, sources []par2.Source,
 	files map[string]storage.Par2FileRef, pv *par2Provenance, refetch par2RefetchFunc, entryName string) ([]par2.Source, int) {
 	if idx == nil || len(idx.SkippedPackets) == 0 || pv == nil || refetch == nil {

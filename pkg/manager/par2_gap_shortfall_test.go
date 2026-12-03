@@ -71,7 +71,7 @@ func TestP2EPar2RecoveryShortfallWithMissingVolumeArticle(t *testing.T) {
 		msg   string
 	}{
 		{name: "gaps_only", class: "terminal", setup: midGaps},
-		{name: "gaps_and_a_wrong_body", class: "transient", msg: "failed their checksum", setup: func(h *p2eHarness) {
+		{name: "gaps_and_a_wrong_body", class: "suspect", msg: "failed their checksum", setup: func(h *p2eHarness) {
 			midGaps(h)
 			h.srv.setWrong(fx.file("vol00+").ids[0], fx.file("vol06+").ids[0])
 		}},
