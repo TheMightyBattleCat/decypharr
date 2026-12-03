@@ -86,6 +86,9 @@ type Manager struct {
 	downloader *Downloader
 	usenet     *usenet.Usenet
 
+	// mountRefresh refreshes the mount after entry-store changes.
+	mountRefresh *mountRefresher
+
 	// internalToken is a random, in-memory, per-process credential the repair
 	// sweep's ffprobe check presents to the WebDAV auth middleware instead of
 	// the user's WebDAV password: that password is only ever stored as a
@@ -660,6 +663,9 @@ func (m *Manager) Stop() error {
 	}
 
 	m.downloadTasks.Wait()
+
+	// No library-change refresh may reach a mount that is being stopped.
+	m.mountRefresh.stop()
 
 	// Downloads have saved their final or resumable state.
 	if m.mountManager != nil {

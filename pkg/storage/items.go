@@ -44,6 +44,7 @@ func (s *Storage) UpdateItem(item *EntryItem) error {
 	if err := s.entryItems.Put(item.Name, data, nil); err != nil {
 		return err
 	}
+	s.entryChanged()
 	if oldFingerprint != EntryItemRepairFingerprint(item) {
 		s.MarkEntryDirty(item.Name, "", "entry_item_changed")
 	}

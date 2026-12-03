@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -37,6 +38,8 @@ type Storage struct {
 	healthCountsMu      sync.Mutex
 	healthCounts        map[HealthStatus]int
 	healthCountsBuiltAt time.Time
+
+	entryChange atomic.Pointer[func()]
 }
 
 // rebuildableStoreNames are the stores that hold only history or state the
@@ -179,6 +182,21 @@ func NewStorage(dbPath string) (*Storage, error) {
 	}
 
 	return s, nil
+}
+
+// OnEntryChange registers fn to run after every successful write or delete of
+// an entry or of its name index, so that what is derived from them (the mount
+// listings) can be dropped whichever caller made the change. There is one
+// slot: a later registration replaces the earlier one. fn runs on the writer's
+// goroutine and must return quickly.
+func (s *Storage) OnEntryChange(fn func()) {
+	s.entryChange.Store(&fn)
+}
+
+func (s *Storage) entryChanged() {
+	if fn := s.entryChange.Load(); fn != nil {
+		(*fn)()
+	}
 }
 
 // WriteCount is the number of writes and deletes the stores have taken since

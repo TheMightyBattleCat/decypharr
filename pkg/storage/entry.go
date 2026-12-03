@@ -30,7 +30,11 @@ func (s *Storage) AddOrUpdate(entry *Entry) error {
 		return fmt.Errorf("failed to marshal entry: %w", err)
 	}
 
-	return s.entries.Put(entry.InfoHash, data, entryPutOptions(entry))
+	if err := s.entries.Put(entry.InfoHash, data, entryPutOptions(entry)); err != nil {
+		return err
+	}
+	s.entryChanged()
+	return nil
 }
 
 // BatchAddOrUpdate adds or updates multiple entries
@@ -246,6 +250,8 @@ func (s *Storage) Delete(infohash string) error {
 	if err := s.entries.Delete(infohash); err != nil {
 		return err
 	}
+	// Deferred so listeners also see the name index as it ends up.
+	defer s.entryChanged()
 	if err == nil && entry != nil {
 		if err := s.removeFromEntryItem(entry); err != nil {
 			return fmt.Errorf("failed to update name index: %w", err)
