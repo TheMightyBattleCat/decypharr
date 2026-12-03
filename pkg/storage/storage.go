@@ -172,6 +172,12 @@ func NewStorage(dbPath string) (*Storage, error) {
 		log.Info().Int("count", count).Msg("Migrated entry metadata to new format")
 	}
 
+	if refiled, dropped, err := s.reconcileEntryItems(); err != nil {
+		log.Warn().Err(err).Int("refiled", refiled).Int("dropped", dropped).Msg("Name index check failed")
+	} else if refiled+dropped > 0 {
+		log.Warn().Int("refiled", refiled).Int("dropped", dropped).Msg("Name index disagreed with the entries: refiled entries and dropped folders no entry lists")
+	}
+
 	return s, nil
 }
 

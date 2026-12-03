@@ -17,8 +17,11 @@ func (s *Storage) AddOrUpdate(entry *Entry) error {
 
 	s.assignFileIDs(entry)
 
-	// Handle name index
-	s.updateEntryItem(entry)
+	// The name index goes first: if the entry write then fails, only a stale
+	// name is left, which nothing acts on and the next start drops.
+	if err := s.updateEntryItem(entry); err != nil {
+		return fmt.Errorf("failed to update name index: %w", err)
+	}
 
 	// Serialize
 	pb := EntryToProto(entry)
@@ -238,10 +241,17 @@ func (s *Storage) MigrateMetadata() (int, error) {
 func (s *Storage) Delete(infohash string) error {
 	// get entry for cleanup
 	entry, err := s.Get(infohash)
-	if err == nil && entry != nil {
-		s.removeFromEntryItem(entry)
+	// The entry goes first: if the name index write then fails, only a
+	// stale name is left (see AddOrUpdate).
+	if err := s.entries.Delete(infohash); err != nil {
+		return err
 	}
-	return s.entries.Delete(infohash)
+	if err == nil && entry != nil {
+		if err := s.removeFromEntryItem(entry); err != nil {
+			return fmt.Errorf("failed to update name index: %w", err)
+		}
+	}
+	return nil
 }
 
 // Count returns the number of entries
@@ -250,10 +260,10 @@ func (s *Storage) Count() (int, error) {
 }
 
 // updateEntryItem updates the name index
-func (s *Storage) updateEntryItem(entry *Entry) {
+func (s *Storage) updateEntryItem(entry *Entry) error {
 	name := entry.GetFolder()
 	if name == "" {
-		return
+		return nil
 	}
 
 	var item *EntryItem
@@ -282,29 +292,34 @@ func (s *Storage) updateEntryItem(entry *Entry) {
 	item.Size = item.GetSize()
 	newFingerprint := EntryItemRepairFingerprint(item)
 	pb := EntryItemToProto(item)
-	if data, err := proto.Marshal(pb); err == nil {
-		_ = s.entryItems.Put(name, data, nil)
+	data, err := proto.Marshal(pb)
+	if err != nil {
+		return err
+	}
+	if err := s.entryItems.Put(name, data, nil); err != nil {
+		return err
 	}
 	if oldFingerprint != newFingerprint {
 		s.MarkEntryDirty(name, entry.Protocol, "entry_item_changed")
 	}
+	return nil
 }
 
 // removeFromEntryItem removes an entry from the name index
-func (s *Storage) removeFromEntryItem(entry *Entry) {
+func (s *Storage) removeFromEntryItem(entry *Entry) error {
 	name := entry.GetFolder()
 	if name == "" {
-		return
+		return nil
 	}
 
 	data, err := s.entryItems.Get(name)
 	if err != nil {
-		return
+		return nil
 	}
 
 	var pb EntryItemProto
 	if proto.Unmarshal(data, &pb) != nil {
-		return
+		return nil
 	}
 	item := ProtoToEntryItem(&pb)
 
@@ -317,17 +332,24 @@ func (s *Storage) removeFromEntryItem(entry *Entry) {
 	}
 
 	if len(item.Files) == 0 {
-		_ = s.entryItems.Delete(name)
+		if err := s.entryItems.Delete(name); err != nil {
+			return err
+		}
 		_ = s.DeleteEntryHealth(name)
-		return
+		return nil
 	}
 
 	item.Size = item.GetSize()
 	updatedPb := EntryItemToProto(item)
-	if updatedData, err := proto.Marshal(updatedPb); err == nil {
-		_ = s.entryItems.Put(name, updatedData, nil)
+	updatedData, err := proto.Marshal(updatedPb)
+	if err != nil {
+		return err
+	}
+	if err := s.entryItems.Put(name, updatedData, nil); err != nil {
+		return err
 	}
 	s.MarkEntryDirty(name, entry.Protocol, "entry_item_changed")
+	return nil
 }
 
 // Queue operations
