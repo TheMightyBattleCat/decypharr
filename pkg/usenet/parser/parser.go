@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -1349,11 +1350,23 @@ func (p *NZBParser) batchDetectContentTypes(ctx context.Context, unknownFiles []
 
 	processed := make([]contentResult, 0, len(mapped))
 	for _, r := range mapped {
-		if r.fileType != storage.NZBFileTypeUnknown {
+		if r.fileType != storage.NZBFileTypeUnknown || isSplitMediaPart(r) {
 			processed = append(processed, r)
 		}
 	}
 	return processed
+}
+
+// isSplitMediaPart reports whether a content-detection result is a numbered
+// part of a media file ("x.mkv.002"). Only the first part's bytes look like
+// media, so the later ones come back Unknown; they are kept to join it.
+func isSplitMediaPart(r contentResult) bool {
+	name := r.actualFilename
+	if name == "" {
+		name = r.file.Filename
+	}
+	_, _, ok := splitMediaPart(name)
+	return ok
 }
 
 // Group already processed files (fast)
@@ -1453,15 +1466,31 @@ func mediaGroupKey(baseKey, name string) string {
 // unsplit key (mediaGroupKey's "x\x00.mkv") would append them to a whole
 // "x.mkv" posted beside them.
 func splitMediaPartKey(baseKey, name string) (string, bool) {
+	whole, _, ok := splitMediaPart(name)
+	if !ok {
+		return "", false
+	}
+	return baseKey + "\x00split" + strings.ToLower(filepath.Ext(whole)), true
+}
+
+// splitMediaPart reports whether name is a numbered part of a media file
+// ("x.mkv.001"), and gives the whole file's name ("x.mkv") and the part
+// number.
+func splitMediaPart(name string) (whole string, part int, ok bool) {
 	ext := filepath.Ext(name)
 	if ext == "" || !isDigits(ext[1:]) {
-		return "", false
+		return "", 0, false
 	}
-	inner := strings.ToLower(filepath.Ext(strings.TrimSuffix(name, ext)))
+	whole = strings.TrimSuffix(name, ext)
+	inner := strings.ToLower(filepath.Ext(whole))
 	if inner == "" || !utils.IsMediaFile(inner) {
-		return "", false
+		return "", 0, false
 	}
-	return baseKey + "\x00split" + inner, true
+	part, err := strconv.Atoi(ext[1:])
+	if err != nil {
+		return "", 0, false
+	}
+	return whole, part, true
 }
 
 func isDigits(s string) bool {
@@ -1648,6 +1677,12 @@ func (p *NZBParser) processFileGroup(ctx context.Context, group *FileGroup, pass
 
 	switch group.Type {
 	case storage.NZBFileTypeMedia:
+		// The parts of a split file are sized like archive volumes: a part
+		// the NZB order did not measure would otherwise be given the first
+		// part's size.
+		if _, split, err := orderSplitMediaParts(group); split && err == nil {
+			measureArchiveVolumes(ctx, group, p.manager, p.logger)
+		}
 		return wrapNZBFile(p.processMediaFile(group, first))
 	case storage.NZBFileTypeRar:
 		rarParser := NewRARParser(p.manager, p.maxConcurrent, p.logger)
@@ -1833,16 +1868,23 @@ func (p *NZBParser) processMediaFile(group *FileGroup, password string) *storage
 		return group.Files[i].Number < group.Files[j].Number
 	})
 
-	// Determine extension
-	ext := determineExtension(group)
-	if ext == "" {
-		ext = filepath.Ext(group.ActualFilename)
-	}
-	if ext == "" {
+	var name string
+	if whole, split, err := orderSplitMediaParts(group); err != nil {
+		p.logger.Warn().Err(err).Str("group", group.BaseName).Msg("Rejecting split media file")
 		return nil
+	} else if split {
+		name = SafeFileName(whole, "")
+	} else {
+		// Determine extension
+		ext := determineExtension(group)
+		if ext == "" {
+			ext = filepath.Ext(group.ActualFilename)
+		}
+		if ext == "" {
+			return nil
+		}
+		name = SafeFileName(group.BaseName+ext, "")
 	}
-
-	name := SafeFileName(group.BaseName+ext, "")
 
 	file := &storage.NZBFile{
 		Name:     name,
@@ -1865,11 +1907,54 @@ func (p *NZBParser) processMediaFile(group *FileGroup, password string) *storage
 				Msg("Incomplete or inconsistent segment numbering; rejecting media file")
 			return nil
 		}
+		// getNZBSegments lays each posted file out from 0; the parts of
+		// one file follow each other.
+		for i := range segments {
+			segments[i].StartOffset += currentOffset
+			segments[i].EndOffset += currentOffset
+		}
 		file.Segments = append(file.Segments, segments...)
 		currentOffset += totalSize
 	}
 	file.Size = currentOffset
 	return file
+}
+
+// orderSplitMediaParts sorts a split media group ("x.mkv.001", ".002", …) by
+// part number and returns the whole file's name. split is false when the
+// group is not one. err is set when a part is missing or posted twice:
+// joined, the parts would leave a hole in the file.
+func orderSplitMediaParts(group *FileGroup) (whole string, split bool, err error) {
+	type numbered struct {
+		file nzbparser.NzbFile
+		part int
+	}
+	parts := make([]numbered, 0, len(group.Files))
+	for _, f := range group.Files {
+		w, part, ok := splitMediaPart(f.Filename)
+		if !ok || (whole != "" && !strings.EqualFold(w, whole)) {
+			return "", false, nil
+		}
+		whole = w
+		parts = append(parts, numbered{f, part})
+	}
+	if len(parts) == 0 {
+		return "", false, nil
+	}
+	sort.SliceStable(parts, func(i, j int) bool { return parts[i].part < parts[j].part })
+	first := parts[0].part
+	if first > 1 {
+		return whole, true, fmt.Errorf("split media file %s has no part 1", whole)
+	}
+	for i, n := range parts {
+		if n.part != first+i {
+			return whole, true, fmt.Errorf("split media file %s: part %d missing or posted twice", whole, first+i)
+		}
+	}
+	for i, n := range parts {
+		group.Files[i] = n.file
+	}
+	return whole, true, nil
 }
 
 func (p *NZBParser) detectFileTypeByContent(ctx context.Context, file nzbparser.NzbFile) (storage.NZBFileType, string, error) {
@@ -1915,7 +2000,11 @@ func (p *NZBParser) typeAndNameFromContent(data *nntp.YencMetadata, postedName s
 		if name == "" {
 			name = postedName
 		}
-		name += inferredExtension
+		// The first part of a split media file ("x.mkv.001") keeps its
+		// name so it groups with the later parts.
+		if _, _, split := splitMediaPart(name); !split {
+			name += inferredExtension
+		}
 	}
 	return fileType, name
 }

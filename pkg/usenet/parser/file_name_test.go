@@ -72,16 +72,24 @@ func TestSafeFileName(t *testing.T) {
 }
 
 // newsArticle is one posted article: its yEnc name= and decoded payload.
+// fileSize and begin (1-based) place it inside a file of several articles;
+// zero for both means the payload is the whole file.
 type newsArticle struct {
-	name    string
-	payload []byte
+	name     string
+	payload  []byte
+	fileSize int64
+	begin    int64
 }
 
 func newsYEnc(a newsArticle) string {
 	var b strings.Builder
 	n := len(a.payload)
-	fmt.Fprintf(&b, "=ybegin part=1 total=1 line=128 size=%d name=%s\r\n", n, a.name)
-	fmt.Fprintf(&b, "=ypart begin=1 end=%d\r\n", n)
+	size, begin := int64(n), int64(1)
+	if a.fileSize > 0 {
+		size, begin = a.fileSize, a.begin
+	}
+	fmt.Fprintf(&b, "=ybegin part=1 total=1 line=128 size=%d name=%s\r\n", size, a.name)
+	fmt.Fprintf(&b, "=ypart begin=%d end=%d\r\n", begin, begin+int64(n)-1)
 	col := 0
 	for _, c := range a.payload {
 		o := c + 42
@@ -172,6 +180,24 @@ func startNewsServer(t *testing.T, arts map[string]newsArticle) int {
 // the stored file names.
 func parseNamesThroughNews(t *testing.T, arts map[string]newsArticle, files ...[2]string) []string {
 	t.Helper()
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="utf-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">`)
+	for i, f := range files {
+		fmt.Fprintf(&b, `<file poster="p" date="1" subject="[%d/%d] &quot;%s&quot; yEnc (1/1)"><groups><group>a.b.c</group></groups><segments><segment bytes="1030" number="1">%s</segment></segments></file>`,
+			i+1, len(files), f[0], f[1])
+	}
+	b.WriteString(`</nzb>`)
+	var names []string
+	for _, f := range processThroughNews(t, arts, b.String()) {
+		names = append(names, f.Name)
+	}
+	return names
+}
+
+// processThroughNews runs the real Parse and Process on nzbXML, its articles
+// served from arts, and returns the stored files.
+func processThroughNews(t *testing.T, arts map[string]newsArticle, nzbXML string) []storage.NZBFile {
+	t.Helper()
 	config.SetConfigPath(t.TempDir())
 	cfg := config.Get()
 	old := cfg.Usenet
@@ -187,18 +213,10 @@ func parseNamesThroughNews(t *testing.T, arts map[string]newsArticle, files ...[
 	}
 	t.Cleanup(func() { _ = client.Close() })
 
-	var b strings.Builder
-	b.WriteString(`<?xml version="1.0" encoding="utf-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">`)
-	for i, f := range files {
-		fmt.Fprintf(&b, `<file poster="p" date="1" subject="[%d/%d] &quot;%s&quot; yEnc (1/1)"><groups><group>a.b.c</group></groups><segments><segment bytes="1030" number="1">%s</segment></segments></file>`,
-			i+1, len(files), f[0], f[1])
-	}
-	b.WriteString(`</nzb>`)
-
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	p := NewParser(client, 2, zerolog.Nop())
-	nzb, groups, err := p.Parse(ctx, "Release.nzb", []byte(b.String()))
+	nzb, groups, err := p.Parse(ctx, "Release.nzb", []byte(nzbXML))
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
@@ -206,11 +224,7 @@ func parseNamesThroughNews(t *testing.T, arts map[string]newsArticle, files ...[
 	if err != nil {
 		t.Fatalf("process: %v", err)
 	}
-	var names []string
-	for _, f := range res.Files {
-		names = append(names, f.Name)
-	}
-	return names
+	return res.Files
 }
 
 // mkvBytes is n bytes starting with the Matroska magic.
