@@ -3429,15 +3429,45 @@ func (r *Repair) WaitRecheck(ctx context.Context, runID string, timeout time.Dur
 	return false
 }
 
+// MediaIDKind says which database a media id comes from. TMDB and TVDB ids
+// are small integers in overlapping ranges, so a number must only be looked
+// up in the kind of Arr that uses that database.
+type MediaIDKind string
+
+const (
+	// MediaIDAny is an id of unstated kind: each Arr reads it its own way.
+	MediaIDAny MediaIDKind = ""
+	// MediaIDTmdb is a movie's TMDB id, which only Radarr looks up.
+	MediaIDTmdb MediaIDKind = "tmdb"
+	// MediaIDTvdb is a series' TVDB id, which only Sonarr looks up.
+	MediaIDTvdb MediaIDKind = "tvdb"
+)
+
+// arrType returns the Arr type that looks ids of this kind up.
+func (k MediaIDKind) arrType() arr.Type {
+	switch k {
+	case MediaIDTmdb:
+		return arr.Radarr
+	case MediaIDTvdb:
+		return arr.Sonarr
+	}
+	return ""
+}
+
+// arrTypeTimeout bounds the system/status call that names an Arr's type: the
+// caller of a media recheck is waiting on it.
+const arrTypeTimeout = 5 * time.Second
+
 // RecheckMedia kicks off a recheck for every entry that an Arr's media-id
 // resolves to and returns immediately with the in-progress RepairRun. The
 // actual probing + repair runs in the background so HTTP callers don't have
-// to block. With arrName="" the first eligible Arr that resolves entries
-// wins. fix runs the same delete + re-search pass a sweep would. forceDecode
-// re-runs the expensive frame-decode verification even on entries whose decode
+// to block. With arrName="" the first eligible Arr, in config order, that
+// resolves entries wins. kind limits the lookup to the Arrs that use that
+// kind of id. fix runs the same delete + re-search pass a sweep would.
+// forceDecode re-runs the expensive frame-decode verification even on entries whose decode
 // fingerprint still matches (see RepairRunOptions.ForceDecodeVerification).
 // Honors the singleton run lock.
-func (r *Repair) RecheckMedia(ctx context.Context, arrName, mediaID string, fix, forceDecode bool) (*storage.RepairRun, error) {
+func (r *Repair) RecheckMedia(ctx context.Context, arrName, mediaID string, kind MediaIDKind, fix, forceDecode bool) (*storage.RepairRun, error) {
 	mediaID = strings.TrimSpace(mediaID)
 	if mediaID == "" {
 		return nil, errors.New("media_id is required")
@@ -3447,7 +3477,7 @@ func (r *Repair) RecheckMedia(ctx context.Context, arrName, mediaID string, fix,
 	}
 
 	// Validate arr selection synchronously so callers fail-fast on bad input.
-	arrs, err := r.resolveArrsForMedia(arrName)
+	arrs, err := r.resolveArrsForMedia(ctx, arrName, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -3581,7 +3611,8 @@ func (r *Repair) executeRecheckMedia(ctx context.Context, run *storage.RepairRun
 		Msg("RecheckMedia: completed")
 }
 
-func (r *Repair) resolveArrsForMedia(arrName string) ([]*arr.Arr, error) {
+func (r *Repair) resolveArrsForMedia(ctx context.Context, arrName string, kind MediaIDKind) ([]*arr.Arr, error) {
+	want := kind.arrType()
 	if arrName != "" {
 		a := r.manager.arr.Get(arrName)
 		if a == nil {
@@ -3593,13 +3624,46 @@ func (r *Repair) resolveArrsForMedia(arrName string) ([]*arr.Arr, error) {
 		if a.SkipRepair {
 			return nil, fmt.Errorf("arr %q has skip_repair set", arrName)
 		}
+		if want != "" && mediaArrType(ctx, a) != want {
+			return nil, fmt.Errorf("arr %q is not a %s instance, so it cannot look up a %s id", arrName, want, kind)
+		}
 		return []*arr.Arr{a}, nil
 	}
-	all := r.eligibleArrs(nil)
-	if len(all) == 0 {
+	var out []*arr.Arr
+	// SyncToConfig lists the Arrs in the config's order; GetAll's map order
+	// would let a different Arr answer first from one call to the next.
+	for _, c := range r.manager.arr.SyncToConfig() {
+		a := r.manager.arr.Get(c.Name)
+		if a == nil || a.Host == "" || a.Token == "" || a.SkipRepair {
+			continue
+		}
+		if want != "" && mediaArrType(ctx, a) != want {
+			continue
+		}
+		out = append(out, a)
+	}
+	if len(out) == 0 {
+		if want != "" {
+			return nil, fmt.Errorf("no eligible %s instance configured to look up a %s id", want, kind)
+		}
 		return nil, errors.New("no eligible arrs configured")
 	}
-	return all, nil
+	return out, nil
+}
+
+// mediaArrType returns a's type, asking its system/status when the name and
+// host did not say which app it is. It is Others when that does not answer.
+func mediaArrType(ctx context.Context, a *arr.Arr) arr.Type {
+	if a.Type != arr.Others {
+		return a.Type
+	}
+	ctx, cancel := context.WithTimeout(ctx, arrTypeTimeout)
+	defer cancel()
+	st, err := a.GetSystemStatus(ctx)
+	if err != nil {
+		return arr.Others
+	}
+	return arr.TypeFromAppName(st.AppName)
 }
 
 // attachArrContext walks Arrs looking for the entry's symlink targets so a

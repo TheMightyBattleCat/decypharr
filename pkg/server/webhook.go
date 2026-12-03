@@ -18,8 +18,9 @@ import (
 // handleTautulli handles webhooks from Tautulli. When the payload includes a
 // tvdb/tmdb id (or a generic media_id), the repair system runs a targeted
 // recheck against that specific media — the v2 equivalent of v1's
-// "media-id-scoped repair job". When no media id is supplied the webhook
-// falls back to a full manual sweep.
+// "media-id-scoped repair job". A tmdb_id is only asked of Radarr and a
+// tvdb_id only of Sonarr; a media_id says neither, so it needs arr. When no
+// media id is supplied the webhook falls back to a full manual sweep.
 func (s *Server) handleTautulli(w http.ResponseWriter, r *http.Request) {
 	var payload struct {
 		Topic   string `json:"topic"`
@@ -48,7 +49,18 @@ func (s *Server) handleTautulli(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mediaID := strings.TrimSpace(cmp.Or(payload.MediaID, payload.TmdbID, payload.TvdbID))
+	arrName := strings.TrimSpace(payload.Arr)
+	mediaID, kind := strings.TrimSpace(payload.MediaID), manager.MediaIDAny
+	if mediaID != "" && arrName == "" {
+		http.Error(w, "media_id needs arr; without it send tmdb_id or tvdb_id", http.StatusBadRequest)
+		return
+	}
+	if mediaID == "" {
+		mediaID, kind = strings.TrimSpace(payload.TmdbID), manager.MediaIDTmdb
+	}
+	if mediaID == "" {
+		mediaID, kind = strings.TrimSpace(payload.TvdbID), manager.MediaIDTvdb
+	}
 	if mediaID == "" {
 		// No targeting → fall back to a full sweep.
 		if _, err := svc.RunNow(manager.RepairRunOptions{}); err != nil {
@@ -59,7 +71,7 @@ func (s *Server) handleTautulli(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	run, err := svc.RecheckMedia(s.manager.Context(), strings.TrimSpace(payload.Arr), mediaID, payload.Fix, payload.ForceDecode)
+	run, err := svc.RecheckMedia(s.manager.Context(), arrName, mediaID, kind, payload.Fix, payload.ForceDecode)
 	if err != nil {
 		status := http.StatusBadRequest
 		if strings.Contains(err.Error(), "already running") {
