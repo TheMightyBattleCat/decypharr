@@ -293,8 +293,8 @@ type SegmentFetcher struct {
 	// counted up to partNumberTrust - see articleMismatch.
 	partNumbersMatched atomic.Int32
 
-	// The yEnc name, size and total this file's committed articles carry,
-	// learned once two agree (plain files only) - see identityLearner.
+	// The yEnc name, size and total each posted file's committed articles
+	// carry, learned once two agree - see identityLearner.
 	identity identityLearner
 
 	// Background prefetch
@@ -380,7 +380,7 @@ func NewSegmentFetcher(
 	for _, idx := range config.Overlay.PatchedSegments(config.OverlayFile) {
 		sf.MarkPatched(idx)
 	}
-	sf.identity.enabled = onePostedFile(cache.GetSegment, cache.SegmentCount())
+	sf.identity.init(cache.GetSegment, cache.SegmentCount())
 
 	// Start fewer prefetch workers than foreground connection slots. Seeky
 	// callers such as ffprobe can jump to the tail while head read-ahead is
@@ -696,7 +696,7 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 			// part it is confirmed missing like any other dead article.
 			reason := articleMismatch(meta, seg, sf.partNumbersMatched.Load() >= partNumberTrust)
 			if reason == "" {
-				reason = identityMismatch(meta, sf.identity.identity())
+				reason = identityMismatch(meta, sf.identity.identity(seg))
 			}
 			if reason != "" {
 				writer.Discard()

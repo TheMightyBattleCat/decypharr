@@ -244,25 +244,36 @@ func TestSameGeometryForeignArticleRefusedByIdentity(t *testing.T) {
 	}
 }
 
-// An extracted RAR member's segments come from two posted volumes, each with
-// its own name, size and total and numbers starting again at 1. Every real
+// volumeSegs is volume v (1-based) of an extracted member: parts segments
+// numbered 1..parts, laid after the earlier volumes' parts, each article
+// carrying the volume's own name, size and total. posted is the segments'
+// PostedFile (0 for a record stored before segments carried one).
+func volumeSegs(prefix string, v, parts, posted int, fill byte) (segs []SegmentMeta, arts map[string]yencArticle) {
+	arts = map[string]yencArticle{}
+	for i := range parts {
+		id := fmt.Sprintf("<%svol%d-%d@test>", prefix, v, i+1)
+		off := int64(((v-1)*parts + i) * idPart)
+		segs = append(segs, SegmentMeta{MessageID: id, Number: i + 1, Bytes: idPart, StartOffset: off, EndOffset: off + idPart - 1, PostedFile: posted})
+		arts[id] = volumeArticle(v, parts, i+1, fill)
+	}
+	return segs, arts
+}
+
+// volumeArticle is part of volume v as volumeSegs posts it.
+func volumeArticle(v, parts, part int, fill byte) yencArticle {
+	return yencArticle{
+		name: fmt.Sprintf("x7f3a9.part%d.rar", v), size: int64(parts*idPart + v*17), part: part, total: parts,
+		begin: (part-1)*idPart + 1, n: idPart, fill: fill,
+	}
+}
+
+// An extracted RAR member stored before segments said which posted file
+// they came from: two posted volumes, each with its own name, size and
+// total and numbers starting again at 1. It never learns, and every real
 // article of both volumes stays accepted after several commits.
 func TestTwoVolumeMemberNeverLearnsIdentity(t *testing.T) {
-	vol := func(v int, fill byte) (segs []SegmentMeta, arts map[string]yencArticle) {
-		arts = map[string]yencArticle{}
-		for i := range 3 {
-			id := fmt.Sprintf("<vol%d-%d@test>", v, i+1)
-			off := int64(((v-1)*3 + i) * idPart)
-			segs = append(segs, SegmentMeta{MessageID: id, Number: i + 1, Bytes: idPart, StartOffset: off, EndOffset: off + idPart - 1})
-			arts[id] = yencArticle{
-				name: fmt.Sprintf("x7f3a9.part%d.rar", v), size: int64(3*idPart + v*17), part: i + 1, total: 3,
-				begin: i*idPart + 1, n: idPart, fill: fill,
-			}
-		}
-		return segs, arts
-	}
-	s1, a1 := vol(1, 'a')
-	s2, a2 := vol(2, 'c')
+	s1, a1 := volumeSegs("", 1, 3, 0, 'a')
+	s2, a2 := volumeSegs("", 2, 3, 0, 'c')
 	for id, a := range a2 {
 		a1[id] = a
 	}
@@ -279,8 +290,81 @@ func TestTwoVolumeMemberNeverLearnsIdentity(t *testing.T) {
 			t.Fatalf("segment %d does not hold its volume's article", i)
 		}
 	}
-	if sf.identity.identity() != nil {
-		t.Fatalf("a two-volume member learned an identity: %+v", *sf.identity.identity())
+	for _, seg := range []*SegmentMeta{&s1[0], &s2[0]} {
+		if id := sf.identity.identity(seg); id != nil {
+			t.Fatalf("a two-volume member without posted files learned an identity: %+v", *id)
+		}
+	}
+}
+
+// The same member with each segment's posted file known: each volume
+// learns its own identity, every real article of both stays accepted, and
+// an article of the second volume's slot carrying the first volume's name,
+// size and total (same part number, part size and offsets) is refused. With
+// the right copy on a second provider that copy is served; with one
+// provider the fetch fails instead of storing it.
+func TestTwoVolumeMemberLearnsIdentityPerVolume(t *testing.T) {
+	const parts = 4
+	const k = 2 // third part of volume 2
+	for _, p2HoldsIt := range []bool{true, false} {
+		name := map[bool]string{true: "p2_holds_it", false: "one_provider"}[p2HoldsIt]
+		t.Run(name, func(t *testing.T) {
+			s1, a1 := volumeSegs(name, 1, parts, 1, 'a')
+			s2, a2 := volumeSegs(name, 2, parts, 2, 'c')
+			right := map[string]yencArticle{}
+			for id, a := range a1 {
+				right[id] = a
+			}
+			for id, a := range a2 {
+				right[id] = a
+			}
+			p1 := map[string]yencArticle{}
+			for id, a := range right {
+				p1[id] = a
+			}
+			foreign := volumeArticle(1, parts, k+1, 'b')
+			p1[s2[k].MessageID] = foreign
+			ports := []int{serveArticles(t, p1)}
+			if p2HoldsIt {
+				ports = append(ports, serveArticles(t, right))
+			}
+			segs := append(append([]SegmentMeta{}, s1...), s2...)
+			sf, cache := identityFetcher(t, segs, ports...)
+
+			for i := range parts {
+				if err := fetchSeg(t, sf, i); err != nil || !slotIs(cache, i, idPart, 'a') {
+					t.Fatalf("volume 1 segment %d: err %v", i, err)
+				}
+			}
+			for i := range k {
+				if err := fetchSeg(t, sf, parts+i); err != nil || !slotIs(cache, parts+i, idPart, 'c') {
+					t.Fatalf("volume 2 segment %d: err %v", i, err)
+				}
+			}
+			id1, id2 := sf.identity.identity(&segs[0]), sf.identity.identity(&segs[parts])
+			if id1 == nil || id1.name != "x7f3a9.part1.rar" || id2 == nil || id2.name != "x7f3a9.part2.rar" {
+				t.Fatalf("learned identities %+v / %+v, want each volume's own", id1, id2)
+			}
+
+			err := fetchSeg(t, sf, parts+k)
+			if slotIs(cache, parts+k, idPart, 'b') {
+				t.Fatalf("volume 1's article was committed in volume 2's slot (fetch err %v)", err)
+			}
+			if p2HoldsIt {
+				if err != nil || !slotIs(cache, parts+k, idPart, 'c') {
+					t.Fatalf("slot does not hold the second provider's right copy (err %v)", err)
+				}
+				if got := bodyForeign(t, sf.client); got["127.0.0.1"] != 1 || got["localhost"] != 0 {
+					t.Fatalf("body_foreign = %v, want 127.0.0.1:1 localhost:0", got)
+				}
+			} else if err == nil {
+				t.Fatal("fetch served something although the only provider holds another volume's article")
+			}
+			// The rest of volume 2 is still accepted.
+			if err := fetchSeg(t, sf, 2*parts-1); err != nil || !slotIs(cache, 2*parts-1, idPart, 'c') {
+				t.Fatalf("last segment after the refusal: err %v", err)
+			}
+		})
 	}
 }
 
@@ -317,13 +401,21 @@ func TestIdentityLearnerAndMismatch(t *testing.T) {
 	}
 	seg := func(n int) *SegmentMeta { return &SegmentMeta{Number: n, Bytes: idPart} }
 	const obf = "a8f3e1c94b7d" // obfuscated, but one name for the whole upload
+	learnerFor := func(segs ...*SegmentMeta) *identityLearner {
+		l := &identityLearner{}
+		l.init(func(i int) *SegmentMeta { return segs[i] }, len(segs))
+		return l
+	}
+	plainLearner := func() *identityLearner {
+		return learnerFor(seg(1), seg(2), seg(3), seg(4))
+	}
 	learned := func(t *testing.T, metas ...*nntp.YencMetadata) *uploadIdentity {
 		t.Helper()
-		l := identityLearner{enabled: true}
+		l := plainLearner()
 		for i, m := range metas {
 			l.observe(m, seg(i+1))
 		}
-		return l.identity()
+		return l.identity(seg(1))
 	}
 
 	t.Run("learned, then another name is refused", func(t *testing.T) {
@@ -370,22 +462,63 @@ func TestIdentityLearnerAndMismatch(t *testing.T) {
 		}
 	})
 	t.Run("a part number that does not match its segment does not count", func(t *testing.T) {
-		l := identityLearner{enabled: true}
+		l := plainLearner()
 		l.observe(part(7, "Another.Upload.mkv", 30000, 30), seg(1))
 		l.observe(part(2, obf, 9000, 9), seg(2))
 		l.observe(part(3, obf, 9000, 9), seg(3))
-		id := l.identity()
+		id := l.identity(seg(1))
 		if id == nil || id.name != obf {
 			t.Fatalf("identity = %+v, want the file's own", id)
 		}
 	})
-	t.Run("a list that is not one posted file never learns", func(t *testing.T) {
-		l := identityLearner{enabled: false}
-		for i := 1; i <= 4; i++ {
+	t.Run("a list without posted files that is not one run never learns", func(t *testing.T) {
+		l := learnerFor(seg(1), seg(2), seg(1), seg(2))
+		for i := 1; i <= 2; i++ {
 			l.observe(part(int64(i), obf, 9000, 9), seg(i))
 		}
-		if l.identity() != nil {
-			t.Fatal("a disabled learner learned")
+		if id := l.identity(seg(1)); id != nil {
+			t.Fatalf("learned %+v for two volumes without posted files", *id)
+		}
+	})
+	vseg := func(posted, n int) *SegmentMeta { return &SegmentMeta{Number: n, Bytes: idPart, PostedFile: posted} }
+	t.Run("posted files learn one identity each", func(t *testing.T) {
+		l := learnerFor(vseg(1, 1), vseg(1, 2), vseg(2, 1), vseg(2, 2))
+		l.observe(part(1, "v1.rar", 2000, 2), vseg(1, 1))
+		l.observe(part(1, "v2.rar", 2100, 2), vseg(2, 1))
+		l.observe(part(2, "v1.rar", 2000, 2), vseg(1, 2))
+		l.observe(part(2, "v2.rar", 2100, 2), vseg(2, 2))
+		id1, id2 := l.identity(vseg(1, 1)), l.identity(vseg(2, 1))
+		if id1 == nil || id1.name != "v1.rar" || id2 == nil || id2.name != "v2.rar" {
+			t.Fatalf("identities %+v / %+v, want v1.rar / v2.rar", id1, id2)
+		}
+		if r := identityMismatch(part(2, "v2.rar", 2100, 2), id2); r != "" {
+			t.Fatalf("volume 2's own article refused: %s", r)
+		}
+		if identityMismatch(part(2, "v1.rar", 2000, 2), id2) == "" {
+			t.Fatal("volume 1's article accepted for volume 2")
+		}
+	})
+	t.Run("one posted file whose first two disagree stops alone", func(t *testing.T) {
+		l := learnerFor(vseg(1, 1), vseg(1, 2), vseg(2, 1), vseg(2, 2), vseg(2, 3))
+		l.observe(part(1, "v1.rar", 2000, 2), vseg(1, 1))
+		l.observe(part(2, "x.mkv", 9000, 9), vseg(1, 2))
+		l.observe(part(1, "v2.rar", 3000, 3), vseg(2, 1))
+		l.observe(part(2, "v2.rar", 3000, 3), vseg(2, 2))
+		if id := l.identity(vseg(1, 1)); id != nil {
+			t.Fatalf("volume 1 learned %+v after its first two disagreed", *id)
+		}
+		if id := l.identity(vseg(2, 1)); id == nil || id.name != "v2.rar" {
+			t.Fatalf("volume 2 identity %+v, want v2.rar", id)
+		}
+	})
+	t.Run("a list with some segments lacking a posted file falls back to one run", func(t *testing.T) {
+		l := learnerFor(vseg(1, 1), vseg(1, 2), vseg(0, 1), vseg(0, 2))
+		if l.keyed || len(l.files) != 0 {
+			t.Fatalf("learner keyed %v with %d posted files, want none", l.keyed, len(l.files))
+		}
+		plain := learnerFor(vseg(1, 1), vseg(0, 2), vseg(1, 3))
+		if plain.keyed || len(plain.files) != 1 {
+			t.Fatalf("one-run list: keyed %v with %d entries, want one unkeyed", plain.keyed, len(plain.files))
 		}
 	})
 	t.Run("nothing learned accepts everything", func(t *testing.T) {

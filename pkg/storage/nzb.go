@@ -250,6 +250,12 @@ type NZBSegment struct {
 	EndOffset        int64  `json:"end_offset" msgpack:"end_offset"`                 // End position in the OUTPUT file
 	Group            string `json:"group"`                                           // Newsgroup
 	SegmentDataStart int64  `json:"segment_data_start" msgpack:"segment_data_start"` // Offset within the decoded NNTP segment where reading should begin (for sliced reads)
+	// PostedFile tells apart the posted files (the NZB's <file> entries)
+	// this file's segments come from: one more than the posted file's
+	// position in its group, the same for every segment of one posted file.
+	// An extracted RAR or 7z file spans several. 0 = unknown (a record
+	// stored before this field).
+	PostedFile int `json:"posted_file,omitempty" msgpack:"posted_file,omitempty"`
 }
 
 // ArchiveVolumeInfo holds metadata about archive volumes (internal parser use only)

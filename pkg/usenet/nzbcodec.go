@@ -538,6 +538,14 @@ func encodeSegments(nzb *storage.NZB) (segMeta, msgIDs []byte) {
 	for _, idx := range idxCol {
 		sw.uvarint(idx)
 	}
+	// Posted-file column, appended after the group column: a blob written
+	// before it ends above and decodes with PostedFile 0 (unknown) on every
+	// segment. A build that predates it stops reading before it.
+	for i := range nzb.Files {
+		for j := range nzb.Files[i].Segments {
+			sw.uvarint(uint64(nzb.Files[i].Segments[j].PostedFile))
+		}
+	}
 
 	// Message id region (its own buffer so a full decode retains only these
 	// bytes, not the numeric columns).
@@ -969,6 +977,18 @@ func decodeSegments(nzb *storage.NZB, counts []int, segMeta, msgIDs []byte) erro
 			return fmt.Errorf("nzbcodec: group index %d out of range", idx)
 		}
 		segs[i].Group = groups[idx]
+	}
+	if r.pos < len(segMeta) {
+		for i := 0; i < total; i++ {
+			v, err := r.uvarint()
+			if err != nil {
+				return err
+			}
+			if v > math.MaxInt32 {
+				return fmt.Errorf("nzbcodec: posted-file index %d out of range", v)
+			}
+			segs[i].PostedFile = int(v)
+		}
 	}
 
 	// Message ids alias the msgIDs buffer (no per-id allocation).

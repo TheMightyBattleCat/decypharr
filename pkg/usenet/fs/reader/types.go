@@ -32,6 +32,10 @@ type SegmentMeta struct {
 
 	// yEnc decoding hints
 	SegmentDataStart int64 // Offset within decoded data where actual file data begins
+
+	// Which posted file the article belongs to (storage.NZBSegment.PostedFile);
+	// 0 = unknown.
+	PostedFile int
 }
 
 // NewSegmentMeta creates a SegmentMeta from a storage.NZBSegment.
@@ -43,6 +47,7 @@ func NewSegmentMeta(seg storage.NZBSegment) SegmentMeta {
 		StartOffset:      seg.StartOffset,
 		EndOffset:        seg.EndOffset,
 		SegmentDataStart: seg.SegmentDataStart,
+		PostedFile:       seg.PostedFile,
 	}
 }
 

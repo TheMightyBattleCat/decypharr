@@ -1656,6 +1656,7 @@ func (p *RARParser) buildSegmentsForVolumePart(
 			Bytes:            bytesToRead,
 			SegmentDataStart: segmentDataStart, // Where to start reading within this NNTP segment
 			Group:            seg.Group,
+			PostedFile:       seg.PostedFile,
 			// StartOffset/EndOffset left as 0 - will be set by caller
 		}
 
@@ -1735,6 +1736,7 @@ func sliceSegmentsForRangeSimple(
 			EndOffset:        outputPos + bytesToRead - 1, // End position in OUTPUT file
 			Group:            seg.Group,
 			SegmentDataStart: relStart, // Where to start reading within this NNTP segment
+			PostedFile:       seg.PostedFile,
 		}
 
 		result = append(result, slicedSeg)

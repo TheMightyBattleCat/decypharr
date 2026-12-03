@@ -713,6 +713,7 @@ func sliceSegmentsForRange(
 				Bytes:            overlapEnd - overlapStart + 1,
 				SegmentDataStart: relStart,
 				Group:            seg.Group,
+				PostedFile:       seg.PostedFile,
 			}
 
 			result = append(result, slicedSeg)

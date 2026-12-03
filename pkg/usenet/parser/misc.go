@@ -324,6 +324,7 @@ func getNZBSegments(index int, file nzbparser.NzbFile, group *FileGroup) (int64,
 			StartOffset: currentOffset,
 			EndOffset:   currentOffset + segSize - 1,
 			Group:       group.BaseName,
+			PostedFile:  index + 1,
 		}
 
 		// Normalize to the range base so 0- and 1-indexed numbering both map
