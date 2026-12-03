@@ -32,17 +32,20 @@ import (
 )
 
 type fakeRC struct {
-	mu    sync.Mutex
-	calls []string
-	auths []string // Authorization header of every request
-	dead  bool     // rcd gone: every command fails at once
-	srv   *httptest.Server
-	port  string
+	mu     sync.Mutex
+	calls  []string
+	auths  []string        // Authorization header of every request
+	dead   bool            // rcd gone: every command fails at once
+	fail   map[string]int  // command → status answered instead of 200
+	mounts map[string]bool // mount points rcd holds (listmounts)
+	served []string        // commands answered 200, in order
+	srv    *httptest.Server
+	port   string
 }
 
 func newFakeRC(t *testing.T) *fakeRC {
 	t.Helper()
-	rc := &fakeRC{}
+	rc := &fakeRC{fail: map[string]int{}, mounts: map[string]bool{}}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -58,18 +61,40 @@ func newFakeRC(t *testing.T) *fakeRC {
 
 func (rc *fakeRC) serve(w http.ResponseWriter, r *http.Request) {
 	cmd := strings.TrimPrefix(r.URL.Path, "/")
-	_, _ = io.Copy(io.Discard, r.Body)
+	var args struct {
+		MountPoint string `json:"mountPoint"`
+	}
+	b, _ := io.ReadAll(r.Body)
+	_ = json.Unmarshal(b, &args)
 	rc.mu.Lock()
+	defer rc.mu.Unlock()
 	rc.calls = append(rc.calls, cmd)
 	rc.auths = append(rc.auths, r.Header.Get("Authorization"))
-	dead := rc.dead
-	rc.mu.Unlock()
-	if dead {
-		w.WriteHeader(http.StatusBadRequest) // fails at once: 400 is not retried
+	code := rc.fail[cmd]
+	if rc.dead {
+		code = http.StatusBadRequest // fails at once: 400 is not retried
+	}
+	if code != 0 {
+		w.WriteHeader(code)
+		_, _ = w.Write([]byte(`{"error":"injected"}`))
 		return
 	}
-	if cmd == "core/version" {
+	rc.served = append(rc.served, cmd)
+	switch cmd {
+	case "core/version":
 		_, _ = w.Write([]byte(`{"version":"v1.68.0"}`))
+		return
+	case "mount/mount":
+		rc.mounts[args.MountPoint] = true
+	case "mount/unmount":
+		delete(rc.mounts, args.MountPoint)
+	case "mount/listmounts":
+		list := []map[string]string{}
+		for mp := range rc.mounts {
+			list = append(list, map[string]string{"Fs": FSName, "MountPoint": mp, "MountedOn": "2026-12-03T00:00:00Z"})
+		}
+		out, _ := json.Marshal(map[string]any{"mountPoints": list})
+		_, _ = w.Write(out)
 		return
 	}
 	_, _ = w.Write([]byte(`{}`))
@@ -104,15 +129,23 @@ func (rc *fakeRC) summary() string {
 }
 
 type fakeRcloneEnv struct {
-	rc      *fakeRC
-	dir     string
-	mnt     string
-	procLog string
-	umntLog string
+	rc       *fakeRC
+	dir      string
+	mnt      string
+	procLog  string
+	umntLog  string
+	modeFile string
 }
 
+// The fake rcd logs its launch and the signals it gets. Mode "ignore"
+// ignores SIGINT and SIGTERM.
 const fakeRcloneScript = `#!/bin/sh
 echo "start $$ $*" >> "$FAKE_RC_PROC_LOG"
+mode=$(cat "$FAKE_RC_MODE_FILE" 2>/dev/null)
+case "$mode" in
+ignore) trap 'echo "ignored $$" >> "$FAKE_RC_PROC_LOG"' INT TERM ;;
+*) trap 'echo "sigint $$" >> "$FAKE_RC_PROC_LOG"; exit 0' INT; trap 'echo "sigterm $$" >> "$FAKE_RC_PROC_LOG"; exit 0' TERM ;;
+esac
 while :; do sleep 0.1; done
 `
 
@@ -124,6 +157,7 @@ func newFakeRcloneEnv(t *testing.T) *fakeRcloneEnv {
 	e.mnt = filepath.Join(e.dir, "mnt")
 	e.procLog = filepath.Join(e.dir, "proc.log")
 	e.umntLog = filepath.Join(e.dir, "umount.log")
+	e.modeFile = filepath.Join(e.dir, "mode")
 	for _, d := range []string{data, bin} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
@@ -144,6 +178,7 @@ func newFakeRcloneEnv(t *testing.T) *fakeRcloneEnv {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("FAKE_RC_PROC_LOG", e.procLog)
 	t.Setenv("FAKE_RC_UMOUNT_LOG", e.umntLog)
+	t.Setenv("FAKE_RC_MODE_FILE", e.modeFile)
 	cfg := map[string]any{
 		"port": "18999", "bind_address": "127.0.0.1",
 		"mount": map[string]any{"type": "rclone", "mount_path": e.mnt, "rclone": map[string]any{"port": e.rc.port}},
@@ -200,7 +235,12 @@ func (e *fakeRcloneEnv) watch(ctx context.Context) {
 				}
 			}
 			if len(ps) > 0 {
-				e.rc.set(func(rc *fakeRC) { rc.dead = !alive })
+				e.rc.set(func(rc *fakeRC) {
+					rc.dead = !alive
+					if rc.dead {
+						clear(rc.mounts) // a dead rcd holds no mounts
+					}
+				})
 			}
 		}
 	}()
@@ -261,7 +301,7 @@ func TestRCServerIsLoopbackOnlyWithCredentials(t *testing.T) {
 	launch := e.lines()[0]
 	// The unmount request on its own: Stop also reaps the process, which is
 	// not what this test is about.
-	m.stopMount()
+	m.stopMount(context.Background())
 
 	args := strings.Fields(launch)
 	flag := func(name string) string {
