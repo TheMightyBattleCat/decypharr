@@ -136,8 +136,8 @@ type fsEntry struct {
 	reader        fs.PrefetchableReaderAt // Shared reader with prefetch capability
 	readerSize    int64                   // Size of the volume
 	readerCleanup func()                  // Cleanup function for reader
-	readerOnce    sync.Once               // Ensures reader is created exactly once
-	readerErr     error                   // Error from reader creation (if any)
+	readerMu      sync.Mutex              // Serialises reader creation
+	readerBuilt   bool                    // Set once a reader has been created
 	refCount      atomic.Int32
 	lastAccessed  atomic.Int64 // Unix timestamp
 
@@ -150,7 +150,7 @@ type fsEntry struct {
 
 	// streaming is the reader as a *reader.StreamingReader, once created -
 	// published atomically so RefreshRepairedSegments can reach a live
-	// reader without racing getOrCreateReader's Once. nil for the
+	// reader without taking readerMu, which a build holds. nil for the
 	// multi-volume reader, which has no segment cache or overlay.
 	streaming atomic.Pointer[reader.StreamingReader]
 
@@ -195,9 +195,13 @@ func (fe *fsEntry) claimForCleanup() bool {
 }
 
 // getOrCreateReader returns the shared reader, creating it lazily on first use.
-// Uses sync.Once to ensure the reader is created exactly once even under concurrent access.
+// Concurrent callers share one reader. A failed creation is not remembered (a
+// full disk passes): the error is returned and the next call tries again.
 func (fe *fsEntry) getOrCreateReader() (fs.PrefetchableReaderAt, int64, error) {
-	fe.readerOnce.Do(func() {
+	fe.readerMu.Lock()
+	defer fe.readerMu.Unlock()
+
+	if !fe.readerBuilt {
 		var readerAt fs.PrefetchableReaderAt
 		var size int64
 		var cleanup func()
@@ -212,30 +216,26 @@ func (fe *fsEntry) getOrCreateReader() (fs.PrefetchableReaderAt, int64, error) {
 			var plainReaderAt io.ReaderAt
 			plainReaderAt, size, cleanup, err = fe.fs.CreateReaderAt()
 			if err != nil {
-				fe.readerErr = err
-				return
+				return nil, 0, err
 			}
 			// Wrap in a no-op prefetchable reader
 			readerAt = &noPrefetchReader{ReaderAt: plainReaderAt}
 		}
 
 		if err != nil {
-			fe.readerErr = err
-			return
+			return nil, 0, err
 		}
 
 		fe.reader = readerAt
 		fe.readerSize = size
 		fe.readerCleanup = cleanup
+		fe.readerBuilt = true
 		if sr, ok := readerAt.(*reader.StreamingReader); ok {
 			fe.streaming.Store(sr)
 		}
-	})
-
-	if fe.readerErr != nil {
-		return nil, 0, fe.readerErr
 	}
-	// cleanup() nils the reader after the Once has fired; a caller racing a
+
+	// cleanup() nils the reader once it has been built; a caller racing a
 	// shutdown-path cleanup must get an error, not a nil interface.
 	if fe.reader == nil {
 		return nil, 0, fmt.Errorf("reader has been closed")
