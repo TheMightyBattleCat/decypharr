@@ -40,6 +40,32 @@ const (
 	EventLinksDropped       NotificationEvent = "links_dropped"
 )
 
+// NotificationEventInfo describes one event for the settings page.
+type NotificationEventInfo struct {
+	Event NotificationEvent `json:"event"`
+	Label string            `json:"label"`
+	Group string            `json:"group"`
+}
+
+// NotificationEventList is every event that is sent, in page order; the
+// settings page draws one checkbox from each. A new event constant belongs
+// here. EventRepairPending is left out: nothing sends it.
+var NotificationEventList = []NotificationEventInfo{
+	{EventDownloadComplete, "Download Complete", "Downloads"},
+	{EventDownloadFailed, "Download Failed", "Downloads"},
+	{EventRepairComplete, "Repair Complete", "Repair sweep"},
+	{EventRepairFailed, "Repair Failed", "Repair sweep"},
+	{EventRepairCancelled, "Repair Cancelled", "Repair sweep"},
+	{EventPar2RepairComplete, "PAR2 Repair Complete", "PAR2 and overlay"},
+	{EventPar2RepairFailed, "PAR2 Repair Failed", "PAR2 and overlay"},
+	{EventOverlayFileFailed, "File Needs Re-grab", "PAR2 and overlay"},
+	{EventPrecacheReady, "Next Episode Pre-cached", "Pre-cache"},
+	{EventBackupFailed, "Backup Failed", "Backups and links"},
+	{EventBackupStale, "Backup Stale", "Backups and links"},
+	{EventBackupLinksMissing, "Library Links Missing", "Backups and links"},
+	{EventLinksDropped, "Link Count Dropped", "Backups and links"},
+}
+
 // Notifications holds all notification configuration
 type Notifications struct {
 	// Enabled controls whether notifications are globally enabled

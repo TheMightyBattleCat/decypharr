@@ -323,9 +323,12 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		SessionSecret string `json:"session_secret,omitempty"`
 		APIToken      string `json:"api_token,omitempty"`
 		AuthUsername  string `json:"auth_username,omitempty"`
+		// The settings page draws its event checkboxes from this list. It is
+		// not part of config.Config, so a save never stores it.
+		NotificationEvents []config.NotificationEventInfo `json:"notification_events"`
 	}
 
-	response := &ConfigResponse{Config: &cfg}
+	response := &ConfigResponse{Config: &cfg, NotificationEvents: config.NotificationEventList}
 
 	// AddOrUpdate API token and auth information
 	auth := cfg.GetAuth()

@@ -556,75 +556,7 @@
                         <div>
                             <p class="text-sm opacity-70 mb-4">Select which events should trigger notifications.
                                 If none are selected, all events are enabled.</p>
-                            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                                <div>
-                                    <label class="label cursor-pointer justify-start gap-2">
-                                        <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
-                                               name="notifications.events[]" value="download_complete">
-                                        <div>
-                                            <span class="font-medium text-sm">Download Complete</span>
-                                            <div class="label-text-alt">When a download finishes successfully
-                                            </div>
-                                        </div>
-                                    </label>
-                                </div>
-
-                                <div>
-                                    <label class="label cursor-pointer justify-start gap-2">
-                                        <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
-                                               name="notifications.events[]" value="download_failed">
-                                        <div>
-                                            <span class="font-medium text-sm">Download Failed</span>
-                                            <div class="label-text-alt">When a download fails</div>
-                                        </div>
-                                    </label>
-                                </div>
-
-                                <div>
-                                    <label class="label cursor-pointer justify-start gap-2">
-                                        <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
-                                               name="notifications.events[]" value="repair_pending">
-                                        <div>
-                                            <span class="font-medium text-sm">Repair Pending</span>
-                                            <div class="label-text-alt">When repair finds issues awaiting action
-                                            </div>
-                                        </div>
-                                    </label>
-                                </div>
-
-                                <div>
-                                    <label class="label cursor-pointer justify-start gap-2">
-                                        <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
-                                               name="notifications.events[]" value="repair_complete">
-                                        <div>
-                                            <span class="font-medium text-sm">Repair Complete</span>
-                                            <div class="label-text-alt">When repair finishes successfully</div>
-                                        </div>
-                                    </label>
-                                </div>
-
-                                <div>
-                                    <label class="label cursor-pointer justify-start gap-2">
-                                        <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
-                                               name="notifications.events[]" value="repair_failed">
-                                        <div>
-                                            <span class="font-medium text-sm">Repair Failed</span>
-                                            <div class="label-text-alt">When repair encounters an error</div>
-                                        </div>
-                                    </label>
-                                </div>
-
-                                <div>
-                                    <label class="label cursor-pointer justify-start gap-2">
-                                        <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
-                                               name="notifications.events[]" value="repair_cancelled">
-                                        <div>
-                                            <span class="font-medium text-sm">Repair Cancelled</span>
-                                            <div class="label-text-alt">When repair job is cancelled</div>
-                                        </div>
-                                    </label>
-                                </div>
-                            </div>
+                            <div id="notificationEvents" class="space-y-4"></div>
                         </div>
                     </div>
                     </div>

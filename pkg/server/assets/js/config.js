@@ -172,7 +172,7 @@ class ConfigManager {
         if (teardownBox) teardownBox.checked = !!config.arr_webhook_teardown;
 
         // Load notifications config
-        this.populateNotificationSettings(config.notifications);
+        this.populateNotificationSettings(config.notifications, config.notification_events);
 
         // Load repair config
         this.populateRepairSettings(config.repair, config.arrs);
@@ -380,7 +380,33 @@ class ConfigManager {
         }
     }
 
-    populateNotificationSettings(notificationsConfig) {
+    renderNotificationEvents(events) {
+        const container = document.getElementById('notificationEvents');
+        if (!container) return;
+        const esc = window.decypharrUtils.escapeHtml;
+        const groups = new Map();
+        (events || []).forEach(info => {
+            if (!groups.has(info.group)) groups.set(info.group, []);
+            groups.get(info.group).push(info);
+        });
+        container.innerHTML = Array.from(groups, ([group, list]) => `
+            <div>
+                <h4 class="font-semibold text-sm mb-1">${esc(group)}</h4>
+                <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    ${list.map(info => `
+                    <label class="label cursor-pointer justify-start gap-2">
+                        <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
+                               name="notifications.events[]" value="${esc(info.event)}">
+                        <span class="font-medium text-sm">${esc(info.label)}</span>
+                    </label>`).join('')}
+                </div>
+            </div>`).join('');
+    }
+
+    populateNotificationSettings(notificationsConfig, eventList) {
+        this.renderNotificationEvents(eventList);
+        // Kept so a save does not drop events the page has no checkbox for.
+        this.savedNotificationEvents = notificationsConfig?.events || [];
         if (!notificationsConfig) return;
 
         // Handle enabled checkbox
@@ -1637,12 +1663,18 @@ class ConfigManager {
         const callbackElement = document.getElementById('notifications.callback_url');
 
         // Collect selected events
-        const events = [];
+        let events = [];
+        const shown = new Set();
         document.querySelectorAll('input[name="notifications.events[]"]').forEach(checkbox => {
+            shown.add(checkbox.value);
             if (checkbox.checked) {
                 events.push(checkbox.value);
             }
         });
+        events.push(...(this.savedNotificationEvents || []).filter(event => !shown.has(event)));
+        // Nothing sends repair_pending: alone in the list it would turn every
+        // notification off, while the page shows no box ticked ("all events").
+        if (events.every(event => event === 'repair_pending')) events = [];
 
         return {
             enabled: enabledElement ? enabledElement.checked : false,

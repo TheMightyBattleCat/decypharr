@@ -55,7 +55,7 @@ func (m *Manager) backupAlerts() backup.AlertState {
 	case !n.IsEnabled():
 		return backup.AlertState{Reason: "no Discord webhook or callback URL is set up"}
 	case !n.IsEventEnabled(config.EventBackupFailed) && !n.IsEventEnabled(config.EventBackupStale):
-		return backup.AlertState{Reason: "the backup events are not among the enabled notification events"}
+		return backup.AlertState{Reason: "the backup events are not among the enabled notification events: tick Backup Failed or Backup Stale under Settings → General → Notifications"}
 	}
 	return backup.AlertState{Deliverable: true}
 }
