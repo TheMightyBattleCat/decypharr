@@ -3,6 +3,7 @@ package server
 import (
 	"cmp"
 	"crypto/subtle"
+	stdjson "encoding/json"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -122,9 +123,11 @@ type arrWebhookPayload struct {
 	EpisodeFile *arrWebhookFile `json:"episodeFile,omitempty"`
 	MovieFile   *arrWebhookFile `json:"movieFile,omitempty"`
 
-	DeletedFiles        []arrWebhookFile `json:"deletedFiles,omitempty"`
-	RenamedMovieFiles   []arrWebhookFile `json:"renamedMovieFiles,omitempty"`
-	RenamedEpisodeFiles []arrWebhookFile `json:"renamedEpisodeFiles,omitempty"`
+	// DeletedFiles is the replaced files in a Download, but a bool in
+	// MovieDelete and SeriesDelete: read it through replacedFiles.
+	DeletedFiles        stdjson.RawMessage `json:"deletedFiles,omitempty"`
+	RenamedMovieFiles   []arrWebhookFile   `json:"renamedMovieFiles,omitempty"`
+	RenamedEpisodeFiles []arrWebhookFile   `json:"renamedEpisodeFiles,omitempty"`
 }
 
 // title returns the movie or series title.
@@ -166,6 +169,19 @@ func (p *arrWebhookPayload) file() *arrWebhookFile {
 		return p.EpisodeFile
 	}
 	return p.MovieFile
+}
+
+// replacedFiles returns the files a Download event replaced. It is empty for
+// every other event.
+func (p *arrWebhookPayload) replacedFiles() ([]arrWebhookFile, error) {
+	if p.EventType != "Download" || len(p.DeletedFiles) == 0 {
+		return nil, nil
+	}
+	var files []arrWebhookFile
+	if err := json.ConfigDefault.Unmarshal(p.DeletedFiles, &files); err != nil {
+		return nil, err
+	}
+	return files, nil
 }
 
 // webhookTokenMatches reports whether the request's ?token= query parameter
@@ -362,9 +378,10 @@ func (p *arrWebhookPayload) reapNotices() (notices []manager.PlexReapNotice, nud
 		if f := p.file(); f != nil {
 			current = f.Path
 		}
-		if p.IsUpgrade && len(p.DeletedFiles) > 0 {
-			stale := make([]string, 0, len(p.DeletedFiles))
-			for _, f := range p.DeletedFiles {
+		// handleArrReapWebhook logs a list that does not decode.
+		if deleted, _ := p.replacedFiles(); p.IsUpgrade && len(deleted) > 0 {
+			stale := make([]string, 0, len(deleted))
+			for _, f := range deleted {
 				if f.Path != "" {
 					stale = append(stale, f.Path)
 				}
@@ -396,6 +413,10 @@ func (p *arrWebhookPayload) reapNotices() (notices []manager.PlexReapNotice, nud
 
 // handleArrReapWebhook feeds a Download or Rename event to the Plex reaper.
 func (s *Server) handleArrReapWebhook(p *arrWebhookPayload) {
+	deleted, err := p.replacedFiles()
+	if err != nil {
+		s.logger.Warn().Err(err).Msg("Arr webhook: deletedFiles not understood, replaced files not queued")
+	}
 	notices, nudgeDir := p.reapNotices()
 	reaper := s.manager.PlexReaper()
 	for _, n := range notices {
@@ -405,7 +426,7 @@ func (s *Server) handleArrReapWebhook(p *arrWebhookPayload) {
 		reaper.NudgeFolder(nudgeDir)
 	}
 	s.logger.Info().Str("arr_event_type", p.EventType).Bool("is_upgrade", p.IsUpgrade).
-		Int("deleted_files", len(p.DeletedFiles)).
+		Int("deleted_files", len(deleted)).
 		Int("renamed_files", len(p.RenamedMovieFiles)+len(p.RenamedEpisodeFiles)).
 		Int("reap_notices", len(notices)).Str("title", p.title()).
 		Str("download_id", p.DownloadID).Msg("Arr webhook: processed")

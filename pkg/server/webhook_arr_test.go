@@ -62,6 +62,26 @@ func TestHandleArrWebhook_UnknownEventType_ReturnsOK(t *testing.T) {
 	}
 }
 
+// Radarr's Movie Delete and Sonarr's Series Delete payloads send deletedFiles
+// as a bool, not the list a Download sends.
+func TestHandleArrWebhook_MovieAndSeriesDelete_BoolDeletedFiles(t *testing.T) {
+	s := newTestServerForWebhook()
+
+	for name, body := range map[string]string{
+		"MovieDelete":  `{"eventType":"MovieDelete","movie":{"id":5,"title":"A Film","folderPath":"/movies/A Film"},"deletedFiles":true,"movieFolderSize":123456}`,
+		"SeriesDelete": `{"eventType":"SeriesDelete","series":{"id":6,"title":"A Show","path":"/tv/A Show"},"deletedFiles":false}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/arr", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+
+		s.handleArrWebhook(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Errorf("%s: status = %d, want %d (%s)", name, rec.Code, http.StatusOK, rec.Body.String())
+		}
+	}
+}
+
 func TestHandleArrWebhook_Token(t *testing.T) {
 	config.Get().WebhookToken = "s3cr3t"
 	t.Cleanup(func() { config.Get().WebhookToken = "" })
