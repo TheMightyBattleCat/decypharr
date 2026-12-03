@@ -368,7 +368,16 @@ func (sr *StreamingReader) readFromCachePadding(ctx context.Context, p []byte, o
 			}
 			continue
 		}
-		if err := sr.cache.WaitForSegment(ctx, segIdx); err != nil {
+		err := sr.cache.WaitForSegment(ctx, segIdx)
+		// Another fetch found the article gone: a playback read takes the
+		// overlay decision for it (patch or pad) through Fetch, then
+		// waits for whichever read now holds the slot.
+		if deadForPlayback(ctx, err) {
+			if err = sr.fetcher.Fetch(ctx, segIdx); err == nil {
+				err = sr.cache.WaitForSegment(ctx, segIdx)
+			}
+		}
+		if err != nil {
 			if !sr.fetcher.padsThisReadOnly(ctx, err) {
 				return totalRead, noAnswerReadError(segIdx, err)
 			}

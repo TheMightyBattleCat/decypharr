@@ -537,6 +537,12 @@ retry:
 				ctx.Err() == nil && sf.ctx.Err() == nil {
 				goto retry
 			}
+			// The leader (a read-ahead, a pre-cache burst) found the
+			// article gone but took no overlay decision this read may
+			// take: back to the top, where the Failed slot gets it.
+			if deadForPlayback(ctx, err) {
+				goto retry
+			}
 			return err
 		case <-ctx.Done():
 			return ctx.Err()
@@ -583,8 +589,13 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 			}
 			return sf.cache.GetError(segIdx)
 		case StateFetching:
-			// Wait for the other fetcher
+			// Wait for the other fetcher. Its article-not-found is not
+			// this read's answer when this read may pad: go again, so
+			// the Failed branch above takes the overlay decision.
 			if err := sf.cache.WaitForSegment(ctx, segIdx); err != nil {
+				if deadForPlayback(ctx, err) {
+					return sf.doFetch(ctx, segIdx)
+				}
 				return err
 			}
 			return sf.padUnfit(ctx, segIdx)
@@ -1000,6 +1011,18 @@ func (sf *SegmentFetcher) recoverFailedForPlayback(ctx context.Context, segIdx i
 	}
 	sf.cache.MarkFailed(segIdx, cached)
 	return false
+}
+
+// deadForPlayback reports whether err, which a playback read got while it
+// waited for a slot another fetch held (a read-ahead or pre-cache burst
+// past the pad caps, which does not pad), is an established absence the
+// overlay decides for this read, as recoverFailedForPlayback does for a
+// slot left Failed. Passing the other fetch's 430 on failed the viewer's
+// first read over a newly dead article, and on the DFS mount opened the
+// file's circuit breaker. A partial answer is no absence: fetch asks again.
+func deadForPlayback(ctx context.Context, err error) bool {
+	return err != nil && ctx.Err() == nil && isPlaybackRead(ctx) &&
+		articleUnservable(err) && !nntp.IsPartialNotFound(err)
 }
 
 // MarkPatched records that the overlay now holds a PAR2 patch for segIdx.
