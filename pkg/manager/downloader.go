@@ -1021,9 +1021,6 @@ func (d *Downloader) processTorrentDownload(entry *storage.Entry) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(downloadedFolder, os.ModePerm); err != nil {
-		return fmt.Errorf("failed to create download directory: %s: %v", downloadedFolder, err)
-	}
 	entry.SizeDownloaded = 0
 	entry.IsDownloading = true
 	entry.Progress = 0
@@ -1048,6 +1045,7 @@ func (d *Downloader) processTorrentDownload(entry *storage.Entry) error {
 		link string
 	}
 	var tasks []downloadTask
+	var linkErrs []error
 	for _, file := range files {
 		if _, err := d.entryFilePath(entry, downloadedFolder, file.Name); err != nil {
 			return err
@@ -1055,14 +1053,27 @@ func (d *Downloader) processTorrentDownload(entry *storage.Entry) error {
 		downloadLink, err := d.manager.linkService.GetLink(context.Background(), entry, file.Name)
 		if err != nil {
 			d.logger.Error().Msgf("Failed to get download link for %s: %v", file.Name, err)
+			linkErrs = append(linkErrs, fmt.Errorf("%s: %w", file.Name, err))
 			continue
 		}
 		tasks = append(tasks, downloadTask{file: file, link: downloadLink.DownloadLink})
 	}
 
-	// If no valid download links were obtained, return error instead of panic
+	// A release is never completed with a file missing: the Arr would import
+	// what is there and not learn of the rest.
+	if len(linkErrs) > 0 {
+		// An earlier run, cut by a shutdown, may have left files here.
+		if _, err := os.Stat(downloadedFolder); err == nil {
+			d.removeImportFolder(entry)
+		}
+		return fmt.Errorf("no download link for %d of %d files of %s: %w",
+			len(linkErrs), len(files), entry.Name, errors.Join(linkErrs...))
+	}
 	if len(tasks) == 0 {
 		return fmt.Errorf("no valid download links available for %s", entry.Name)
+	}
+	if err := os.MkdirAll(downloadedFolder, os.ModePerm); err != nil {
+		return fmt.Errorf("failed to create download directory: %s: %v", downloadedFolder, err)
 	}
 
 	maxWorkers := defaultFileDownloadWorkers
@@ -1072,9 +1083,16 @@ func (d *Downloader) processTorrentDownload(entry *storage.Entry) error {
 	p := pool.New().WithErrors().WithFirstError().WithMaxGoroutines(maxWorkers)
 	for _, task := range tasks {
 		p.Go(func() error {
+			dest := filepath.Join(downloadedFolder, task.file.Name) // checked above
+			// A file gets its final name only once it is whole, so one kept
+			// from before a restart is not fetched again.
+			if fi, err := os.Lstat(dest); err == nil && fi.Mode().IsRegular() && fi.Size() == task.file.Size {
+				progressCallback(fi.Size(), 0)
+				return nil
+			}
 			if err := d.localDownloader(
 				task.link,
-				filepath.Join(downloadedFolder, task.file.Name), // checked above
+				dest,
 				task.file.ByteRange,
 				progressCallback,
 			); err != nil {
@@ -1087,6 +1105,11 @@ func (d *Downloader) processTorrentDownload(entry *storage.Entry) error {
 	}
 
 	if err := p.Wait(); err != nil {
+		// As for NZB downloads below: a failed release leaves nothing behind,
+		// one cut short by a shutdown is kept.
+		if !(errors.Is(err, context.Canceled) && d.operationContext().Err() != nil) {
+			d.removeImportFolder(entry)
+		}
 		return fmt.Errorf("download failed: %w", err)
 	}
 	if err := d.completeEntry(entry); err != nil {
@@ -1248,23 +1271,27 @@ func (d *Downloader) detectMultiSeason(torrent *storage.Entry) (bool, []SeasonIn
 }
 
 // localDownloader downloads a file with grab and retries transient failures.
-// Each attempt observes the same destination, allowing grab to resume from the
-// partial file instead of restarting a large transfer after a CDN interruption.
+// The bytes go to filename+".part", renamed to filename once the file is
+// whole. Each attempt observes that same destination, allowing grab to resume
+// from the partial file instead of restarting a large transfer after a CDN
+// interruption. A failed download removes it; one cut short by a shutdown
+// keeps it for the next start to resume.
 func (d *Downloader) localDownloader(downloadURL, filename string, byterange *[2]int64, progressCallback func(int64, int64)) error {
 	ctx := d.operationContext()
 	delay := config.DefaultRetryDelay
 	reported := int64(0)
 	var lastErr error
+	partName := filename + ".part"
 
 	for attempt := 1; attempt <= localDownloadMaxAttempts; attempt++ {
-		err := d.localDownloadAttempt(downloadURL, filename, byterange, func(completed, speed int64) {
+		err := d.localDownloadAttempt(downloadURL, partName, byterange, func(completed, speed int64) {
 			if progressCallback != nil && completed != reported {
 				progressCallback(completed-reported, speed)
 			}
 			reported = completed
 		})
 		if err == nil {
-			return nil
+			return os.Rename(partName, filename)
 		}
 		lastErr = err
 		if attempt == localDownloadMaxAttempts || !isRetryableDownloadError(err) {
@@ -1286,6 +1313,9 @@ func (d *Downloader) localDownloader(downloadURL, filename string, byterange *[2
 		}
 	}
 
+	if !(errors.Is(lastErr, context.Canceled) && ctx.Err() != nil) {
+		_ = os.Remove(partName)
+	}
 	return fmt.Errorf("local download failed after retries: %w", lastErr)
 }
 
