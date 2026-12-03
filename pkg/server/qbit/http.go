@@ -325,15 +325,20 @@ func (q *QBit) handleTorrentFiles(w http.ResponseWriter, r *http.Request) {
 func (q *QBit) handleSetCategory(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	category := getCategory(ctx)
-	hashes := getHashes(ctx)
-	var filterFunc func(t *storage.Entry) bool
-
+	// The queue is shared by every Arr and both protocols, so only the named
+	// torrents may change.
 	hashSet := make(map[string]bool)
-	if len(hashes) > 0 {
-		for _, h := range hashes {
-			hashSet[h] = true
+	for _, h := range getHashes(ctx) {
+		if h != "" {
+			hashSet[strings.ToLower(h)] = true
 		}
-
+	}
+	if len(hashSet) == 0 {
+		http.Error(w, "No hashes provided", http.StatusBadRequest)
+		return
+	}
+	filterFunc := func(t *storage.Entry) bool {
+		return t.Protocol == config.ProtocolTorrent && hashSet[strings.ToLower(t.InfoHash)]
 	}
 
 	updateFunc := func(t *storage.Entry) bool {
