@@ -4,9 +4,7 @@ package hanwen
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -121,11 +119,4 @@ func (f *File) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	}
 	fh.lastAccess.Store(time.Now().Unix())
 	return fh, 0, 0
-}
-
-func skippableError(err error) bool {
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.Canceled) {
-		return true
-	}
-	return false
 }

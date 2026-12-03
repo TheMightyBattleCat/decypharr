@@ -65,21 +65,32 @@ func (fh *Handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRe
 	defer cancel()
 
 	n, err := fh.streamFile.ReadAtContext(readCtx, dest, off)
-	if err != nil && !skippableError(err) {
-		switch {
-		case errors.Is(err, syscall.EBADF):
-			return nil, syscall.EBADF
-		case errors.Is(err, io.EOF):
-			return fuse.ReadResultData(dest[:n]), 0
-		case errors.Is(err, context.DeadlineExceeded):
-			return nil, syscall.ETIMEDOUT
-		case errors.Is(err, context.Canceled):
-			return nil, syscall.EINTR
-		default:
-			return nil, syscall.EIO
-		}
+	if errno := readErrno(n, len(dest), off, fh.streamFile.Size(), err); errno != 0 {
+		return nil, errno
 	}
 	return fuse.ReadResultData(dest[:n]), 0
+}
+
+// readErrno decides the reply to a READ of want bytes at off in a file of
+// size bytes that got n of them and err. 0 (reply with the bytes) only for a
+// full read or one that ends at the end of the file: Linux takes a shorter
+// successful reply for end of file and lowers the file's size to it.
+func readErrno(n, want int, off, size int64, err error) syscall.Errno {
+	switch {
+	case err == nil || errors.Is(err, io.EOF):
+		if n == want || off+int64(n) >= size {
+			return 0
+		}
+		return syscall.EIO
+	case errors.Is(err, syscall.EBADF):
+		return syscall.EBADF
+	case errors.Is(err, context.DeadlineExceeded):
+		return syscall.ETIMEDOUT
+	case errors.Is(err, context.Canceled):
+		return syscall.EINTR
+	default:
+		return syscall.EIO
+	}
 }
 
 // readFromStaticContent handles static content

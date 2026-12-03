@@ -279,23 +279,28 @@ func (f *FS) Read(path string, buff []byte, off int64, fh uint64) int {
 	defer cancel()
 
 	n, err := handle.reader.ReadAtContext(readCtx, buff[:size], off)
-	if err != nil && n == 0 {
-		switch {
-		case errors.Is(err, syscall.EBADF):
-			return -fuse.EBADF
-		case errors.Is(err, io.EOF):
-			// EOF is not an error for FUSE Read
-			return 0
-		case errors.Is(err, context.DeadlineExceeded):
-			return -fuse.ETIMEDOUT
-		case errors.Is(err, context.Canceled):
-			return -fuse.EINTR
-		default:
-			return -fuse.EIO
-		}
-	}
+	return readResult(n, size, err)
+}
 
-	return n
+// readResult is Read's return value for a read of want bytes, already clipped
+// to the end of the file, that got n of them and err. Fewer than want is never
+// returned as a success: the caller would take it for end of file.
+func readResult(n, want int, err error) int {
+	switch {
+	case err == nil || errors.Is(err, io.EOF):
+		if n == want {
+			return n
+		}
+		return -fuse.EIO
+	case errors.Is(err, syscall.EBADF):
+		return -fuse.EBADF
+	case errors.Is(err, context.DeadlineExceeded):
+		return -fuse.ETIMEDOUT
+	case errors.Is(err, context.Canceled):
+		return -fuse.EINTR
+	default:
+		return -fuse.EIO
+	}
 }
 
 // Release closes a file handle
