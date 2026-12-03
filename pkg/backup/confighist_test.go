@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	sjson "github.com/bytedance/sonic"
 	"github.com/sirrobot01/decypharr/internal/config"
 )
 
@@ -249,4 +250,89 @@ func TestHistoryKeepFollowsTheSavedSetting(t *testing.T) {
 	if h.keep() != 2 {
 		t.Fatalf("keep = %d after a save, want 2", h.keep())
 	}
+}
+
+// A revert changes what config.json holds; the settings the environment
+// overrides keep the environment's values in the running config.
+func TestHistoryRevertKeepsEnvOverrides(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("DECYPHARR_SECRET_KEY", "")
+	t.Setenv("DECYPHARR_PORT", "9999")
+	t.Setenv("DECYPHARR_DOWNLOAD_FOLDER", "/env-downloads")
+	// Only the environment has this Arr.
+	t.Setenv("DECYPHARR_ARRS__0__NAME", "sonarr-env")
+	t.Setenv("DECYPHARR_ARRS__0__HOST", "http://sonarr:8989")
+	t.Setenv("DECYPHARR_ARRS__0__TOKEN", "env-only-arr-key")
+	config.Reset()
+	t.Cleanup(config.Reset)
+	dir := t.TempDir()
+	config.SetConfigPath(dir)
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(`{"port":"8282","download_folder":"/file-downloads","min_file_size":"1MB"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config.Get()
+
+	checkRunning := func(step string) {
+		t.Helper()
+		c := config.Get()
+		if c.Port != "9999" || c.DownloadFolder != "/env-downloads" {
+			t.Errorf("%s: running port %q, download folder %q, want the environment's", step, c.Port, c.DownloadFolder)
+		}
+		if len(c.Arrs) != 1 || c.Arrs[0].Name != "sonarr-env" || c.Arrs[0].Token != "env-only-arr-key" {
+			t.Errorf("%s: running arrs %+v, want the environment's one", step, c.Arrs)
+		}
+	}
+	checkFile := func(step, downloads, minSize string) {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var f struct {
+			Port           string       `json:"port"`
+			DownloadFolder string       `json:"download_folder"`
+			MinFileSize    string       `json:"min_file_size"`
+			Arrs           []config.Arr `json:"arrs"`
+		}
+		if err := sjson.Unmarshal(data, &f); err != nil {
+			t.Fatal(err)
+		}
+		if f.Port != "8282" || f.DownloadFolder != downloads || f.MinFileSize != minSize || len(f.Arrs) != 0 {
+			t.Errorf("%s: config.json port %q, download folder %q, min size %q, arrs %+v; want 8282, %q, %q, none",
+				step, f.Port, f.DownloadFolder, f.MinFileSize, f.Arrs, downloads, minSize)
+		}
+	}
+
+	// A revert of a hot setting alone moves no overridden one.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restart, err := ApplyConfigJSON(ctx, []byte(strings.Replace(string(data), `"min_file_size": "1MB"`, `"min_file_size": "3MB"`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restart {
+		t.Error("a revert of min_file_size alone asks for a restart")
+	}
+	checkRunning("hot revert")
+	checkFile("hot revert", "/file-downloads", "3MB")
+
+	// A stored version, as Save wrote it: file values only.
+	version := []byte(`{"port":"8282","download_folder":"/old-downloads","min_file_size":"5MB"}`)
+	if _, _, err := applyConfigJSON(ctx, version); err != nil {
+		t.Fatal(err)
+	}
+	checkRunning("revert")
+	checkFile("revert", "/old-downloads", "5MB")
+	if got := config.Get().MinFileSize; got != "5MB" {
+		t.Errorf("running min_file_size %q, want the version's 5MB", got)
+	}
+
+	if _, err := config.Update(func(c *config.Config) error { c.MinFileSize = "2MB"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	checkRunning("save after the revert")
+	checkFile("save after the revert", "/old-downloads", "2MB")
 }
