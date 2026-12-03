@@ -293,6 +293,10 @@ type SegmentFetcher struct {
 	// counted up to partNumberTrust - see articleMismatch.
 	partNumbersMatched atomic.Int32
 
+	// The yEnc name, size and total this file's committed articles carry,
+	// learned once two agree (plain files only) - see identityLearner.
+	identity identityLearner
+
 	// Background prefetch
 	prefetchCh     chan int
 	prefetchQueued []atomic.Uint64 // one deduplication bit per segment
@@ -376,6 +380,7 @@ func NewSegmentFetcher(
 	for _, idx := range config.Overlay.PatchedSegments(config.OverlayFile) {
 		sf.MarkPatched(idx)
 	}
+	sf.identity.enabled = onePostedFile(cache.GetSegment, cache.SegmentCount())
 
 	// Start fewer prefetch workers than foreground connection slots. Seeky
 	// callers such as ffprobe can jump to the tail while head read-ahead is
@@ -689,7 +694,11 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 			// cleanly. Refuse it before it is committed, as a 430 from this
 			// provider, so failover asks the next one; if none has the right
 			// part it is confirmed missing like any other dead article.
-			if reason := articleMismatch(meta, seg, sf.partNumbersMatched.Load() >= partNumberTrust); reason != "" {
+			reason := articleMismatch(meta, seg, sf.partNumbersMatched.Load() >= partNumberTrust)
+			if reason == "" {
+				reason = identityMismatch(meta, sf.identity.identity())
+			}
+			if reason != "" {
 				writer.Discard()
 				sf.logger.Debug().
 					Str("component", "fetcher").
@@ -715,6 +724,7 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 			if meta != nil && meta.Part > 0 && meta.Part == int64(seg.Number) && sf.partNumbersMatched.Load() < partNumberTrust {
 				sf.partNumbersMatched.Add(1)
 			}
+			sf.identity.observe(meta, seg)
 
 			return nil
 		})
