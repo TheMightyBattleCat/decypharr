@@ -142,7 +142,7 @@ func (a *Arr) Import(downloadID string) (io.ReadCloser, error) {
 	var data []ImportResponseSchema
 	ctx, cancel := context.WithTimeout(context.Background(), manualImportScanTimeout)
 	defer cancel()
-	_, err := a.requestWith(ctx, getImportClient(), http.MethodGet, url, nil, &data)
+	_, err := a.requestWith(ctx, getImportClient(a.TLSSkipVerify), http.MethodGet, url, nil, &data)
 	if err != nil {
 		return nil, fmt.Errorf("failed to import: %w", err)
 	}

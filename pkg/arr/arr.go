@@ -35,25 +35,35 @@ const (
 	SourceManual Source = "manual"
 )
 
-var (
-	sharedOnce   sync.Once
-	sharedClient *request.Client
-)
-
-func getSharedClient() *request.Client {
-	sharedOnce.Do(func() {
-		sharedClient = request.New(
-			request.WithTimeout(0),
-			request.WithMaxRetries(5),
-		)
-	})
-	return sharedClient
+// clientPair holds one client that verifies certificates and one that
+// does not; an Arr's tls_skip_verify picks between them.
+type clientPair struct {
+	once    [2]sync.Once
+	clients [2]*request.Client
 }
 
-var (
-	importOnce   sync.Once
-	importClient *request.Client
-)
+func (p *clientPair) get(skipTLSVerify bool, build func(skipTLSVerify bool) *request.Client) *request.Client {
+	i := 0
+	if skipTLSVerify {
+		i = 1
+	}
+	p.once[i].Do(func() { p.clients[i] = build(skipTLSVerify) })
+	return p.clients[i]
+}
+
+var sharedClients clientPair
+
+func getSharedClient(skipTLSVerify bool) *request.Client {
+	return sharedClients.get(skipTLSVerify, func(skip bool) *request.Client {
+		return request.New(
+			request.WithTimeout(0),
+			request.WithMaxRetries(5),
+			request.WithSkipTLSVerify(skip),
+		)
+	})
+}
+
+var importClients clientPair
 
 // manualImportScanTimeout bounds a manualimport scan. Sonarr ffprobes every
 // file in the download before it answers, so a season pack on a busy box can
@@ -63,23 +73,22 @@ const manualImportScanTimeout = 10 * time.Minute
 // getImportClient returns the client used for manualimport scans. It never
 // retries: a retry does not cancel the scan Sonarr is already running, it
 // starts another one beside it.
-func getImportClient() *request.Client {
-	importOnce.Do(func() {
+func getImportClient(skipTLSVerify bool) *request.Client {
+	return importClients.get(skipTLSVerify, func(skip bool) *request.Client {
 		transport := &http.Transport{
-			TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
+			TLSClientConfig:       &tls.Config{InsecureSkipVerify: skip},
 			DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 15 * time.Second}).DialContext,
 			MaxIdleConnsPerHost:   4,
 			IdleConnTimeout:       30 * time.Second,
 			ResponseHeaderTimeout: manualImportScanTimeout,
 			ForceAttemptHTTP2:     true,
 		}
-		importClient = request.New(
+		return request.New(
 			request.WithTimeout(manualImportScanTimeout),
 			request.WithMaxRetries(0),
 			request.WithTransport(transport),
 		)
 	})
-	return importClient
 }
 
 const (
@@ -92,15 +101,17 @@ const (
 )
 
 var (
-	validateOnce   sync.Once
-	validateClient *request.Client
+	validateClients clientPair
 
 	validateFlight  singleflight.Group
 	validateMu      sync.Mutex
 	validateResults = map[validateKey]validateResult{}
 )
 
-type validateKey struct{ host, token string }
+type validateKey struct {
+	host, token   string
+	skipTLSVerify bool
+}
 
 type validateResult struct {
 	err     error
@@ -109,14 +120,14 @@ type validateResult struct {
 
 // getValidateClient returns the client used by Validate. It never retries, so
 // one validation costs at most validateTimeout.
-func getValidateClient() *request.Client {
-	validateOnce.Do(func() {
-		validateClient = request.New(
+func getValidateClient(skipTLSVerify bool) *request.Client {
+	return validateClients.get(skipTLSVerify, func(skip bool) *request.Client {
+		return request.New(
 			request.WithTimeout(validateTimeout),
 			request.WithMaxRetries(0),
+			request.WithSkipTLSVerify(skip),
 		)
 	})
-	return validateClient
 }
 
 func cachedValidation(key validateKey) (error, bool) {
@@ -160,6 +171,9 @@ type Arr struct {
 	DownloadUncached *bool  `json:"download_uncached"`
 	SelectedDebrid   string `json:"selected_debrid,omitempty"` // The debrid service selected for this arr
 	Source           Source `json:"source,omitempty"`          // The source of the arr, e.g. "auto", "manual". Auto means it was automatically detected from the arr
+	// TLSSkipVerify accepts any certificate from this Arr (config.Arr's
+	// tls_skip_verify). Set after New by whoever builds the Arr from config.
+	TLSSkipVerify bool `json:"tls_skip_verify,omitempty"`
 }
 
 func New(name, host, token string, skipRepair bool, downloadUncached *bool, selectedDebrid, source string) *Arr {
@@ -179,7 +193,7 @@ func New(name, host, token string, skipRepair bool, downloadUncached *bool, sele
 // cancels the in-flight HTTP call — this is what lets the repair pipeline
 // abort long Sonarr enumerations when a user presses Stop.
 func (a *Arr) RequestCtx(ctx context.Context, method, endpoint string, payload any, res any) (*http.Response, error) {
-	return a.requestWith(ctx, getSharedClient(), method, endpoint, payload, res)
+	return a.requestWith(ctx, getSharedClient(a.TLSSkipVerify), method, endpoint, payload, res)
 }
 
 func (a *Arr) requestWith(ctx context.Context, client *request.Client, method, endpoint string, payload any, res any) (*http.Response, error) {
@@ -250,8 +264,8 @@ func (a *Arr) Validate() error {
 	if utils.ValidateURL(a.Host) != nil {
 		return fmt.Errorf("invalid arr host URL")
 	}
-	key := validateKey{host: a.Host, token: a.Token}
-	_, err, _ := validateFlight.Do(key.host+"\x00"+key.token, func() (any, error) {
+	key := validateKey{host: a.Host, token: a.Token, skipTLSVerify: a.TLSSkipVerify}
+	_, err, _ := validateFlight.Do(fmt.Sprintf("%s\x00%s\x00%t", key.host, key.token, key.skipTLSVerify), func() (any, error) {
 		if err, ok := cachedValidation(key); ok {
 			return nil, err
 		}
@@ -263,7 +277,7 @@ func (a *Arr) Validate() error {
 }
 
 func (a *Arr) checkHealth() error {
-	resp, err := a.requestWith(context.Background(), getValidateClient(), "GET", "/api/v3/health", nil, nil)
+	resp, err := a.requestWith(context.Background(), getValidateClient(a.TLSSkipVerify), "GET", "/api/v3/health", nil, nil)
 	if err != nil {
 		return err
 	}
@@ -298,8 +312,12 @@ func NewStorage() *Storage {
 		}
 		name := a.Name
 		as := New(name, a.Host, a.Token, a.SkipRepair, a.DownloadUncached, a.SelectedDebrid, a.Source)
+		as.TLSSkipVerify = a.TLSSkipVerify
 		if utils.ValidateURL(as.Host) != nil {
 			continue
+		}
+		if as.TLSSkipVerify {
+			s.logger.Warn().Str("arr", name).Msg("tls_skip_verify is on: certificates from this Arr are not checked")
 		}
 		s.arrs.Store(name, as)
 	}
@@ -387,6 +405,7 @@ func (s *Storage) SyncToConfig() []config.Arr {
 				DownloadUncached: arr.DownloadUncached,
 				SelectedDebrid:   arr.SelectedDebrid,
 				Source:           string(arr.Source),
+				TLSSkipVerify:    arr.TLSSkipVerify,
 			}
 		}
 		return true
@@ -408,7 +427,9 @@ func (s *Storage) SyncToConfig() []config.Arr {
 func (s *Storage) SyncFromConfig(arrs, previous []config.Arr) {
 	newMaps := xsync.NewMap[string, *Arr]()
 	for _, a := range arrs {
-		newMaps.Store(a.Name, New(a.Name, a.Host, a.Token, a.SkipRepair, a.DownloadUncached, a.SelectedDebrid, a.Source))
+		na := New(a.Name, a.Host, a.Token, a.SkipRepair, a.DownloadUncached, a.SelectedDebrid, a.Source)
+		na.TLSSkipVerify = a.TLSSkipVerify
+		newMaps.Store(a.Name, na)
 	}
 	wasSaved := make(map[string]bool, len(previous))
 	for _, a := range previous {

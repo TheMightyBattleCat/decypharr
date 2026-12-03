@@ -85,6 +85,7 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*RealDebrid
 		request.WithRateLimiter(ratelimits["main"]),
 		request.WithRetryableStatus(retryStatuses...),
 		request.WithProxy(dc.Proxy),
+		request.WithSkipTLSVerify(dc.TLSSkipVerify),
 	}
 
 	repairOpts := []request.ClientOption{
@@ -94,6 +95,7 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*RealDebrid
 		request.WithRetryableStatus(retryStatuses...),
 		request.WithRateLimiter(ratelimits["repair"]),
 		request.WithProxy(dc.Proxy),
+		request.WithSkipTLSVerify(dc.TLSSkipVerify),
 	}
 
 	r := &RealDebrid{

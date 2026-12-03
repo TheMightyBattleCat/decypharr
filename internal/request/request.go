@@ -84,6 +84,15 @@ func WithLogger(logger zerolog.Logger) ClientOption {
 	}
 }
 
+// WithSkipTLSVerify turns off certificate verification for a server with a
+// self-signed certificate. Verification is on by default. It has no effect
+// with WithTransport, whose transport carries its own TLS settings.
+func WithSkipTLSVerify(skip bool) ClientOption {
+	return func(c *Client) {
+		c.skipTLSVerify = skip
+	}
+}
+
 func WithTransport(transport *http.Transport) ClientOption {
 	return func(c *Client) {
 		c.httpClient.Transport = transport
@@ -214,8 +223,7 @@ func retryAfterBackoff(min, max time.Duration, attemptNum int, resp *http.Respon
 // New creates a new HTTP client with the specified options
 func New(options ...ClientOption) *Client {
 	client := &Client{
-		maxRetries:    5,
-		skipTLSVerify: true,
+		maxRetries: 5,
 		retryableStatus: map[int]struct{}{
 			http.StatusTooManyRequests:     {},
 			http.StatusInternalServerError: {},

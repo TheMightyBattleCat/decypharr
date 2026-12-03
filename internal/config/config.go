@@ -74,6 +74,9 @@ type Arr struct {
 	DownloadUncached *bool  `json:"download_uncached,omitempty"`
 	SelectedDebrid   string `json:"selected_debrid,omitempty"`
 	Source           string `json:"source,omitempty"` // The source of the arr, e.g. "auto", "config", "". Auto means it was automatically detected from the arr
+	// TLSSkipVerify accepts any certificate from this Arr. Off by default;
+	// only for an Arr behind a self-signed certificate.
+	TLSSkipVerify bool `json:"tls_skip_verify,omitempty"`
 	// WantedSearch schedules the Arr's own "search all missing" - see
 	// ArrWantedSearch. Read from the live config when the job fires, not
 	// from pkg/arr, so a download-client handshake can't drop it.
@@ -81,7 +84,7 @@ type Arr struct {
 }
 
 func (a Arr) IsZero() bool {
-	return a.Name == "" && a.Host == "" && a.Token == "" && !a.SkipRepair && a.DownloadUncached == nil && a.SelectedDebrid == "" && a.Source == "" && a.WantedSearch == (ArrWantedSearch{})
+	return a.Name == "" && a.Host == "" && a.Token == "" && !a.SkipRepair && a.DownloadUncached == nil && a.SelectedDebrid == "" && a.Source == "" && !a.TLSSkipVerify && a.WantedSearch == (ArrWantedSearch{})
 }
 
 // ArrWantedSearch asks a Sonarr/Radarr to search for every monitored item it

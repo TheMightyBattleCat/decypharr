@@ -262,7 +262,9 @@ func (w *WantedSearch) arrFor(name string) *arr.Arr {
 	}
 	for _, e := range config.Get().Arrs {
 		if e.Name == name && e.Host != "" && strings.TrimSpace(e.Token) != "" {
-			return arr.New(e.Name, e.Host, e.Token, e.SkipRepair, e.DownloadUncached, e.SelectedDebrid, e.Source)
+			a := arr.New(e.Name, e.Host, e.Token, e.SkipRepair, e.DownloadUncached, e.SelectedDebrid, e.Source)
+			a.TLSSkipVerify = e.TLSSkipVerify
+			return a
 		}
 	}
 	return nil

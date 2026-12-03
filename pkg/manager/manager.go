@@ -167,6 +167,39 @@ type Manager struct {
 	padRangeCache sync.Map // nzbID+"\x00"+file -> padRangeCacheEntry
 }
 
+// newStreamClient builds the client that reads file bytes from debrid
+// download hosts. Those are public CDNs, so their certificates are always
+// verified, whatever a debrid's tls_skip_verify says about its API.
+func newStreamClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   5 * time.Second,  // Fast connection timeout
+		KeepAlive: 30 * time.Second, // Keep connections alive
+	}
+
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			ClientSessionCache: tls.NewLRUClientSessionCache(200),
+		},
+		TLSHandshakeTimeout:    20 * time.Second,
+		MaxIdleConns:           1000,
+		MaxIdleConnsPerHost:    500,
+		MaxConnsPerHost:        500,
+		IdleConnTimeout:        120 * time.Second,
+		DisableCompression:     false, // Enable compression for better multiplexing
+		DialContext:            dialer.DialContext,
+		Proxy:                  http.ProxyFromEnvironment,
+		MaxResponseHeaderBytes: 1 << 20,  // 1MB header buffer for CDN responses
+		WriteBufferSize:        32 << 10, // 32KB write buffer
+		ReadBufferSize:         32 << 10, // 32KB read buffer
+	}
+
+	return &http.Client{
+		Timeout:   0,
+		Transport: transport,
+	}
+}
+
 // New creates a new Manager instance
 func New() *Manager {
 	cfg := config.Get()
@@ -185,36 +218,7 @@ func New() *Manager {
 	// Initialize debrid registry
 	ctx := context.Background()
 
-	// Optimized transport for high-performance streaming with HTTP/2 multiplexing
-	// DNS resolver with caching
-	dialer := &net.Dialer{
-		Timeout:   5 * time.Second,  // Fast connection timeout
-		KeepAlive: 30 * time.Second, // Keep connections alive
-	}
-
-	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS12,
-			ClientSessionCache: tls.NewLRUClientSessionCache(200),
-		},
-		TLSHandshakeTimeout:    20 * time.Second,
-		MaxIdleConns:           1000,
-		MaxIdleConnsPerHost:    500,
-		MaxConnsPerHost:        500,
-		IdleConnTimeout:        120 * time.Second,
-		DisableCompression:     false, // Enable compression for better multiplexing
-		DialContext:            dialer.DialContext,
-		Proxy:                  http.ProxyFromEnvironment,
-		MaxResponseHeaderBytes: 1 << 20,  // 1MB header buffer for CDN responses
-		WriteBufferSize:        32 << 10, // 32KB write buffer
-		ReadBufferSize:         32 << 10, // 32KB read buffer
-	}
-
-	streamClient := &http.Client{
-		Timeout:   0,
-		Transport: transport,
-	}
+	streamClient := newStreamClient()
 
 	usenetTimeout, err := utils.ParseDuration(cfg.Usenet.ProcessingTimeout)
 	if err != nil {

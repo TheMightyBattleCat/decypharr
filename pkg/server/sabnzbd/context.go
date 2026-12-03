@@ -128,6 +128,7 @@ func (s *SABnzbd) authenticate(category, username, password string) (*arr.Arr, e
 	arrValidated := false
 	if username != "" && password != "" && !stored {
 		candidate := arr.New(category, username, password, a.SkipRepair, a.DownloadUncached, a.SelectedDebrid, string(arr.SourceAuto))
+		candidate.TLSSkipVerify = a.TLSSkipVerify
 		arrValidated = candidate.Validate() == nil
 	}
 

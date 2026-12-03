@@ -32,6 +32,9 @@ func (m *Manager) ProviderClient(name string) debrid.Client {
 func (m *Manager) initDebridClients() {
 	cfg := config.Get()
 	for _, dc := range cfg.Debrids {
+		if dc.TLSSkipVerify {
+			m.logger.Warn().Str("debrid", dc.Name).Msg("tls_skip_verify is on: certificates from this debrid's API are not checked")
+		}
 		client, err := m.createClient(dc)
 		if err != nil {
 			m.logger.Error().Err(err).Str("debrid", dc.Name).Msg("Failed to create debrid client")
