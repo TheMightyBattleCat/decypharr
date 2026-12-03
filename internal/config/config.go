@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -774,8 +775,15 @@ func loadAuthFile(path string) (*Auth, bool, error) {
 	return auth, true, nil
 }
 
+// heldAuth has an entry for each copy Update is editing: the auth.json bytes
+// SaveAuth holds back for Save to write with config.json (nil until then).
+// It is kept outside Config so that Clone and comparisons never see it.
+var heldAuth sync.Map // *Config -> []byte
+
 // SaveAuth stores auth in auth.json (owner-only) with a new session version,
-// so browser sessions from before the change must log in again.
+// so browser sessions from before the change must log in again. Inside
+// Update the file is not written here but by Save, once the new config.json
+// is safely on disk.
 func (c *Config) SaveAuth(auth *Auth) error {
 	if auth == nil {
 		return errors.New("authentication settings are required")
@@ -789,7 +797,9 @@ func (c *Config) SaveAuth(auth *Auth) error {
 	if err := os.Chmod(c.AuthFile(), 0600); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := writeFileAtomic(c.AuthFile(), data, 0600); err != nil {
+	if _, held := heldAuth.Load(c); held {
+		heldAuth.Store(c, data)
+	} else if err := writeFileAtomic(c.AuthFile(), data, 0600); err != nil {
 		return err
 	}
 	c.Auth = &updated
@@ -1189,7 +1199,7 @@ func (c *Config) Save() error {
 	if err != nil {
 		return err
 	}
-	if err := writeFileAtomic(c.JsonFile(), data, 0600); err != nil {
+	if err := c.writeFiles(data); err != nil {
 		fmt.Printf("Failed to write config file: %v\n", err)
 		return err
 	}
@@ -1198,6 +1208,35 @@ func (c *Config) Save() error {
 	}
 	if hook := OnSaved; hook != nil {
 		hook(data)
+	}
+	return nil
+}
+
+// writeFiles replaces config.json and, when a credential change is held,
+// auth.json. Both are written out in full before either is renamed into
+// place, so a failed write (a full disk) leaves both as they were.
+func (c *Config) writeFiles(data []byte) error {
+	config, err := stageFile(c.JsonFile(), data, 0600)
+	if err != nil {
+		return err
+	}
+	defer config.discard()
+	var auth *stagedFile
+	held, _ := heldAuth.Load(c)
+	if pending, _ := held.([]byte); pending != nil {
+		if auth, err = stageFile(c.AuthFile(), pending, 0600); err != nil {
+			return err
+		}
+		defer auth.discard()
+	}
+	if err := config.commit(); err != nil {
+		return err
+	}
+	if auth != nil {
+		if err := auth.commit(); err != nil {
+			return err
+		}
+		heldAuth.Store(c, []byte(nil))
 	}
 	return nil
 }
@@ -1324,43 +1363,63 @@ func (c *Config) SetupError() string {
 }
 
 // writeFileAtomic replaces path with data so a failed or interrupted write
-// leaves the old file in place: it writes a temp file in the same folder,
-// syncs it, renames it over the target and syncs the folder.
+// leaves the old file in place.
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
+	f, err := stageFile(path, data, perm)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	fail := func(err error) error {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
+	defer f.discard()
+	return f.commit()
+}
+
+// stagedFile is new content for path, written to a temp file in the same
+// folder and not yet renamed over it.
+type stagedFile struct {
+	path, tmp string
+	data      []byte
+	perm      os.FileMode
+}
+
+// stageFile writes data to a temp file beside path and syncs it. path is
+// not touched until commit.
+func stageFile(path string, data []byte, perm os.FileMode) (*stagedFile, error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return nil, err
 	}
-	if _, err := tmp.Write(data); err != nil {
-		return fail(err)
+	f := &stagedFile{path: path, tmp: tmp.Name(), data: data, perm: perm}
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
 	}
-	if err := tmp.Sync(); err != nil {
-		return fail(err)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
 	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
+	if err == nil {
+		err = os.Chmod(f.tmp, perm)
 	}
-	if err := os.Chmod(tmpName, perm); err != nil {
-		_ = os.Remove(tmpName)
-		return err
+	if err != nil {
+		f.discard()
+		return nil, err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
+	return f, nil
+}
+
+// discard removes the temp file; after a commit there is none left.
+func (f *stagedFile) discard() { _ = os.Remove(f.tmp) }
+
+// commit renames the temp file over the target and syncs the folder.
+func (f *stagedFile) commit() error {
+	if err := os.Rename(f.tmp, f.path); err != nil {
 		// A single-file bind mount cannot be replaced by rename.
 		if errors.Is(err, syscall.EBUSY) {
-			return os.WriteFile(path, data, perm)
+			f.discard() // free its space first
+			return os.WriteFile(f.path, f.data, f.perm)
 		}
 		return err
 	}
-	if d, err := os.Open(dir); err == nil {
+	if d, err := os.Open(filepath.Dir(f.path)); err == nil {
 		_ = d.Sync()
 		_ = d.Close()
 	}

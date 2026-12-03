@@ -76,6 +76,9 @@ func Update(edit func(*Config) error) (*Config, error) {
 	// A callback may replace the whole value (*c = decoded); keep the record
 	// of environment overrides, which no callback sets.
 	env := next.env
+	// SaveAuth in the callback holds auth.json back for Save below.
+	heldAuth.Store(next, []byte(nil))
+	defer heldAuth.Delete(next)
 	if err := edit(next); err != nil {
 		return nil, err
 	}
