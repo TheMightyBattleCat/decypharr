@@ -182,9 +182,6 @@ func newFakeRcloneEnv(t *testing.T) *fakeRcloneEnv {
 	cfg := map[string]any{
 		"port": "18999", "bind_address": "127.0.0.1",
 		"mount": map[string]any{"type": "rclone", "mount_path": e.mnt, "rclone": map[string]any{"port": e.rc.port}},
-		// The loader takes the RC port from the deprecated top-level block,
-		// not from mount.rclone.
-		"rclone": map[string]any{"port": e.rc.port},
 	}
 	raw, _ := json.Marshal(cfg)
 	if err := os.WriteFile(filepath.Join(data, "config.json"), raw, 0o600); err != nil {

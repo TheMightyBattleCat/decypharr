@@ -1005,9 +1005,10 @@ func (c *Config) setDefaults() {
 		c.LogLevel = DefaultLogLevel
 	}
 
-	// Rclone defaults
+	// Rclone defaults. The values saved under mount.rclone come first; the
+	// deprecated top-level rclone block only fills what they leave unset.
 	if c.Mount.Type == MountTypeRclone {
-		c.Mount.Rclone.Port = cmp.Or(c.Rclone.Port, DefaultRclonePort)
+		c.Mount.Rclone.Port = cmp.Or(c.Mount.Rclone.Port, c.Rclone.Port, DefaultRclonePort)
 		if c.Mount.Rclone.AsyncRead == nil {
 			_asyncTrue := true
 			c.Mount.Rclone.AsyncRead = &_asyncTrue
@@ -1028,10 +1029,10 @@ func (c *Config) setDefaults() {
 			c.Mount.Rclone.Transfers = 4 // Default number of transfers
 		}
 		if c.Mount.Rclone.VfsCacheMode != "off" {
-			c.Mount.Rclone.VfsCachePollInterval = cmp.Or(c.Rclone.VfsCachePollInterval, "1m") // Clean cache every minute
+			c.Mount.Rclone.VfsCachePollInterval = cmp.Or(c.Mount.Rclone.VfsCachePollInterval, c.Rclone.VfsCachePollInterval, "1m") // Clean cache every minute
 		}
-		c.Mount.Rclone.DirCacheTime = cmp.Or(c.Rclone.DirCacheTime, "5m")
-		c.Mount.Rclone.LogLevel = cmp.Or(c.Rclone.LogLevel, strings.ToUpper(DefaultLogLevel))
+		c.Mount.Rclone.DirCacheTime = cmp.Or(c.Mount.Rclone.DirCacheTime, c.Rclone.DirCacheTime, "5m")
+		c.Mount.Rclone.LogLevel = cmp.Or(c.Mount.Rclone.LogLevel, c.Rclone.LogLevel, strings.ToUpper(DefaultLogLevel))
 	}
 
 	// DFS defaults
