@@ -774,7 +774,8 @@ func rollupDecode(results []fileResult, skipDecode bool) (decodeRan bool, covera
 // reconcileStickyFailed's doc comment for the full deadlock). When it
 // reports handled=true it has already fully decided this file's outcome
 // (regrabbed it, or cleared the verdict on strict evidence) - the generic
-// ffprobe re-check below is skipped for it, not run a second time.
+// ffprobe re-check below is skipped for it, not run a second time. An
+// inconclusive sample is not handled: the ffprobe check below decides.
 func (r *Repair) probeFile(ctx context.Context, c *candidate, name string, opts RepairRunOptions, skipDecode bool) fileResult {
 	file := c.item.Files[name]
 	res := fileResult{name: name}

@@ -15,24 +15,30 @@ import (
 // failed whose STAT check is healthy again. Only a 430 is evidence that an
 // article is dead: a sample that could not fetch (the sweep stopped, a BODY
 // quota while STAT still answers) must leave the file alone, and a file the
-// sample finds still dead is re-grabbed only when the run may heal.
+// sample finds still dead is re-grabbed only when the run may heal. A sample
+// that answered but was inconclusive (one dead article: broken needs three)
+// does not decide the file: it is left to the decode check, never reported
+// healthy on STAT alone.
 func TestStickyFailedSampleActsOnlyOnDeadArticlesAndUnderTheHealGate(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		cancelled   bool
 		quota       bool
 		dead        bool // every article 430 on BODY (STAT still 223)
+		oneDead     bool // only the recorded dead article 430 on BODY
 		autoRepair  bool
 		wantRegrab  bool
 		wantBroken  bool
 		wantVerdict overlay.Verdict
 		wantSample  usenet.SampleVerdict
+		wantHandled bool
 	}{
-		{name: "control_recovered", autoRepair: true, wantVerdict: overlay.VerdictClean, wantSample: usenet.VerdictClean},
-		{name: "sweep_stopped_mid_sample", cancelled: true, autoRepair: true, wantVerdict: overlay.VerdictFailed, wantSample: usenet.VerdictInconclusive},
+		{name: "control_recovered", autoRepair: true, wantVerdict: overlay.VerdictClean, wantSample: usenet.VerdictClean, wantHandled: true},
+		{name: "sweep_stopped_mid_sample", cancelled: true, autoRepair: true, wantVerdict: overlay.VerdictFailed, wantSample: usenet.VerdictInconclusive, wantHandled: true},
 		{name: "body_quota_stat_ok", quota: true, autoRepair: true, wantVerdict: overlay.VerdictFailed, wantSample: usenet.VerdictInconclusive},
-		{name: "dead_check_only_run", dead: true, wantBroken: true, wantVerdict: overlay.VerdictFailed, wantSample: usenet.VerdictBroken},
-		{name: "dead_auto_repair_run", dead: true, autoRepair: true, wantRegrab: true, wantBroken: true, wantVerdict: overlay.VerdictFailed, wantSample: usenet.VerdictBroken},
+		{name: "one_dead_article", oneDead: true, autoRepair: true, wantVerdict: overlay.VerdictFailed, wantSample: usenet.VerdictInconclusive},
+		{name: "dead_check_only_run", dead: true, wantBroken: true, wantVerdict: overlay.VerdictFailed, wantSample: usenet.VerdictBroken, wantHandled: true},
+		{name: "dead_auto_repair_run", dead: true, autoRepair: true, wantRegrab: true, wantBroken: true, wantVerdict: overlay.VerdictFailed, wantSample: usenet.VerdictBroken, wantHandled: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			servers, fx := newP2eEnv(t, 1)
@@ -57,6 +63,9 @@ func TestStickyFailedSampleActsOnlyOnDeadArticlesAndUnderTheHealGate(t *testing.
 				for _, id := range f.ids {
 					servers[0].set(id, p2eStatLie)
 				}
+			}
+			if tc.oneDead {
+				servers[0].set(f.ids[1], p2eStatLie)
 			}
 			if tc.quota {
 				servers[0].quotaAfter.Store(1)
@@ -96,8 +105,11 @@ func TestStickyFailedSampleActsOnlyOnDeadArticlesAndUnderTheHealGate(t *testing.
 			if sample.Verdict != tc.wantSample {
 				t.Errorf("sample verdict %q, want %q", sample.Verdict, tc.wantSample)
 			}
-			if !handled {
-				t.Errorf("handled=false, want the sticky-failed path to decide the file")
+			if handled != tc.wantHandled {
+				t.Errorf("handled=%v, want %v (an inconclusive sample leaves the file to the decode check)", handled, tc.wantHandled)
+			}
+			if !handled && !got.healthy {
+				t.Errorf("not handled but healthy=false: the decode check, not the sample, decides")
 			}
 			if regrabEntered != tc.wantRegrab {
 				t.Errorf("re-grab entered=%v, want %v", regrabEntered, tc.wantRegrab)
