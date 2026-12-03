@@ -27,7 +27,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			if isAPI {
 				s.sendJSONError(w, "Authentication setup required", http.StatusUnauthorized)
 			} else {
-				http.Redirect(w, r, "/register", http.StatusSeeOther)
+				s.redirect(w, r, "/register", http.StatusSeeOther)
 			}
 			return
 		}
@@ -43,7 +43,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		if isAPI {
 			s.sendJSONError(w, "Authentication required. Please provide a valid API token in the Authorization header (Bearer <token>) or authenticate via session cookies.", http.StatusUnauthorized)
 		} else {
-			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			s.redirect(w, r, "/login", http.StatusSeeOther)
 		}
 	})
 }
@@ -114,6 +114,12 @@ func (s *Server) setupAuthMiddleware(next http.Handler) http.Handler {
 		}
 		s.sendJSONError(w, "Authentication required: a login is already set up", http.StatusUnauthorized)
 	})
+}
+
+// redirect sends the client to rel, a path below the URL base.
+func (s *Server) redirect(w http.ResponseWriter, r *http.Request, rel string, code int) {
+	base := strings.TrimSuffix(s.urlBase, "/")
+	http.Redirect(w, r, base+"/"+strings.TrimPrefix(rel, "/"), code)
 }
 
 // trimURLBase returns r's path with the URL base trimmed off.
@@ -230,23 +236,25 @@ func (s *Server) sendJSONError(w http.ResponseWriter, message string, statusCode
 func (s *Server) setupRedirectMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cfg := config.Get()
+		// Every comparison is against the path below the URL base.
+		path := s.trimURLBase(r)
 
 		// Skip setup check for setup-related routes
-		if strings.HasPrefix(r.URL.Path, "/setup") ||
-			strings.HasPrefix(r.URL.Path, "/api/setup") ||
-			strings.HasPrefix(r.URL.Path, "/api/login") ||
-			strings.HasPrefix(r.URL.Path, "/api/logout") ||
-			strings.HasPrefix(r.URL.Path, "/api/config") ||
-			strings.HasPrefix(r.URL.Path, "/assets") ||
-			strings.HasPrefix(r.URL.Path, "/images") ||
-			r.URL.Path == "/version" {
+		if strings.HasPrefix(path, "/setup") ||
+			strings.HasPrefix(path, "/api/setup") ||
+			strings.HasPrefix(path, "/api/login") ||
+			strings.HasPrefix(path, "/api/logout") ||
+			strings.HasPrefix(path, "/api/config") ||
+			strings.HasPrefix(path, "/assets") ||
+			strings.HasPrefix(path, "/images") ||
+			path == "/version" {
 			next.ServeHTTP(w, r)
 			return
 		}
 		// With a login stored, the owner can still sign in and open the
 		// settings page to undo a config that stopped validating; both stay
 		// behind the login.
-		if (r.URL.Path == "/login" || r.URL.Path == "/settings") && cfg.UseAuth && !cfg.NeedsAuth() {
+		if (path == "/login" || path == "/settings") && cfg.UseAuth && !cfg.NeedsAuth() {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -257,7 +265,7 @@ func (s *Server) setupRedirectMiddleware(next http.Handler) http.Handler {
 			if isAPI {
 				s.sendJSONError(w, fmt.Sprintf("[error] %s Setup wizard must be completed first. Please visit /setup", err), http.StatusServiceUnavailable)
 			} else {
-				http.Redirect(w, r, "/setup", http.StatusSeeOther)
+				s.redirect(w, r, "/setup", http.StatusSeeOther)
 			}
 			return
 		}
