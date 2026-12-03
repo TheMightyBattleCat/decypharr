@@ -492,20 +492,24 @@ func (s *Storage) ClearEntryHealthByStatuses(statuses []HealthStatus) (int, erro
 }
 
 // clearEntryHealth deletes one record for ClearEntryHealthByStatuses, unless
-// it holds volume-order checks: those say how the file is stored, not how the
-// last probe went, and reading them again costs an article per archive
-// volume. Such a record is cut down to its name and its checks, with the
-// unknown status of an entry no sweep has probed.
+// it holds volume-order checks or a decode stamp: those describe the stored
+// file, not how the last probe went, and getting them again costs an article
+// per archive volume, or a decode of the file. Such a record is cut down to
+// its name, checks and stamp, with the unknown status of an entry no sweep
+// has probed. ClearAllDecodeVerification is what removes the stamp.
 func (s *Storage) clearEntryHealth(name string) error {
 	state, err := s.GetEntryHealth(name)
-	if err != nil || state == nil || len(state.VolumeOrderChecks) == 0 {
+	if err != nil || state == nil || (len(state.VolumeOrderChecks) == 0 && state.DecodeVerifiedAt.IsZero()) {
 		return s.DeleteEntryHealth(name)
 	}
 	return s.SaveEntryHealth(&EntryHealth{
-		EntryName:         state.EntryName,
-		Protocol:          state.Protocol,
-		Status:            HealthUnknown,
-		VolumeOrderChecks: state.VolumeOrderChecks,
+		EntryName:                 state.EntryName,
+		Protocol:                  state.Protocol,
+		Status:                    HealthUnknown,
+		VolumeOrderChecks:         state.VolumeOrderChecks,
+		DecodeVerifiedAt:          state.DecodeVerifiedAt,
+		DecodeVerifiedFingerprint: state.DecodeVerifiedFingerprint,
+		DecodeVerifiedCoverage:    state.DecodeVerifiedCoverage,
 	})
 }
 

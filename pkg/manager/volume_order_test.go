@@ -382,16 +382,20 @@ func TestVolumeOrderChecksAreStored(t *testing.T) {
 }
 
 // Clear state on the Repair page deletes health records; the volume-order
-// checks have to outlive it.
-func TestClearStateKeepsVolumeOrderChecks(t *testing.T) {
+// checks and decode stamps have to outlive it, until the stamps are cleared by
+// their own action.
+func TestClearStateKeepsVolumeOrderChecksAndDecodeStamps(t *testing.T) {
 	s, err := storage.NewStorage(filepath.Join(t.TempDir(), "db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	check := storage.VolumeOrderCheck{FileName: "a.mkv", Layout: "k", Volumes: 3, Numbered: 3, Source: volumeSourceRAR5Header}
+	stamped := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	for _, h := range []*storage.EntryHealth{
 		{EntryName: "checked", Status: storage.HealthHealthy, DecodeVerifiedFingerprint: "fp", VolumeOrderChecks: []storage.VolumeOrderCheck{check}},
 		{EntryName: "plain", Status: storage.HealthHealthy},
+		{EntryName: "stamped", Status: storage.HealthHealthy, LastCheckedAt: stamped,
+			DecodeVerifiedAt: stamped, DecodeVerifiedFingerprint: "fp2", DecodeVerifiedCoverage: "partial"},
 		{EntryName: "broken", Status: storage.HealthBroken, VolumeOrderChecks: []storage.VolumeOrderCheck{check}},
 	} {
 		if err := s.SaveEntryHealth(h); err != nil {
@@ -399,19 +403,32 @@ func TestClearStateKeepsVolumeOrderChecks(t *testing.T) {
 		}
 	}
 	n, err := s.ClearEntryHealthByStatuses([]storage.HealthStatus{storage.HealthHealthy})
-	if err != nil || n != 2 {
+	if err != nil || n != 3 {
 		t.Fatalf("cleared %d, %v", n, err)
 	}
 	if h, _ := s.GetEntryHealth("plain"); h != nil {
 		t.Fatalf("a record with no checks should be deleted, got %+v", h)
 	}
 	h, err := s.GetEntryHealth("checked")
-	if err != nil || h == nil || h.Status != storage.HealthUnknown || h.DecodeVerifiedFingerprint != "" ||
+	if err != nil || h == nil || h.Status != storage.HealthUnknown || !h.DecodeVerifiedAt.IsZero() ||
 		len(h.VolumeOrderChecks) != 1 || h.VolumeOrderChecks[0] != check {
 		t.Fatalf("got %+v, %v", h, err)
 	}
+	h, err = s.GetEntryHealth("stamped")
+	if err != nil || h == nil || h.Status != storage.HealthUnknown || !h.LastCheckedAt.IsZero() ||
+		!h.DecodeVerifiedAt.Equal(stamped) || h.DecodeVerifiedFingerprint != "fp2" || h.DecodeVerifiedCoverage != "partial" {
+		t.Fatalf("the decode stamp should outlive the clear: %+v, %v", h, err)
+	}
 	if h, _ := s.GetEntryHealth("broken"); h == nil || h.Status != storage.HealthBroken {
 		t.Fatalf("a status that was not cleared changed: %+v", h)
+	}
+	// With the decode box ticked the page clears the stamps next.
+	if n, err := s.ClearAllDecodeVerification(); err != nil || n != 1 {
+		t.Fatalf("cleared %d stamps, %v", n, err)
+	}
+	if h, _ := s.GetEntryHealth("stamped"); h == nil || !h.DecodeVerifiedAt.IsZero() ||
+		h.DecodeVerifiedFingerprint != "" || h.DecodeVerifiedCoverage != "" {
+		t.Fatalf("stamp not cleared: %+v", h)
 	}
 }
 
