@@ -316,7 +316,7 @@ func (p *Precache) checkSessionProgress() {
 	}
 	threshold := int64(pc.ThresholdPercent())
 
-	p.plexChecker.refresh(cfg.Plex)
+	p.plexChecker.refresh(cfg.Plex, true)
 	for path, prog := range p.plexChecker.sessionProgress() {
 		if prog.duration <= 0 {
 			p.progressSkip(path, "zero-duration").Msg("progress trigger skipped: zero duration")
@@ -461,13 +461,8 @@ func (p *Precache) Observe(entry *storage.Entry, filename string, start, size in
 		return
 	}
 	cfg := p.cfg()
-	if !p.plexChecker.isPlexWatching(entry, filename) {
-		// Plex gate configured and this file isn't part of an active
-		// playing session (e.g. a library scan or thumbnail-generation
-		// read) - don't let it trigger a read-ahead burst.
-		p.logGateDeny(key, "plex_gate", entry.Name, filename)
-		return
-	}
+	// The cheap checks come before the Plex gate, so a read that could start
+	// nothing never asks it.
 	threshold := int64(cfg.ThresholdPercent())
 	if start*100 < size*threshold {
 		return
@@ -477,6 +472,18 @@ func (p *Precache) Observe(entry *storage.Entry, filename string, start, size in
 	// (which lands at ~99% of the file) from tripping read-ahead the way a real
 	// playback position would.
 	if start*100 > size*98 {
+		return
+	}
+	if p.triggeredAndWalked(key) {
+		return
+	}
+	// The marks below are claimed only after the gate: a scan read it denies
+	// must leave them for the file's real playback.
+	if !p.plexChecker.isPlexWatching(entry, filename) {
+		// Plex gate configured and this file isn't part of an active
+		// playing session (e.g. a library scan or thumbnail-generation
+		// read) - don't let it trigger a read-ahead burst.
+		p.logGateDeny(key, "plex_gate", entry.Name, filename)
 		return
 	}
 
@@ -508,6 +515,17 @@ func (p *Precache) tryMarkTriggered(key string) bool {
 	p.triggered[key] = now
 	p.pruneLocked(now)
 	return true
+}
+
+// triggeredAndWalked reports whether key already holds both the trigger and
+// the walk mark, so Observe has nothing left to start for it. It claims
+// nothing.
+func (p *Precache) triggeredAndWalked(key string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, triggered := p.triggered[key]
+	_, walked := p.walked[key]
+	return triggered && walked
 }
 
 // pruneLocked drops dedup entries older than precacheTriggeredTTL. Caller
@@ -708,10 +726,11 @@ func (p *Precache) readAhead(entry *storage.Entry, filename string, from, size i
 
 // stillWatched returns the check a read-ahead makes before each chunk (see
 // burstOpts.keep): it fails with errViewerLeft once Plex has shown no
-// session for the file for viewerLeftGrace. Plex is asked only before the
-// burst waits for its turn; with the turn in hand the session list is read
-// as it stands. Without the Plex gate, or while Plex is unreachable, it
-// never fails - there is no telling whether anyone is watching.
+// session for the file for viewerLeftGrace. The session list is always read
+// as it stands; a stale one starts a background refresh only before the
+// burst waits for its turn, not with the turn in hand. Without the Plex
+// gate, or while Plex is unreachable, it never fails - there is no telling
+// whether anyone is watching.
 func (p *Precache) stillWatched(entry *storage.Entry, filename string) func(holding bool) error {
 	watch := &viewerWatch{}
 	return func(holding bool) error {
