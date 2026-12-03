@@ -83,6 +83,66 @@ func getImportClient() *request.Client {
 }
 
 const (
+	// validateTimeout bounds the health check in Validate: a SABnzbd or
+	// qBittorrent request is waiting on it.
+	validateTimeout = 5 * time.Second
+	// validateResultTTL is how long Validate answers from its last result for
+	// a host and API key instead of asking the Arr again.
+	validateResultTTL = time.Minute
+)
+
+var (
+	validateOnce   sync.Once
+	validateClient *request.Client
+
+	validateFlight  singleflight.Group
+	validateMu      sync.Mutex
+	validateResults = map[validateKey]validateResult{}
+)
+
+type validateKey struct{ host, token string }
+
+type validateResult struct {
+	err     error
+	expires time.Time
+}
+
+// getValidateClient returns the client used by Validate. It never retries, so
+// one validation costs at most validateTimeout.
+func getValidateClient() *request.Client {
+	validateOnce.Do(func() {
+		validateClient = request.New(
+			request.WithTimeout(validateTimeout),
+			request.WithMaxRetries(0),
+		)
+	})
+	return validateClient
+}
+
+func cachedValidation(key validateKey) (error, bool) {
+	validateMu.Lock()
+	defer validateMu.Unlock()
+	res, ok := validateResults[key]
+	if !ok || time.Now().After(res.expires) {
+		return nil, false
+	}
+	return res.err, true
+}
+
+func cacheValidation(key validateKey, err error) {
+	validateMu.Lock()
+	defer validateMu.Unlock()
+	now := time.Now()
+	// Callers choose the host and key, so expired results are dropped here.
+	for k, res := range validateResults {
+		if now.After(res.expires) {
+			delete(validateResults, k)
+		}
+	}
+	validateResults[key] = validateResult{err: err, expires: now.Add(validateResultTTL)}
+}
+
+const (
 	Sonarr  Type = "sonarr"
 	Radarr  Type = "radarr"
 	Lidarr  Type = "lidarr"
@@ -179,6 +239,9 @@ func (a *Arr) Request(method, endpoint string, payload any, res any) (*http.Resp
 	return a.RequestCtx(context.Background(), method, endpoint, payload, res)
 }
 
+// Validate checks that the Arr answers its health endpoint with this API key.
+// The result is reused for validateResultTTL, and concurrent calls for the
+// same host and key share one request.
 func (a *Arr) Validate() error {
 	if a.Token == "" || a.Host == "" {
 		return fmt.Errorf("arr not configured")
@@ -187,12 +250,25 @@ func (a *Arr) Validate() error {
 	if utils.ValidateURL(a.Host) != nil {
 		return fmt.Errorf("invalid arr host URL")
 	}
-	resp, err := a.Request("GET", "/api/v3/health", nil, nil)
+	key := validateKey{host: a.Host, token: a.Token}
+	_, err, _ := validateFlight.Do(key.host+"\x00"+key.token, func() (any, error) {
+		if err, ok := cachedValidation(key); ok {
+			return nil, err
+		}
+		err := a.checkHealth()
+		cacheValidation(key, err)
+		return nil, err
+	})
+	return err
+}
+
+func (a *Arr) checkHealth() error {
+	resp, err := a.requestWith(context.Background(), getValidateClient(), "GET", "/api/v3/health", nil, nil)
 	if err != nil {
 		return err
 	}
 	if resp.Body != nil {
-		defer resp.Body.Close()
+		defer request.DrainAndClose(resp.Body)
 	}
 	// If response is not 200 or 404(this is the case for Lidarr, etc), return an error
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {

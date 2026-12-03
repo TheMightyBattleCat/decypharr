@@ -122,8 +122,11 @@ func (s *SABnzbd) authenticate(category, username, password string) (*arr.Arr, e
 
 	// Validate the sent credentials on a candidate: the stored Arr is shared,
 	// so it must not change unless the candidate validates.
+	// A client sends these on every poll, so the pair the Arr already holds is
+	// not checked again.
+	stored := known && a.Host == username && a.Token == strings.TrimSpace(password)
 	arrValidated := false
-	if username != "" && password != "" {
+	if username != "" && password != "" && !stored {
 		candidate := arr.New(category, username, password, a.SkipRepair, a.DownloadUncached, a.SelectedDebrid, string(arr.SourceAuto))
 		arrValidated = candidate.Validate() == nil
 	}
