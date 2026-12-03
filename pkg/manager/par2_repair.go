@@ -818,12 +818,18 @@ func par2DeferredSetsSuccess(err error, tally *par2PassTally) int {
 // autoEnqueueAllowed). A release with no usable PAR2 data (par2Usable) is
 // never queued, in any mode.
 func (p *Par2Repair) AutoEnqueue(nzbID string, deadSegments int) {
+	p.autoEnqueue(nzbID, deadSegments)
+}
+
+// autoEnqueue is AutoEnqueue, reporting whether a pass is now queued or
+// running for nzbID (false when a gate held it back).
+func (p *Par2Repair) autoEnqueue(nzbID string, deadSegments int) bool {
 	if p == nil || nzbID == "" {
-		return
+		return false
 	}
 	cfg := config.Get().Repair
 	if !cfg.Par2RepairEnabled() {
-		return
+		return false
 	}
 	watched := p.manager.Streaming(nzbID, "")
 	if !autoEnqueueAllowed(cfg.Par2RepairMode, cfg.Par2RepairMinSegments, deadSegments, watched) {
@@ -838,7 +844,7 @@ func (p *Par2Repair) AutoEnqueue(nzbID string, deadSegments int) {
 					Msg("par2 repair not queued: damage below the automatic repair threshold; left padded")
 			}
 		}
-		return
+		return false
 	}
 	// This entry is currently under an ffprobe sweep probe, which is already
 	// pulling its articles over NNTP. An urgent PAR2 pass kicked off by the
@@ -850,7 +856,7 @@ func (p *Par2Repair) AutoEnqueue(nzbID string, deadSegments int) {
 	// this: they don't route through AutoEnqueue.
 	if p.manager.usenet != nil && p.manager.usenet.OverlayIsEntrySweepActive(nzbID) {
 		p.logger.Debug().Str("entry", nzbID).Msg("par2 auto-enqueue deferred: sweep active")
-		return
+		return false
 	}
 
 	// A release with no usable PAR2 data (posted without PAR2 files, say)
@@ -865,13 +871,17 @@ func (p *Par2Repair) AutoEnqueue(nzbID string, deadSegments int) {
 			p.logger.Info().Str("entry", nzbID).Int("dead_segments", deadSegments).Str("reason", reason).
 				Msg("par2 repair not queued: no usable PAR2 data for this release; left padded")
 		}
-		return
+		return false
 	}
 
 	// proximity=0: damage was just found by warming/scanning right now, the
 	// same "playhead is already here" urgency as repair_sweep.go's playback
 	// caller passes.
-	p.EnqueueUrgent(nzbID, 0)
+	switch p.enqueueUrgent(nzbID, 0) {
+	case urgentQueued, urgentMerged:
+		return true
+	}
+	return false
 }
 
 // autoEnqueueAllowed is AutoEnqueue's mode gate. Manual never queues;

@@ -997,10 +997,6 @@ func (m *Manager) SubmitJob(job *Job) error {
 	return m.jobQueue.Submit(job)
 }
 
-// notifyOverlayFileFailed is the overlay store's failed-verdict callback
-// (see Usenet.SetOverlayFailedNotifier) - fired whenever a file's damage
-// freshly exceeds the padding caps (or it isn't a paddable container),
-// meaning it now needs a re-grab rather than continuing to play degraded.
 // repairStreamedFailure starts the playback repair for a file that just went
 // past the pad caps while someone streams it. A viewer's reads keep padding
 // past the caps (see overlay.DecideForViewer), so no read fails and the
@@ -1046,7 +1042,7 @@ func (m *Manager) repairStreamedFailure(nzoID, entryName, file string) {
 		cancel()
 		m.logger.Info().Err(err).Str("entry", entryName).Str("nzb_id", nzoID).Str("file", file).
 			Bool("acted", out.acted).Bool("retry", out.retry).Str("reason", out.reason).
-			Msg("Streamed file passed the pad caps; kept padding for the viewer and handed it to repair")
+			Msg("Streamed file has damage past the pad caps; handed it to repair")
 		if out.acted {
 			m.streamedRepaired.Store(key, time.Now())
 		}
@@ -1097,6 +1093,11 @@ func (m *Manager) onViewerPaddedFailedFile(nzoID, file string) {
 	}()
 }
 
+// notifyOverlayFileFailed is the overlay store's failed-verdict callback
+// (see Usenet.SetOverlayFailedNotifier) - fired whenever a file's damage
+// freshly exceeds the padding caps (or it isn't a paddable container). A
+// release with PAR2 gets a pass (failedFilePar2); otherwise the file needs a
+// re-grab rather than continuing to play degraded.
 func (m *Manager) notifyOverlayFileFailed(nzoID, file string) {
 	entryName := nzoID
 	if entry, err := m.GetEntry(nzoID); err == nil && entry != nil {
@@ -1106,12 +1107,48 @@ func (m *Manager) notifyOverlayFileFailed(nzoID, file string) {
 	// off this goroutine.
 	go m.repairStreamedFailure(nzoID, entryName, file)
 	go m.markHealthDirty(nzoID, "overlay_failed")
-	if m.Notifications == nil {
-		return
+	go func() {
+		par2 := m.failedFilePar2(nzoID, file)
+		if m.Notifications == nil {
+			return
+		}
+		msg := fmt.Sprintf("%q needs re-grab: %q has damage that playback padding cannot cover", entryName, file)
+		if par2 {
+			msg = fmt.Sprintf("%q: %q has damage that playback padding cannot cover; a PAR2 repair is queued", entryName, file)
+		}
+		m.Notifications.Notify(notifications.Event{
+			Type:    config.EventOverlayFileFailed,
+			Status:  "warning",
+			Message: msg,
+		})
+	}()
+}
+
+// failedFilePar2 queues the PAR2 pass for a file whose damage just went
+// past the pad caps (a dead article in its header region, say, fails the
+// read instead of padding it). It is the pass a padded read queues, with
+// the same gates (AutoEnqueue: par2_repair, par2_repair_mode, usable PAR2
+// data). repair_on_playback_failure gates only the re-grab: when it lets
+// repairStreamedFailure act, that route picks PAR2 itself when the release
+// has it, so nothing is queued here. Reports whether a PAR2 pass is queued,
+// running or about to be.
+func (m *Manager) failedFilePar2(nzoID, file string) bool {
+	p := m.par2Repair
+	if p == nil {
+		return false
 	}
-	m.Notifications.Notify(notifications.Event{
-		Type:    config.EventOverlayFileFailed,
-		Status:  "warning",
-		Message: fmt.Sprintf("%q needs re-grab: %q exceeded the playback-padding damage caps", entryName, file),
-	})
+	cfg := config.Get().Repair
+	if cfg.Enabled && cfg.AutoRepair && cfg.RepairOnPlaybackFailure && m.Streaming(nzoID, file) {
+		usable, _ := p.par2Usable(nzoID)
+		return usable
+	}
+	dead := 0
+	if m.usenet != nil {
+		if pending, err := m.usenet.OverlayPendingRepair(nzoID); err == nil {
+			for _, segs := range pending {
+				dead += len(segs)
+			}
+		}
+	}
+	return p.autoEnqueue(nzoID, dead)
 }

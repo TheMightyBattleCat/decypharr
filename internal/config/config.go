@@ -327,11 +327,12 @@ type RepairConfig struct {
 
 	// RepairOnPlaybackFailure, when true, escalates a streaming read that fails with a
 	// permanent NNTP article-not-found (430) into an immediate delete + re-search for the
-	// played file. Requires Enabled and AutoRepair to also be set. Only fires for reads
-	// through the built-in DFS mount — rclone/WebDAV playback does not trigger it.
-	// When false, nothing found during playback deletes or re-grabs a file: a PAR2
-	// pass a viewer's read started that ends terminal leaves the file padded for
-	// the sweep, PAR2 release or not.
+	// played file. Requires Enabled and AutoRepair to also be set. Fires for playback
+	// reads through the DFS mount and WebDAV. A release with PAR2 gets a PAR2 pass
+	// first, and gets it with this off too (par2_repair_mode decides). When false,
+	// nothing found during playback deletes or re-grabs a file: a PAR2 pass a
+	// viewer's read started that ends terminal leaves the file padded for the
+	// sweep, PAR2 release or not.
 	RepairOnPlaybackFailure bool `json:"repair_on_playback_failure,omitempty"`
 	SkipNZBRepair           bool `json:"skip_nzb_repair,omitempty"`
 

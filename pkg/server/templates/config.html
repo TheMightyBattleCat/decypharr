@@ -1900,8 +1900,8 @@ fe80::/10</textarea>
                                 <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
                                        id="repair.repair_on_playback_failure" name="repair.repair_on_playback_failure">
                                 <span class="label-text font-medium tooltip tooltip-left"
-                                      data-tip="Triggers when a DFS read hits an expired article (NNTP 430). Built-in DFS mount only — rclone/WebDAV playback won't trigger it. When off, nothing found during playback deletes or re-grabs a file, even when its PAR2 repair fails: the sweep decides.">
-                                    Auto-repair on playback failure (NNTP 430, DFS only)
+                                      data-tip="Triggers when a playback read (DFS mount or WebDAV) hits expired articles (NNTP 430) that padding cannot cover. A release with PAR2 gets a PAR2 repair either way (PAR2 repair mode decides); this setting only allows the delete and re-search. When off, nothing found during playback deletes or re-grabs a file, even when its PAR2 repair fails: the sweep decides.">
+                                    Auto-repair on playback failure (NNTP 430)
                                 </span>
                             </label>
                             <label class="label cursor-pointer justify-start gap-3">

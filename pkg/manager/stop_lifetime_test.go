@@ -150,7 +150,7 @@ func (s *syncBuf) Write(p []byte) (int, error) {
 func (s *syncBuf) attempts() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return strings.Count(s.b.String(), "Streamed file passed the pad caps")
+	return strings.Count(s.b.String(), "Streamed file has damage past the pad caps")
 }
 
 func newStreamedRetryFixture(t *testing.T) *streamedRetryFixture {
