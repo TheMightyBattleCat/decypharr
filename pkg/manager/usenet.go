@@ -82,8 +82,7 @@ func (m *Manager) AddNewNZB(ctx context.Context, req *ImportRequest) (string, er
 	job.Entry = entry
 	if err := m.SubmitJob(job); err != nil {
 		m.usenet.RemoveStagedNZB(stagedPath)
-		entry.MarkAsError(err)
-		_ = m.queue.Update(entry)
+		_ = m.failEntry(entry, err)
 		return "", fmt.Errorf("failed to queue NZB: %w", err)
 	}
 	return req.Id, nil
@@ -138,8 +137,7 @@ var errJobSettled = errors.New("job outcome already recorded")
 // grab forever (observed: FLUX/ETHEL/Kitsune/RAWR cycling every ~60s).
 func (m *Manager) rejectDamagedNZB(job *Job, cause error) {
 	entry := job.Entry
-	entry.MarkAsError(cause)
-	if err := m.queue.Update(entry); err != nil {
+	if err := m.failEntry(entry, cause); err != nil {
 		m.logger.Error().Err(err).Str("name", entry.Name).Msg("Failed to record a rejected NZB")
 	}
 	m.logger.Warn().

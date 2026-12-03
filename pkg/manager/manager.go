@@ -135,6 +135,9 @@ type Manager struct {
 	// disk: they stay queued and are tried again after a back-off.
 	entrySave entrySaveState
 
+	// failMu makes failEntry's read of the queue row and its write one step.
+	failMu sync.Mutex
+
 	// Set when restoreActiveDownloadJobs has resubmitted the persisted queue.
 	// Until then a Queued entry may still be waiting for its job.
 	queueRestored atomic.Bool
@@ -471,8 +474,7 @@ func (m *Manager) processJob(ctx context.Context, job *Job) {
 		}
 		m.logger.Error().Err(err).Str("job_id", job.ID).Str("type", string(job.Type)).Msg("Active download failed")
 		if job.Entry != nil {
-			job.Entry.MarkAsError(err)
-			_ = m.queue.Update(job.Entry)
+			_ = m.failEntry(job.Entry, err)
 			// A failed import (commonly a body-dead re-grab rejected by the
 			// parser) means this release is done and blocklisted. Release any
 			// playback-repair cooldown for it so the next playback can trigger

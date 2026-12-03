@@ -697,18 +697,33 @@ func (d *Downloader) triggerArrRefresh(entry *storage.Entry) {
 
 func (d *Downloader) markAsError(entry *storage.Entry, err error) {
 	d.logger.Error().Err(err).Str("name", entry.Name).Msg("Failed to process action")
-	entry.MarkAsError(err)
-	_ = d.manager.queue.Update(entry)
+	_ = d.manager.failEntry(entry, err)
+}
 
-	// Send error notification
-	msg := fmt.Sprintf("Download failed: %s [%s] - %s", entry.Name, entry.Category, err.Error())
-	d.manager.Notifications.Notify(notifications.Event{
+// failEntry records entry as failed in the queue and sends download_failed.
+// Every path that fails a download goes through it. Two paths can fail the
+// same download (a queued-entry pass can read a failed NZB before its job
+// has returned), so nothing is sent when the queue row already says failed.
+// The error is the queue save's; the notification is sent either way.
+func (m *Manager) failEntry(entry *storage.Entry, err error) error {
+	m.failMu.Lock()
+	stored, getErr := m.queue.GetTorrent(entry.InfoHash)
+	notified := getErr == nil && stored.State == storage.EntryStateError
+	entry.MarkAsError(err)
+	saveErr := m.queue.Update(entry)
+	m.failMu.Unlock()
+
+	if notified || m.Notifications == nil {
+		return saveErr
+	}
+	m.Notifications.Notify(notifications.Event{
 		Type:    config.EventDownloadFailed,
 		Status:  "error",
 		Entry:   entry,
-		Message: msg,
+		Message: fmt.Sprintf("Download failed: %s [%s] - %s", entry.Name, entry.Category, err.Error()),
 		Error:   err,
 	})
+	return saveErr
 }
 
 // processSymlink creates symlinks for torrent files
