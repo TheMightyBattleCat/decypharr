@@ -217,7 +217,9 @@ func (r *Repair) executeSweep(ctx context.Context, run *storage.RepairRun, opts 
 	// broken entry the Arrs have since replaced can otherwise sit here being
 	// re-probed (and re-confirmed broken) forever; drop those before probing.
 	if cfg.Source == config.RepairSourceManaged {
-		due = r.dropSupersededCandidates(due, refs, log)
+		// The clean-up deletes entries: only when this sweep may heal.
+		cleanup := cfg.CleanupSuperseded && r.autoRepairStillOn(ctx, autoRepair)
+		due = r.dropSupersededCandidates(due, refs, cleanup, log)
 	}
 
 	run.Stats.Candidates = len(due)
@@ -3333,7 +3335,10 @@ func (r *Repair) RecheckEntry(ctx context.Context, entryName string, fix bool) (
 				for _, bf := range res.superseded {
 					exclude[bf.FileName] = struct{}{}
 				}
-				cleared, aerr := r.applySupersession(existing, res, r.cfg().CleanupSuperseded)
+				// A Recheck without fix only looks: it may clear the
+				// record but deletes the entry only when it may heal.
+				cleanup := r.cfg().CleanupSuperseded && fix && !r.manager.PostRestoreHold()
+				cleared, aerr := r.applySupersession(existing, res, cleanup)
 				if aerr != nil {
 					r.logger.Warn().Err(aerr).Str("entry", entryName).Msg("Recheck: failed to apply supersession")
 				} else if cleared {
