@@ -5,6 +5,8 @@ import (
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
+
+	"github.com/sirrobot01/decypharr/pkg/server/webdav"
 )
 
 func (s *Server) WebRoutes() http.Handler {
@@ -77,9 +79,13 @@ func (s *Server) WebRoutes() http.Handler {
 			r.Get("/repair/runs", s.handleListRepairRuns)
 			r.Get("/repair/runs/{id}", s.handleGetRepairRun)
 			r.Delete("/repair/runs", s.handleClearRepairRuns)
-			r.Get("/repair/health", s.handleListEntryHealth)
-			r.Get("/repair/health/{name}", s.handleGetEntryHealth)
-			r.Post("/repair/health/{name}/check", s.handleRecheckEntry)
+			r.Route("/repair/health", func(r chi.Router) {
+				// Entry names are matched escaped and decoded once.
+				r.Use(webdav.EscapedRoutePath)
+				r.Get("/", s.handleListEntryHealth)
+				r.Get("/{name}", s.handleGetEntryHealth)
+				r.Post("/{name}/check", s.handleRecheckEntry)
+			})
 
 			// Overlay management (playback padding / PAR2 patch state)
 			r.Get("/overlay/files", s.handleListOverlayFiles)
@@ -156,6 +162,8 @@ func (s *Server) WebRoutes() http.Handler {
 
 			// Browse - WebDAV-style hierarchical file browser
 			r.Route("/browse", func(r chi.Router) {
+				// Names are matched escaped and decoded once by the handlers.
+				r.Use(webdav.EscapedRoutePath)
 				// Hierarchical browse endpoints
 				r.Get("/", s.handleBrowseMount)                                    // Mount: groups (__all__, __bad__, etc.)
 				r.Get("/{group}", s.handleBrowseGroup)                             // Group: torrents

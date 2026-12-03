@@ -317,7 +317,7 @@ func (s *Server) handleBrowseTorrentFiles(w http.ResponseWriter, r *http.Request
 
 // handleDeleteBrowseTorrent deletes a torrent by info hash
 func (s *Server) handleDeleteBrowseTorrent(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
+	id := utils.PathUnescape(chi.URLParam(r, "id"))
 	if id == "" {
 		http.Error(w, "Torrent ID is required", http.StatusBadRequest)
 		return

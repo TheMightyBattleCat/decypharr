@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -70,6 +71,8 @@ func (h *Handler) Routes() chi.Router {
 // front of all but the internal path. Split out of Routes so tests can serve
 // the real routes without the readiness gate.
 func (h *Handler) mountRoutes(r chi.Router) {
+	r.Use(EscapedRoutePath)
+
 	// The internal path is a static prefix, so chi matches it ahead of the
 	// {group} routes below. Its folder levels answer 404: nothing is ever
 	// listed through it. It sits outside the auth middleware: its file
@@ -90,6 +93,30 @@ func (h *Handler) mountRoutes(r chi.Router) {
 		r.HandleFunc("/{group}/{torrent}", h.handleTorrentFolder)
 		r.HandleFunc("/{group}/{torrent}/{file}", h.handleTorrentFile)
 		r.HandleFunc("/stream/{group}/{torrent}/{file}", h.handleTorrentFile)
+	})
+}
+
+// EscapedRoutePath makes the routes of the router it is used on match the
+// request's escaped path, so their path parameters arrive escaped and the
+// handler's one utils.PathUnescape decodes them exactly once. Without it chi
+// matches on the already decoded r.URL.Path whenever the client escaped the
+// way Go does (r.URL.RawPath empty), and a name holding "%41", "%2F" or "%25"
+// was decoded a second time into another name. When RawPath is set, chi
+// already routes on it and nothing changes. Use it as the router's first
+// middleware: it must run before that router matches a route.
+func EscapedRoutePath(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rctx := chi.RouteContext(r.Context()); rctx != nil && r.URL.RawPath == "" {
+			if rctx.RoutePath == "" {
+				rctx.RoutePath = r.URL.EscapedPath()
+			} else {
+				// A mounted router's RoutePath is the decoded tail of
+				// r.URL.Path; escaping is per byte, so escaping the tail
+				// gives the tail of the escaped path.
+				rctx.RoutePath = (&url.URL{Path: rctx.RoutePath}).EscapedPath()
+			}
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 
