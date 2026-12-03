@@ -304,6 +304,7 @@ func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
 		Size:             entry.Size,
 		Files:            make(map[string]debridTypes.File),
 		DownloadUncached: entry.DownloadUncached,
+		Debrid:           entry.ActiveProvider,
 	}
 
 	ctx := m.ctx
@@ -370,9 +371,17 @@ func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
 		placement.Progress = entry.Progress
 	}
 
+	// An uncached torrent was stored with the file list the provider gave
+	// at submission, without links. Store the finished torrent's files and
+	// links before the release is reported complete, so its first read
+	// does not ask the provider to unrestrict an empty link.
+	done := debridTorrent.Status == debridTypes.TorrentStatusDownloaded
+	if done && len(debridTorrent.GetFiles()) > 0 {
+		applyDebridTorrentToEntry(entry, debridTorrent)
+	}
+
 	_ = m.queue.Update(entry)
-	// Check if done or failed
-	if debridTorrent.Status == debridTypes.TorrentStatusDownloaded {
+	if done {
 		m.processAction(entry)
 	}
 }

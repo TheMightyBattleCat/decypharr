@@ -308,7 +308,7 @@ func (s *Service) getPlacementFile(entry *storage.Entry, filename string) (*stor
 	}
 
 	placementFile := placement.Files[filename]
-	if placementFile == nil || (placementFile.Link == "" && placementFile.Id == "") {
+	if s.needsRefresh(entry.ActiveProvider, placementFile) {
 		if s.entryRefresher == nil {
 			return nil, NewPermanentError(
 				fmt.Errorf("file %s not available and no refresher configured", filename),
@@ -352,6 +352,29 @@ func (s *Service) getPlacementFile(entry *storage.Entry, filename string) (*stor
 	}
 
 	return placementFile, nil
+}
+
+// needsRefresh reports whether a placement file lacks what its provider
+// needs to serve it. Real-Debrid, AllDebrid and DebridLink unrestrict the
+// file's link, so a file stored with only an ID (an uncached torrent
+// stored before it finished) is refreshed rather than sent as an empty
+// link; the other providers resolve a file by its ID.
+func (s *Service) needsRefresh(provider string, file *storage.ProviderFile) bool {
+	if file == nil || (file.Link == "" && file.Id == "") {
+		return true
+	}
+	if file.Link != "" {
+		return false
+	}
+	client, err := s.getClient(provider)
+	if err != nil {
+		return false
+	}
+	switch client.Config().Provider {
+	case "realdebrid", "alldebrid", "debridlink":
+		return true
+	}
+	return false
 }
 
 // validateLink validates a download link by making a HEAD request
