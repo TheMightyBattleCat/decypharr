@@ -171,6 +171,9 @@ func EntryToProto(e *Entry) *EntryProto {
 	if !e.UpdatedAt.IsZero() {
 		pb.UpdatedAtUnix = e.UpdatedAt.Unix()
 	}
+	if !e.LastProgressAt.IsZero() {
+		pb.LastProgressAtUnix = e.LastProgressAt.Unix()
+	}
 	if e.CompletedAt != nil {
 		pb.HasCompletedAt = true
 		pb.CompletedAtUnix = e.CompletedAt.Unix()
@@ -238,6 +241,9 @@ func ProtoToEntry(pb *EntryProto) *Entry {
 	}
 	if pb.UpdatedAtUnix != 0 {
 		e.UpdatedAt = time.Unix(pb.UpdatedAtUnix, 0)
+	}
+	if pb.LastProgressAtUnix != 0 {
+		e.LastProgressAt = time.Unix(pb.LastProgressAtUnix, 0)
 	}
 	if pb.HasCompletedAt {
 		t := time.Unix(pb.CompletedAtUnix, 0)

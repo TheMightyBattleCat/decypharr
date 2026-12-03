@@ -406,6 +406,9 @@ func (m *Manager) initLinkService() {
 }
 
 func (m *Manager) initJobQueue() {
+	// A restart in the same process restores again: until it has, the
+	// stalled sweep must not run on the previous start's flag.
+	m.queueRestored.Store(false)
 	m.jobQueue = NewJobQueue(m.ctx, m.config.MaxActiveDownloads, m.processJob)
 	// Restore persisted active/queued downloads in the background. With large
 	// queues this re-parses thousands of NZBs over the network, and running it

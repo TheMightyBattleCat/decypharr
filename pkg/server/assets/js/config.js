@@ -1583,7 +1583,7 @@ class ConfigManager {
                 .split(',').map(ext => ext.trim()).filter(Boolean),
             min_file_size: document.querySelector('[name="min_file_size"]').value,
             max_file_size: document.querySelector('[name="max_file_size"]').value,
-            remove_stalled_after: document.querySelector('[name="remove_stalled_after"]').value || "10m",
+            remove_stalled_after: document.querySelector('[name="remove_stalled_after"]').value,
             nzb_user_agent: document.querySelector('[name="nzb_user_agent"]').value,
             download_folder: document.querySelector('[name="download_folder"]').value,
             refresh_interval: document.querySelector('[name="refresh_interval"]').value || "30s",

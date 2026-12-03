@@ -494,6 +494,11 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 
+		if err := newConfig.ValidateRemoveStalledAfter(utils.ParseDuration); err != nil {
+			invalid = true
+			return err
+		}
+
 		keepUnsentArrWantedSearch(body, current.Arrs, newConfig.Arrs)
 		if err := validateArrWantedSearch(newConfig.Arrs); err != nil {
 			invalid = true

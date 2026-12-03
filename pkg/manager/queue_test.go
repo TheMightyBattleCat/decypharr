@@ -93,7 +93,7 @@ func TestQueueDeleteStalledRemovesStuckQueuedEntries(t *testing.T) {
 				t.Fatalf("update queued entry: %v", err)
 			}
 
-			if err := queue.DeleteStalled(func(string) bool { return tc.pending }); err != nil {
+			if err := queue.DeleteStalled(true, func(string) bool { return tc.pending }, nil); err != nil {
 				t.Fatalf("delete stalled: %v", err)
 			}
 			_, err := queue.GetTorrent(entry.InfoHash)

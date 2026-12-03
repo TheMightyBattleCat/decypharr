@@ -710,6 +710,20 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+// ValidateRemoveStalledAfter refuses a remove_stalled_after that is set but
+// does not parse as a duration above zero (blank leaves the job off). parse
+// is the parser the queue reads it with. Not part of Validate: a saved bad
+// value must not send an install to the setup wizard.
+func (c *Config) ValidateRemoveStalledAfter(parse func(string) (time.Duration, error)) error {
+	if c.RemoveStalledAfter == "" {
+		return nil
+	}
+	if d, err := parse(c.RemoveStalledAfter); err != nil || d <= 0 {
+		return fmt.Errorf("remove_stalled_after: %q is not a duration above zero, such as 10m or 2h", c.RemoveStalledAfter)
+	}
+	return nil
+}
+
 // generateAPIToken creates a new random API token
 func generateAPIToken() (string, error) {
 	bytes := make([]byte, 32) // 256-bit token

@@ -359,12 +359,18 @@ func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
 		return
 	}
 
-	// Update entry progress
-	entry.Progress = debridTorrent.Progress / 100.0
+	// Update entry progress. remove_stalled_after counts from the last
+	// change, so a slow download that still moves is never stalled.
+	now := time.Now()
+	progress := debridTorrent.Progress / 100.0
+	if progress != entry.Progress || entry.LastProgressAt.IsZero() {
+		entry.LastProgressAt = now
+	}
+	entry.Progress = progress
 	entry.Speed = debridTorrent.Speed
 	entry.Size = debridTorrent.GetSize()
 	entry.Seeders = debridTorrent.Seeders
-	entry.UpdatedAt = time.Now()
+	entry.UpdatedAt = now
 
 	// Update placement progress
 	if placement := entry.GetActiveProvider(); placement != nil {
@@ -488,6 +494,9 @@ func applyDebridTorrentToEntry(torrent *storage.Entry, debridTorrent *debridType
 	if debridTorrent.Status != debridTypes.TorrentStatusDownloaded {
 		return
 	}
+	// The entry too: a cached release goes from add to import without a
+	// status pass, and a row at 0% reads as a stalled download.
+	torrent.Progress = 1.0
 	if placement := torrent.GetActiveProvider(); placement != nil {
 		now := time.Now()
 		placement.DownloadedAt = &now

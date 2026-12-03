@@ -8,6 +8,7 @@ import (
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
+	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
 // runInitialCalls performs any initial calls of worker functions
@@ -74,15 +75,17 @@ func (m *Manager) addQueueProcessorJob(ctx context.Context) error {
 		}
 	}
 
-	if m.config.RemoveStalledAfter != "" {
+	if m.queue.RemovesStalled() {
 		// Stalled torrents removal job
 		if jd, err := utils.ConvertToJobDef("1m"); err != nil {
 			m.logger.Error().Err(err).Msg("Failed to convert remove stalled torrents interval to job definition")
 		} else {
 			// Schedule the job
 			if _, err := m.scheduler.NewJob(jd, gocron.NewTask(func() {
-				err := m.queue.DeleteStalled(func(infoHash string) bool {
-					return !m.queueRestored.Load() || m.jobQueue.FindJob(infoHash) != nil
+				err := m.queue.DeleteStalled(m.queueRestored.Load(), func(infoHash string) bool {
+					return m.jobQueue.FindJob(infoHash) != nil
+				}, func(t *storage.Entry) {
+					_ = m.RemoveFromProvider(t.GetActiveProvider())
 				})
 				if err != nil {
 					m.logger.Error().Err(err).Msg("Failed to process remove stalled torrents")

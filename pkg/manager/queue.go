@@ -102,8 +102,17 @@ func newQueue(storage *storage.Storage, removeStalledAfterStr string) *Queue {
 	}
 
 	if removeStalledAfterStr != "" {
+		// A value that does not parse leaves the job off: read as 0 it
+		// would remove every row the moment it is listed.
 		removeStalledAfter, err := utils.ParseDuration(removeStalledAfterStr)
-		if err == nil {
+		switch {
+		case err != nil:
+			q.logger.Error().Err(err).Str("remove_stalled_after", removeStalledAfterStr).
+				Msg("remove_stalled_after does not parse: stalled downloads are not removed")
+		case removeStalledAfter <= 0:
+			q.logger.Error().Str("remove_stalled_after", removeStalledAfterStr).
+				Msg("remove_stalled_after is not above zero: stalled downloads are not removed")
+		default:
 			q.removeStalledAfter = removeStalledAfter
 		}
 	}
@@ -381,21 +390,45 @@ func (q *Queue) DeleteWhere(category string, protocol config.Protocol, state sto
 	})
 }
 
-// DeleteStalled removes entries older than remove_stalled_after that made no
-// progress. pending reports whether an entry still waits for a job worker;
-// those entries are kept. A Queued entry that is not pending is stuck, for
-// example in a provider "too many active downloads" retry loop.
-func (q *Queue) DeleteStalled(pending func(infoHash string) bool) error {
+// DeleteStalled removes entries that made no progress for
+// remove_stalled_after. Nothing is removed until restored (the restore of
+// active downloads has finished), nor a row whose import runs
+// (IsDownloading, or Status downloaded). pending reports whether a Queued
+// entry still waits for a job worker; those are kept, and one that is not
+// pending is stuck, for example in a provider "too many active downloads"
+// retry loop. A torrent downloading on the provider with no seeders whose
+// progress has not changed since the cutoff (LastProgressAt, set by the
+// status pass) is stalled: removeFromProvider deletes the provider's copy
+// before its row goes. Other rows are measured from AddedOn when they
+// have no progress time.
+func (q *Queue) DeleteStalled(restored bool, pending func(infoHash string) bool, removeFromProvider func(*storage.Entry)) error {
+	if !restored || q.removeStalledAfter <= 0 {
+		return nil
+	}
 	cutoff := time.Now().Add(-q.removeStalledAfter)
 	return q.storage.DeleteWhereQueued(func(t *storage.Entry) bool {
-		if !t.AddedOn.Before(cutoff) {
+		if t.IsDownloading || t.Status == debridTypes.TorrentStatusDownloaded {
+			return false
+		}
+		since := t.LastProgressAt
+		if since.IsZero() {
+			since = t.AddedOn
+		}
+		if !since.Before(cutoff) {
 			return false
 		}
 		if t.Status == debridTypes.TorrentStatusQueued && pending(t.InfoHash) {
 			return false
 		}
+		if t.Status == debridTypes.TorrentStatusDownloading {
+			// Only a torrent the status pass follows. An NZB being parsed
+			// and a season split waiting for its import never had a pass;
+			// a split shares its pack's placement, so a provider delete
+			// would take the whole pack.
+			return !t.IsNZB() && !t.LastProgressAt.IsZero() && t.Seeders == 0
+		}
 		// Torrent entries: not downloading, no seeders, no progress
-		if t.Status != debridTypes.TorrentStatusDownloading && t.Seeders == 0 && t.Progress == 0 {
+		if t.Seeders == 0 && t.Progress == 0 {
 			return true
 		}
 		// NZB entries stuck in error state with no progress
@@ -403,7 +436,20 @@ func (q *Queue) DeleteStalled(pending func(infoHash string) bool) error {
 			return true
 		}
 		return false
-	}, nil)
+	}, func(t *storage.Entry) error {
+		if t.Status == debridTypes.TorrentStatusDownloading && removeFromProvider != nil {
+			q.logger.Info().Str("entry", t.Name).Dur("remove_stalled_after", q.removeStalledAfter).
+				Msg("Removing a download that made no progress")
+			removeFromProvider(t)
+		}
+		return nil
+	})
+}
+
+// RemovesStalled reports whether remove_stalled_after is set to a duration
+// that parsed.
+func (q *Queue) RemovesStalled() bool {
+	return q.removeStalledAfter > 0
 }
 
 func (q *Queue) Update(torrent *storage.Entry) error {

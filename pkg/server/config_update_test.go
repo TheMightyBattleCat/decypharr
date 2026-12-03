@@ -502,3 +502,23 @@ func TestHandleUpdateConfig_RejectsInvalidHearsayBlocklist(t *testing.T) {
 		t.Fatal("invalid blocklist was saved")
 	}
 }
+
+// A remove_stalled_after that does not parse is refused, naming the field:
+// the queue would otherwise read it as "remove at once" or never.
+func TestHandleUpdateConfig_RejectsUnparseableRemoveStalledAfter(t *testing.T) {
+	s := &Server{
+		logger:  zerolog.Nop(),
+		manager: newSettingsTestManager(t),
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/config", strings.NewReader(`{"remove_stalled_after":"1 hour"}`))
+	rec := httptest.NewRecorder()
+	s.handleUpdateConfig(rec, req)
+
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "remove_stalled_after") {
+		t.Fatalf("status = %d, body: %s; want %d naming remove_stalled_after", rec.Code, rec.Body.String(), http.StatusBadRequest)
+	}
+	if config.Get().RemoveStalledAfter != "" {
+		t.Fatalf("remove_stalled_after %q was saved", config.Get().RemoveStalledAfter)
+	}
+}
