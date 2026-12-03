@@ -377,8 +377,10 @@ func BuildCleanupPlan(rows []LinkRow, f LinksCleanupFilter, now time.Time) Clean
 
 // ApplyCleanup removes the links of the ticked groups. A path that is no
 // longer a symlink, or that no longer points at the target recorded in the
-// plan, is left alone. A plan that was not built by this process is refused.
-func ApplyCleanup(ctx context.Context, fsys LinkFS, plan CleanupPlan, groups []string) CleanupResult {
+// plan, is left alone. So is a link the database no longer puts in its
+// group's state: a re-grab under the same name makes an old dead link live
+// again. A plan that was not built by this process is refused.
+func ApplyCleanup(ctx context.Context, fsys LinkFS, lk EntryLookup, mountRoot string, plan CleanupPlan, groups []string) CleanupResult {
 	var res CleanupResult
 	targets, known := cleanupTargetsFor(plan.PlanID)
 	if !known {
@@ -413,7 +415,17 @@ func ApplyCleanup(ctx context.Context, fsys LinkFS, plan CleanupPlan, groups []s
 			if fi.Mode()&fs.ModeSymlink == 0 {
 				continue
 			}
-			if cur, err := fsys.Readlink(p); err != nil || cur != targets[p] {
+			cur, err := fsys.Readlink(p)
+			if err != nil || cur != targets[p] {
+				continue
+			}
+			if state, _, _, _ := classifyTarget(cur, mountRoot, lk); state != g.State {
+				if state == LinkLive {
+					res.LiveAgain++
+					res.Errors = append(res.Errors, p+": live again, link kept")
+				} else {
+					res.Errors = append(res.Errors, fmt.Sprintf("%s: no longer %s, link kept", p, g.State))
+				}
 				continue
 			}
 			if err := fsys.Remove(p); err != nil {

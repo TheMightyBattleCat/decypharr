@@ -104,8 +104,11 @@ type BackupService struct {
 	lastManifest *Manifest
 	lastLinks    LinksStatusResponse
 	lastLive     int
-	trend        []TrendPoint
-	recreated    []AutoRecreated
+	// checkedAt is when LinksCheck last finished. A snapshot also records a
+	// manifest, but does not move it: a cleanup takes one before it applies.
+	checkedAt time.Time
+	trend     []TrendPoint
+	recreated []AutoRecreated
 
 	// scheduler state
 	ctx          context.Context
@@ -669,6 +672,9 @@ func (s *BackupService) LinksCheck(ctx context.Context) (LinksStatusResponse, er
 		return LinksStatusResponse{}, err
 	}
 	st := s.recordCheck(m)
+	s.linkMu.Lock()
+	s.checkedAt = s.now().UTC()
+	s.linkMu.Unlock()
 	s.autoRecreate(ctx, m)
 	s.linkMu.Lock()
 	st.Recreated = s.recreatedList()
@@ -864,12 +870,22 @@ func (s *BackupService) PlanLinksCleanup(ctx context.Context, req LinksCleanupPl
 }
 
 // ApplyLinksCleanup removes the ticked groups after a pre-action snapshot.
+// A plan older than the latest link check is refused.
 func (s *BackupService) ApplyLinksCleanup(ctx context.Context, req LinksCleanupApplyRequest) (CleanupResult, error) {
 	s.mu.Lock()
 	plan, ok := s.cleanPlans[req.PlanID]
 	s.mu.Unlock()
 	if !ok {
 		return CleanupResult{}, fmt.Errorf("%w: plan %s is unknown; build a new plan", ErrNotFound, req.PlanID)
+	}
+	s.linkMu.Lock()
+	checkedAt := s.checkedAt
+	s.linkMu.Unlock()
+	if plan.CreatedAt.Before(checkedAt) {
+		return CleanupResult{}, fmt.Errorf("%w: the links were checked again after plan %s was built; build a new plan", ErrInvalid, req.PlanID)
+	}
+	if s.deps.Lookup == nil {
+		return CleanupResult{}, fmt.Errorf("%w: link checks are not wired", ErrNotImplemented)
 	}
 	var snapID string
 	if len(req.Groups) > 0 {
@@ -886,7 +902,11 @@ func (s *BackupService) ApplyLinksCleanup(ctx context.Context, req LinksCleanupA
 	if fsys == nil {
 		fsys = OSLinkFS{}
 	}
-	res := ApplyCleanup(ctx, fsys, plan, req.Groups)
+	mount := ""
+	if s.deps.MountRoot != nil {
+		mount = s.deps.MountRoot()
+	}
+	res := ApplyCleanup(ctx, fsys, s.deps.Lookup, mount, plan, req.Groups)
 	res.SnapshotID = snapID
 	s.dropRemovedLinks(res.RemovedPaths)
 	return res, nil

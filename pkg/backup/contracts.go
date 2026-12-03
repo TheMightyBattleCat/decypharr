@@ -658,6 +658,7 @@ type LinksCleanupApplyRequest struct {
 type CleanupResult struct {
 	Removed    int      `json:"removed"`
 	Failed     int      `json:"failed"`
+	LiveAgain  int      `json:"live_again,omitempty"`  // kept: no longer dead
 	SnapshotID string   `json:"snapshot_id,omitempty"` // the pre-action snapshot
 	Errors     []string `json:"errors,omitempty"`
 	// RemovedPaths are the links that were deleted; the service drops them

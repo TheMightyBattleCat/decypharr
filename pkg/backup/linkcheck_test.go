@@ -3,6 +3,7 @@ package backup
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -481,7 +482,7 @@ func TestCleanupPlanAndApply(t *testing.T) {
 	if p := BuildCleanupPlan(m.Rows, LinksCleanupFilter{Q: "nothing-like-this"}, time.Time{}); p.Total != 0 {
 		t.Errorf("q without a match = %+v", p)
 	}
-	if r := ApplyCleanup(context.Background(), e.fs, plan, nil); r.Removed != 0 {
+	if r := ApplyCleanup(context.Background(), e.fs, e.lk, e.mount, plan, nil); r.Removed != 0 {
 		t.Errorf("nothing ticked removed %d", r.Removed)
 	}
 	// One dead link is replaced by a real file before apply.
@@ -492,7 +493,7 @@ func TestCleanupPlanAndApply(t *testing.T) {
 	for _, g := range plan.Groups {
 		keys = append(keys, g.Key)
 	}
-	r := ApplyCleanup(context.Background(), e.fs, plan, keys)
+	r := ApplyCleanup(context.Background(), e.fs, e.lk, e.mount, plan, keys)
 	if r.Removed != 2 || r.Failed != 0 {
 		t.Fatalf("result = %+v", r)
 	}
@@ -519,7 +520,7 @@ func TestCleanupSkipsLinkRetargetedSincePlan(t *testing.T) {
 	for _, g := range plan.Groups {
 		keys = append(keys, g.Key)
 	}
-	r := ApplyCleanup(context.Background(), e.fs, plan, keys)
+	r := ApplyCleanup(context.Background(), e.fs, e.lk, e.mount, plan, keys)
 	if r.Removed != 2 || r.Failed != 0 {
 		t.Fatalf("result = %+v", r)
 	}
@@ -558,6 +559,8 @@ func TestServiceCleanupDropsRemovedLinksFromStoredCheck(t *testing.T) {
 	m, _ := e.manifest(t)
 	te := newEnv(t, nil)
 	te.svc.deps.FS = e.fs
+	te.svc.deps.Lookup = e.lk
+	te.svc.deps.MountRoot = func() string { return e.mount }
 	te.cfg.PreAction.Enabled = false // the snapshot would re-walk the (empty) roots
 	te.svc.recordCheck(m)
 	ctx := context.Background()
@@ -634,5 +637,108 @@ func TestServiceCleanupDropsRemovedLinksFromStoredCheck(t *testing.T) {
 	te.svc.dropRemovedLinks(nil)
 	if p, _ := te.svc.ListLinks(ctx, LinksQuery{PageSize: 1000}); p.Total != totalBefore-2 {
 		t.Errorf("rows changed on empty drop: %d", p.Total)
+	}
+}
+
+func cleanupKeys(p CleanupPlan) []string {
+	var keys []string
+	for _, g := range p.Groups {
+		keys = append(keys, g.Key)
+	}
+	return keys
+}
+
+// A dead link whose entry comes back under the same name between the plan and
+// the apply is live again and must be kept.
+func TestCleanupKeepsLinkLiveAgain(t *testing.T) {
+	e := newLinkEnv(t)
+	m, _ := e.manifest(t)
+	plan := BuildCleanupPlan(m.Rows, LinksCleanupFilter{}, time.Time{})
+	// The re-grab: S01E03's entry and file are back.
+	e.lk.files["Removed"] = map[string]bool{"x.mkv": true}
+	back := filepath.Join(e.tv, "Show", "S01E03.mkv")
+
+	r := ApplyCleanup(context.Background(), e.fs, e.lk, e.mount, plan, cleanupKeys(plan))
+	if _, err := os.Lstat(back); err != nil {
+		t.Error("the link that is live again was removed")
+	}
+	// S01E02 is still target gone. e.mkv's entry is back without its file:
+	// no longer the state the user ticked.
+	if r.Removed != 1 || r.LiveAgain != 1 || r.Failed != 0 {
+		t.Errorf("result = %+v", r)
+	}
+	if _, err := os.Lstat(filepath.Join(e.unused, "Dead", "e.mkv")); err != nil {
+		t.Error("a link that changed state was removed")
+	}
+	said := strings.Join(r.Errors, "\n")
+	if !strings.Contains(said, back+": live again") {
+		t.Errorf("errors = %q", said)
+	}
+}
+
+func cleanupService(t *testing.T) (*linkEnv, *testEnv) {
+	t.Helper()
+	config.SetConfigPath(t.TempDir())
+	e := newLinkEnv(t)
+	te := newEnv(t, nil)
+	te.svc.deps.FS = e.fs
+	te.svc.deps.Lookup = e.lk
+	te.svc.deps.MountRoot = func() string { return e.mount }
+	te.cfg.ExtraLinkFolders = []string{e.tv}
+	return e, te
+}
+
+func (e *testEnv) tick() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.clock = e.clock.Add(time.Second)
+}
+
+func TestCleanupRefusesPlanOlderThanTheLastCheck(t *testing.T) {
+	e, te := cleanupService(t)
+	te.cfg.PreAction.Enabled = false
+	ctx := context.Background()
+	// The first plan runs the first check itself: it is not stale.
+	plan, err := te.svc.PlanLinksCleanup(ctx, LinksCleanupPlanRequest{})
+	if err != nil || plan.Total != 2 {
+		t.Fatalf("plan = %+v, %v", plan, err)
+	}
+	te.tick()
+	if _, err := te.svc.LinksCheck(ctx); err != nil {
+		t.Fatal(err)
+	}
+	res, err := te.svc.ApplyLinksCleanup(ctx, LinksCleanupApplyRequest{PlanID: plan.PlanID, Groups: cleanupKeys(plan)})
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "build a new plan") || res.Removed != 0 {
+		t.Fatalf("stale plan: %+v, %v", res, err)
+	}
+	for _, n := range []string{"S01E02.mkv", "S01E03.mkv"} {
+		if _, err := os.Lstat(filepath.Join(e.tv, "Show", n)); err != nil {
+			t.Errorf("%s removed by a refused plan", n)
+		}
+	}
+}
+
+// The safety snapshot taken by the apply records the links too; that must not
+// make the plan being applied stale.
+func TestCleanupAppliesAfterItsSafetySnapshot(t *testing.T) {
+	_, te := cleanupService(t)
+	ctx := context.Background()
+	if _, err := te.svc.LinksCheck(ctx); err != nil {
+		t.Fatal(err)
+	}
+	te.tick()
+	plan, err := te.svc.PlanLinksCleanup(ctx, LinksCleanupPlanRequest{})
+	if err != nil || plan.Total != 2 {
+		t.Fatalf("plan = %+v, %v", plan, err)
+	}
+	te.tick()
+	// As the API handler does: a snapshot first, then the apply.
+	if _, err := te.svc.PreAction(ctx, ActionLinksCleanup); err != nil {
+		t.Fatal(err)
+	}
+	te.tick()
+	res, err := te.svc.ApplyLinksCleanup(ctx, LinksCleanupApplyRequest{PlanID: plan.PlanID, Groups: cleanupKeys(plan)})
+	if err != nil || res.Removed != 2 || res.SnapshotID == "" {
+		t.Fatalf("result = %+v, %v", res, err)
 	}
 }
