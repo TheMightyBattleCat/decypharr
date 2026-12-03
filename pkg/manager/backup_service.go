@@ -28,11 +28,20 @@ func (m *Manager) initBackup() {
 	}
 	d.Alerts = m.backupAlerts
 	d.Scheduler = m.scheduler
+	d.OnHoldReleased = m.resumeHeldDeletes
 	svc := backup.NewService(d)
 	m.wireBackupServices(svc)
 	m.backupSvc = svc
 	m.SetBackup(svc)
 	backup.SetPreActionHook(svc.PreAction)
+}
+
+// resumeHeldDeletes runs the deferred deletes the post-restore hold kept
+// back. m.repair is read at call time: initBackup does not own it.
+func (m *Manager) resumeHeldDeletes() {
+	if m.repair != nil {
+		m.repair.resumeIdleDeletes()
+	}
 }
 
 // backupAlerts says whether a backup alert would reach anyone: notifications

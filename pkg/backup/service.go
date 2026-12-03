@@ -57,6 +57,9 @@ type Deps struct {
 	Scheduler gocron.Scheduler
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
+	// OnHoldReleased runs after the post-restore hold is released, so work
+	// that waited for it can start; may be nil.
+	OnHoldReleased func()
 }
 
 // maxKeptPlans bounds the link plans the service remembers, matching the
