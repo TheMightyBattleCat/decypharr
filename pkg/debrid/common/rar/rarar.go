@@ -30,12 +30,17 @@ var (
 	BlockMarker = byte(0x72)
 	BlockEnd    = byte(0x7B)
 
-	// FlagDirectory Header flags
+	// Header flags
+	FlagSplitBefore    = 0x01
+	FlagSplitAfter     = 0x02
 	FlagDirectory      = 0xE0
 	FlagHasHighSize    = 0x100
 	FlagHasUnicodeName = 0x200
 	FlagHasData        = 0x8000
 )
+
+// methodStore is the file header's "no compression" method.
+const methodStore = 0x30
 
 // Error definitions
 var (
@@ -53,6 +58,12 @@ func (f *File) Name() string {
 		return f.Path[i+1:]
 	}
 	return f.Path
+}
+
+// Whole reports whether the archive's bytes at ByteRange are the whole file:
+// stored without compression, all of it in this volume.
+func (f *File) Whole() bool {
+	return !f.IsDirectory && f.Method == methodStore && !f.SplitBefore && !f.SplitAfter && f.CompressedSize == f.Size
 }
 
 func (f *File) ByteRange() *[2]int64 {
@@ -456,6 +467,8 @@ func (r *Reader) parseFileHeader(headerData []byte, position int64) (*File, erro
 		Method:         method,
 		CRC:            fileCRC,
 		IsDirectory:    isDirectory,
+		SplitBefore:    headFlags&FlagSplitBefore != 0,
+		SplitAfter:     headFlags&FlagSplitAfter != 0,
 		DataOffset:     dataOffset,
 		NextOffset:     nextOffset,
 	}, nil
@@ -480,7 +493,7 @@ func (r *Reader) ExtractFile(file *File) ([]byte, error) {
 	}
 
 	// Only support "Store" method
-	if file.Method != 0x30 { // 0x30 = "Store"
+	if file.Method != methodStore {
 		return nil, ErrCompressionNotSupported
 	}
 

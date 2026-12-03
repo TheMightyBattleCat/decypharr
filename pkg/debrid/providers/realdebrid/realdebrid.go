@@ -289,7 +289,7 @@ func (r *RealDebrid) getSelectedFiles(t *types.Torrent, data torrentInfo) (map[s
 
 	// Standard case - map files to links
 	if len(selectedFiles) > len(data.Links) {
-		return files, nil
+		return files, fmt.Errorf("realdebrid torrent %s: %d selected files but %d links", t.Name, len(selectedFiles), len(data.Links))
 	}
 
 	for i, f := range selectedFiles {
@@ -302,13 +302,25 @@ func (r *RealDebrid) getSelectedFiles(t *types.Torrent, data torrentInfo) (map[s
 	return files, nil
 }
 
-func (r *RealDebrid) handleRarFallback(t *types.Torrent, data torrentInfo) map[string]types.File {
+// handleRarFallback lists the archive itself as one file. data.Bytes is the
+// selected members' total, not the archive's length, so the size comes from the
+// archive's unrestricted link; it is used only when there is no link.
+func (r *RealDebrid) handleRarFallback(t *types.Torrent, data torrentInfo, link types.DownloadLink) map[string]types.File {
+	size := link.Size
+	if size <= 0 && !link.Empty() {
+		if archive, err := rar.NewHttpFile(link.DownloadLink); err == nil {
+			size = archive.FileSize
+		}
+	}
+	if size <= 0 {
+		size = data.Bytes
+	}
 	files := make(map[string]types.File)
 	file := types.File{
 		TorrentId: t.Id,
 		Id:        "0",
 		Name:      t.Name + ".rar",
-		Size:      data.Bytes,
+		Size:      size,
 		IsRar:     true,
 		ByteRange: nil,
 		Path:      t.Name + ".rar",
@@ -329,33 +341,33 @@ func (r *RealDebrid) handleRarArchive(t *types.Torrent, data torrentInfo, select
 
 	files := make(map[string]types.File)
 
-	if !r.config.UnpackRar {
-		r.logger.Debug().Msgf("RAR file detected, but unpacking is disabled: %s. Falling back to single file representation.", t.Name)
-		return r.handleRarFallback(t, data), nil
-	}
-
-	r.logger.Info().Msgf("RAR file detected, unpacking: %s", t.Name)
 	linkFile := &types.File{TorrentId: t.Id, Link: data.Links[0]}
 	downloadLinkObj, err := r.GetDownloadLink(context.Background(), t.Id, linkFile)
 
 	if err != nil {
 		r.logger.Debug().Err(err).Msgf("Error getting download link for RAR file: %s. Falling back to single file representation.", t.Name)
-		return r.handleRarFallback(t, data), nil
+		return r.handleRarFallback(t, data, downloadLinkObj), nil
 	}
 
+	if !r.config.UnpackRar {
+		r.logger.Debug().Msgf("RAR file detected, but unpacking is disabled: %s. Falling back to single file representation.", t.Name)
+		return r.handleRarFallback(t, data, downloadLinkObj), nil
+	}
+
+	r.logger.Info().Msgf("RAR file detected, unpacking: %s", t.Name)
 	dlLink := downloadLinkObj.DownloadLink
 	reader, err := rar.NewReader(dlLink)
 
 	if err != nil {
 		r.logger.Debug().Err(err).Msgf("Error creating RAR reader for %s. Falling back to single file representation.", t.Name)
-		return r.handleRarFallback(t, data), nil
+		return r.handleRarFallback(t, data, downloadLinkObj), nil
 	}
 
 	rarFiles, err := reader.GetFiles()
 
 	if err != nil {
 		r.logger.Debug().Err(err).Msgf("Error reading RAR files for %s. Falling back to single file representation.", t.Name)
-		return r.handleRarFallback(t, data), nil
+		return r.handleRarFallback(t, data, downloadLinkObj), nil
 	}
 
 	// Create lookup map for faster matching
@@ -370,6 +382,11 @@ func (r *RealDebrid) handleRarArchive(t *types.Torrent, data torrentInfo, select
 
 	for _, rarFile := range rarFiles {
 		if file, exists := fileMap[rarFile.Name()]; exists {
+			// A byte range serves the file only if it holds all of it as is.
+			if !rarFile.Whole() || rarFile.Size != file.Size {
+				r.logger.Warn().Msgf("RAR file %s is not stored whole in the archive of torrent: %s", rarFile.Name(), t.Name)
+				continue
+			}
 			file.IsRar = true
 			file.ByteRange = rarFile.ByteRange()
 			file.Link = data.Links[0]
@@ -381,7 +398,7 @@ func (r *RealDebrid) handleRarArchive(t *types.Torrent, data torrentInfo, select
 	}
 	if len(files) == 0 {
 		r.logger.Warn().Msgf("No valid files found in RAR archive for torrent: %s", t.Name)
-		return r.handleRarFallback(t, data), nil
+		return r.handleRarFallback(t, data, downloadLinkObj), nil
 	}
 	r.logger.Info().Msgf("Unpacked RAR archive for torrent: %s with %d files", t.Name, len(files))
 	return files, nil
