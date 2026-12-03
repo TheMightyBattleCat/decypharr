@@ -1233,11 +1233,11 @@ func clearHotFields(c *Config) {
 	c.MinFileSize = ""
 	c.MaxFileSize = ""
 	c.NZBUserAgent = ""
-	c.DownloadFolder = ""
+	// DownloadFolder, Categories and AlwaysRmTrackerUrls are deliberately
+	// cold: the SABnzbd and qBittorrent handlers copy them when they are
+	// built, so a live change would not reach either API.
 	c.SkipPreCache = false
 	c.SkipMultiSeason = false
-	c.AlwaysRmTrackerUrls = false
-	c.Categories = nil
 	// FolderNaming is deliberately cold: entries keep the folder (and item
 	// key) they were saved under until each is re-saved, so a live change
 	// would leave the listing mixed across entries. A restart makes the

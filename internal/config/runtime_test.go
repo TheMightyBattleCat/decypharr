@@ -132,6 +132,33 @@ func TestFolderNamingRequiresRestart(t *testing.T) {
 	}
 }
 
+// The SABnzbd and qBittorrent handlers copy these three when they are built,
+// so a change to one needs a restart. A save that sends them unchanged, as
+// the settings page does, still applies live.
+func TestDownloadClientSettingsRequireRestart(t *testing.T) {
+	before := &Config{DownloadFolder: "/downloads", Categories: []string{"sonarr", "radarr"}}
+	for name, change := range map[string]func(c *Config){
+		"download_folder":        func(c *Config) { c.DownloadFolder = "/downloads-new" },
+		"categories":             func(c *Config) { c.Categories = []string{"sonarr", "radarr", "lidarr"} },
+		"always_rm_tracker_urls": func(c *Config) { c.AlwaysRmTrackerUrls = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			after := *before
+			change(&after)
+			if !before.RequiresRestart(&after) {
+				t.Fatalf("%s change did not require a restart", name)
+			}
+		})
+	}
+
+	hot := *before
+	hot.Categories = []string{"sonarr", "radarr"}
+	hot.MinFileSize = "10MB"
+	if before.RequiresRestart(&hot) {
+		t.Fatal("a save with the download-client settings unchanged required a restart")
+	}
+}
+
 // Three repair settings are read only when the services are built, so a
 // change to one needs a restart; the other repair settings stay live.
 func TestRepairStartupSettingsRequireRestart(t *testing.T) {
