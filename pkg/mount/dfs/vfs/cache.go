@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
@@ -73,6 +76,15 @@ type Cache struct {
 	createGroup singleflight.Group
 	threshold   int64
 	cleanupMu   sync.Mutex
+
+	// entryDirLocks serialise creating an item's files in an entry
+	// directory (newItem) with removing that directory as empty
+	// (scanDiskCandidates), striped by entry name - see entryDirLock.
+	entryDirLocks [64]sync.Mutex
+
+	// onEmptyEntryDir, if set, runs when the disk scan has read an entry
+	// directory as empty and before it takes the entry's lock. Tests only.
+	onEmptyEntryDir func(entryName string)
 
 	// Stats counters
 	cacheHits       atomic.Int64
@@ -394,10 +406,11 @@ func (c *Cache) scanDiskCandidates() diskScanResult {
 
 		// Remove empty directories
 		if len(subEntries) == 0 {
-			if err := os.RemoveAll(entryDir); err != nil && !os.IsNotExist(err) {
+			removed, err := c.removeEmptyEntryDir(entryName, entryDir)
+			if err != nil {
 				c.logger.Warn().Err(err).Str("path", entryDir).Msg("failed to remove empty cache directory")
 				result.errors++
-			} else {
+			} else if removed {
 				result.emptyDirsRemoved++
 			}
 			continue
@@ -631,6 +644,61 @@ func (c *Cache) storeDiskStats(candidates []candidateEntry, removed map[string]s
 	c.diskItems.Store(count)
 }
 
+// entryDirLock returns the lock that guards entryName's cache directory.
+func (c *Cache) entryDirLock(entryName string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(entryName))
+	return &c.entryDirLocks[h.Sum32()%uint32(len(c.entryDirLocks))]
+}
+
+// removeEmptyEntryDir removes entryName's cache directory, which the disk
+// scan read as empty. A new item creates its file there between its
+// MkdirAll and its open (newItem), so the decision is taken again under the
+// entry's lock: the directory stays while any live item belongs to the
+// entry, or once it holds a file. removed=false with a nil error is such a
+// skip.
+func (c *Cache) removeEmptyEntryDir(entryName, entryDir string) (removed bool, err error) {
+	if c.onEmptyEntryDir != nil {
+		c.onEmptyEntryDir(entryName)
+	}
+	mu := c.entryDirLock(entryName)
+	mu.Lock()
+	defer mu.Unlock()
+
+	live := false
+	c.items.Range(func(_ string, item *CacheItem) bool {
+		if item.entryName == entryName {
+			live = true
+			return false
+		}
+		return true
+	})
+	if live {
+		return false, nil
+	}
+	subEntries, err := os.ReadDir(entryDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if len(subEntries) > 0 {
+		return false, nil
+	}
+	// os.Remove refuses a directory that is no longer empty.
+	if err := os.Remove(entryDir); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		if again, rerr := os.ReadDir(entryDir); rerr == nil && len(again) > 0 {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 // newItem creates a new cache item. The underlying byte storage is a
 // buffer.Buffer over a sparse file at <CacheDir>/<entryName>/<filename>;
 // the buffer is seeded with any ranges from previously-persisted metadata
@@ -638,10 +706,6 @@ func (c *Cache) storeDiskStats(candidates []candidateEntry, removed map[string]s
 // re-downloading.
 func (c *Cache) newItem(key, entryName, filename string, fileSize int64) (*CacheItem, error) {
 	itemDir := filepath.Join(c.config.CacheDir, entryName)
-	if err := os.MkdirAll(itemDir, 0o755); err != nil {
-		return nil, fmt.Errorf("failed to create item dir: %w", err)
-	}
-
 	cachePath := filepath.Join(itemDir, filename)
 	metaPath := filepath.Join(itemDir, filename+".json")
 
@@ -689,7 +753,7 @@ func (c *Cache) newItem(key, entryName, filename string, fileSize int64) (*Cache
 	// belt-and-suspenders.
 	var item *CacheItem
 
-	buf, err := c.pool.NewBuffer(buffer.Config{
+	bufCfg := buffer.Config{
 		// 32 MB per-item RAM ceiling for the streaming working set; cold pages
 		// live in the OS page cache around the sparse file. Aggregate RAM
 		// across all open/cached files is bounded by the DFS buffer pool's
@@ -708,9 +772,10 @@ func (c *Cache) newItem(key, entryName, filename string, fileSize int64) (*Cache
 				item.onBufferEvict(off, length)
 			}
 		},
-	})
+	}
+	buf, err := c.createItemFile(entryName, itemDir, bufCfg)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create buffer: %w", err)
+		return nil, err
 	}
 
 	info.Size = fileSize
@@ -736,6 +801,33 @@ func (c *Cache) newItem(key, entryName, filename string, fileSize int64) (*Cache
 	item.startMetaWriter()
 	item.markMetadataDirty()
 	return item, nil
+}
+
+// createItemFile creates the item's directory and opens its data file
+// through a new buffer, under the entry's lock so the disk scan cannot
+// remove the directory in between (removeEmptyEntryDir). An open that still
+// finds the directory gone - ENOENT, or EINVAL as macOS reports it - makes
+// the directory again and opens once more.
+func (c *Cache) createItemFile(entryName, itemDir string, cfg buffer.Config) (*buffer.Buffer, error) {
+	mu := c.entryDirLock(entryName)
+	mu.Lock()
+	defer mu.Unlock()
+
+	var buf *buffer.Buffer
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		if mkErr := os.MkdirAll(itemDir, 0o755); mkErr != nil {
+			return nil, fmt.Errorf("failed to create item dir: %w", mkErr)
+		}
+		buf, err = c.pool.NewBuffer(cfg)
+		if err == nil {
+			return buf, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.EINVAL) {
+			break
+		}
+	}
+	return nil, fmt.Errorf("failed to create buffer: %w", err)
 }
 
 // loadSidecar reads the metadata newItem seeds a cache item from. A missing
