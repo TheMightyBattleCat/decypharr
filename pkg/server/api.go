@@ -1650,8 +1650,8 @@ func (s *Server) handleClearRepairState(w http.ResponseWriter, r *http.Request) 
 
 // handleClearDecodeVerification zeroes the DecodeVerifiedAt,
 // DecodeVerifiedFingerprint and DecodeVerifiedCoverage fields on all
-// EntryHealth records, forcing the next sweep to re-run decode verification on
-// every entry.
+// EntryHealth records. Each entry is decoded again at its next check; this does
+// not make any entry due sooner.
 func (s *Server) handleClearDecodeVerification(w http.ResponseWriter, r *http.Request) {
 	svc := s.manager.Repair()
 	if svc == nil {
