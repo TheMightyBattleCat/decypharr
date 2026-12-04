@@ -83,6 +83,12 @@ const maxDialCooldown = 15 * time.Second
 // provider inside its dial cooldown.
 var errDialCooldown = errors.New("provider is cooling down after failed dials")
 
+// errClientClosed is what every call on a closed client returns, at once and
+// without dialing: after Close, put closes each connection handed back, so a
+// call that dialed would cost the provider a full connection setup for one
+// command. It is no answer about any article.
+var errClientClosed = errors.New("nntp client is closed")
+
 func (pp *ProviderPool) inDialCooldown() bool {
 	until := pp.dialCooldownUntil.Load()
 	return until != 0 && nanotimeNow() < until
@@ -506,6 +512,9 @@ func (c *Client) ExecuteWithFailoverExcept(ctx context.Context, exceptHosts []st
 // by avoid are left out until no other one gives a connection, then put
 // back (see ExecuteWithFailoverAvoiding).
 func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExclusions, avoid []string, fn func(conn *Connection) error) (string, error) {
+	if c.closed.Load() {
+		return "", errClientClosed
+	}
 	// avoided holds the avoid hosts still left out. None of them is asked
 	// while it is, so none can be in exclusions for an answer of its own.
 	var avoided []string
@@ -615,6 +624,10 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 		conn, connProvider, err := c.getAnyAvailableConnection(ctx, exclusions)
 		if err == nil {
 			c.timing.checkout.observe(time.Duration(nanotimeNow() - checkoutStart))
+		}
+		if errors.Is(err, errClientClosed) {
+			// Closed mid-call: no other provider will dial either.
+			return "", errClientClosed
 		}
 		if err != nil && len(avoided) > 0 && ctx.Err() == nil {
 			// No other provider gives a connection: ask the avoided ones
@@ -989,6 +1002,9 @@ func (c *Client) CanServe(ctx context.Context) (bool, string) {
 // Callers should wrap ctx with a short deadline; this only bounds connection
 // acquisition, not the operation itself.
 func (c *Client) ExecuteOnce(ctx context.Context, fn func(conn *Connection) error) error {
+	if c.closed.Load() {
+		return errClientClosed
+	}
 	conn, provider, err := c.getAnyAvailableConnection(ctx, providerExclusions{})
 	if err != nil {
 		return err
@@ -1031,6 +1047,9 @@ func (c *Client) returnOrReleaseConn(conn *Connection, provider config.UsenetPro
 
 // getConnectionFromProvider tries to get a connection from a specific provider
 func (c *Client) getConnectionFromProvider(ctx context.Context, provider config.UsenetProvider) (*Connection, config.UsenetProvider, error) {
+	if c.closed.Load() {
+		return nil, provider, errClientClosed
+	}
 	pp, ok := c.pools[provider.Host]
 	if !ok {
 		return nil, provider, fmt.Errorf("provider pool not found: %s", provider.Host)
@@ -1360,6 +1379,9 @@ func (c *Client) getOrCreateFromPool(ctx context.Context, pp *ProviderPool, prov
 	}
 
 	// No pooled connection available, create new one
+	if c.closed.Load() {
+		return nil, errClientClosed
+	}
 	if !allowDial && pp.inDialCooldown() {
 		return nil, errDialCooldown
 	}
@@ -1726,7 +1748,7 @@ func (c *Client) Stats() map[string]any {
 
 func (c *Client) Stat(ctx context.Context, messageID string) (int, string, error) {
 	if c.closed.Load() {
-		return 0, "", errors.New("nntp client is closed")
+		return 0, "", errClientClosed
 	}
 
 	var num int
@@ -1922,7 +1944,7 @@ func ReportStatProgress(ctx context.Context, checked int) {
 // BatchStatComplete - see those for what exhaustive changes.
 func (c *Client) batchStat(ctx context.Context, messageIDs []string, exhaustive bool) (*BatchStatResult, error) {
 	if c.closed.Load() {
-		return nil, errors.New("nntp client is closed")
+		return nil, errClientClosed
 	}
 	if len(messageIDs) == 0 {
 		return &BatchStatResult{}, nil
@@ -2256,7 +2278,7 @@ func (c *Client) batchStatOnProvider(ctx context.Context, provider config.Usenet
 		began := time.Now()
 		conn, providerCfg, err := c.getConnectionFromProvider(ctx, provider)
 		if err != nil {
-			if ctx.Err() == nil {
+			if ctx.Err() == nil && !errors.Is(err, errClientClosed) {
 				c.notePenalty(provider, statCauseCheckout, err, end-start, start, len(messageIDs), time.Since(began))
 			} else {
 				c.recordStatHits(provider, hitTime, hits)
