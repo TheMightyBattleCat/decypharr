@@ -613,20 +613,31 @@ func (p *Precache) keyPaused(infoHash, filename string) bool {
 	return ok
 }
 
+// unclaim forgets both of key's marks, for a read-ahead that was claimed but
+// returned without doing anything, so the file's next play starts one.
+func (p *Precache) unclaim(key string) {
+	p.mu.Lock()
+	delete(p.triggered, key)
+	delete(p.walked, key)
+	p.mu.Unlock()
+}
+
 // readAhead runs the aggressive read-ahead burst for one file, then checks
 // for damage it may have surfaced.
 func (p *Precache) readAhead(entry *storage.Entry, filename string, from, size int64) {
+	key := entry.InfoHash + ":" + filename
 	if p.manager.usenet == nil {
+		p.unclaim(key)
 		p.logger.Debug().Str("entry", entry.Name).Str("file", filename).
 			Msg("read-ahead precache skipped: usenet client not ready")
 		return
 	}
 	if p.keyPaused(entry.InfoHash, filename) {
-		p.logger.Debug().Str("entry", entry.Name).Str("file", filename).
-			Msg("read-ahead precache skipped: paused")
+		p.unclaim(key)
+		// Every read of a paused file now gets this far, so log it once.
+		p.logGateDeny(key+":paused", "paused", entry.Name, filename)
 		return
 	}
-	key := entry.InfoHash + ":" + filename
 	p.markInflight(key)
 	defer p.unmarkInflight(key)
 

@@ -116,6 +116,9 @@ func TestObservePlexGateNeverWaitsOnPlex(t *testing.T) {
 			plex := newFakePlexGate(t, mode, filepath.Join(m.GetTorrentMountPath(entry), "film.mkv"))
 			cfg.Plex.URL = plex.srv.URL
 			p := NewPrecache(m)
+			// No burst starts, so a claimed mark stays to be looked at: a
+			// read-ahead that cannot run gives it back.
+			p.stopping = true
 			const key = "h:film.mkv"
 			const size = 1000
 
