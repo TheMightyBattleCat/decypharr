@@ -151,6 +151,22 @@ func (s *Server) RegisterHandler(w http.ResponseWriter, r *http.Request) {
 	s.redirect(w, r, "/", http.StatusSeeOther)
 }
 
+// renewSession signs the caller's own browser session in again under the
+// credentials it has just saved, so only the other sessions are signed out.
+// Call it only for a request that had a valid session before the save, and
+// before writing the response. username is the new one, or empty to keep the
+// session's. The save has already happened, so a failure here is only logged.
+func (s *Server) renewSession(w http.ResponseWriter, r *http.Request, updated *config.Config, username string) {
+	session, _ := s.cookie.Get(r, "auth-session")
+	if username != "" {
+		session.Values["username"] = username
+	}
+	session.Values["auth_version"] = sessionVersion(updated)
+	if err := s.saveSession(w, r, session); err != nil {
+		s.logger.Warn().Err(err).Msg("failed to renew the session after a credential change")
+	}
+}
+
 // saveSession writes the session cookie for the URL base, Secure when the
 // client came over HTTPS. Under a base it also expires the cookie an earlier
 // version set on "/": the browser would otherwise keep that one, still signed

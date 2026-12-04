@@ -1693,12 +1693,16 @@ func parseRepairHealthStatus(raw string) (storage.HealthStatus, bool) {
 	}
 }
 
-func (s *Server) handleRefreshAPIToken(w http.ResponseWriter, _ *http.Request) {
-	token, err := s.refreshAPIToken()
+func (s *Server) handleRefreshAPIToken(w http.ResponseWriter, r *http.Request) {
+	signedIn := s.validSession(r, config.Get())
+	token, updated, err := s.refreshAPIToken()
 	if err != nil {
 		s.logger.Error().Err(err).Msg("Failed to refresh API token")
 		http.Error(w, "Failed to refresh token: "+err.Error(), http.StatusInternalServerError)
 		return
+	}
+	if signedIn {
+		s.renewSession(w, r, updated, "")
 	}
 
 	utils.JSONResponse(w, map[string]any{
@@ -1717,6 +1721,9 @@ func (s *Server) handleUpdateAuth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+
+	// Asked before the save, which makes the caller's session stale.
+	signedIn := s.validSession(r, config.Get())
 
 	// Check if trying to disable authentication (both empty)
 	if req.Username == "" && req.Password == "" {
@@ -1766,7 +1773,7 @@ func (s *Server) handleUpdateAuth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Update and save the auth settings, then the main config
-	_, err = config.Update(func(next *config.Config) error {
+	updated, err := config.Update(func(next *config.Config) error {
 		auth := next.GetAuth()
 		if auth == nil {
 			auth = &config.Auth{}
@@ -1780,6 +1787,9 @@ func (s *Server) handleUpdateAuth(w http.ResponseWriter, r *http.Request) {
 		s.logger.Error().Err(err).Msg("Failed to save auth config")
 		http.Error(w, "Failed to save authentication settings", http.StatusInternalServerError)
 		return
+	}
+	if signedIn {
+		s.renewSession(w, r, updated, req.Username)
 	}
 
 	utils.JSONResponse(w, map[string]string{

@@ -69,13 +69,14 @@ func (s *Server) generateAPIToken() (string, error) {
 	return hex.EncodeToString(bytes), nil
 }
 
-// refreshAPIToken generates a new API token and saves it
-func (s *Server) refreshAPIToken() (string, error) {
+// refreshAPIToken generates a new API token and saves it. It also returns
+// the config it saved, whose session version the new token changed.
+func (s *Server) refreshAPIToken() (string, *config.Config, error) {
 	token, err := s.generateAPIToken()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	_, err = config.Update(func(next *config.Config) error {
+	updated, err := config.Update(func(next *config.Config) error {
 		auth := next.GetAuth()
 		if auth == nil {
 			return fmt.Errorf("authentication not configured")
@@ -84,7 +85,7 @@ func (s *Server) refreshAPIToken() (string, error) {
 		return next.SaveAuth(auth)
 	})
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return token, nil
+	return token, updated, nil
 }
