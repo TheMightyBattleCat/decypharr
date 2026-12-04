@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"github.com/sirrobot01/decypharr/pkg/backup"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	json "github.com/bytedance/sonic"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/utils"
@@ -327,6 +329,10 @@ func (s *Server) handleDeleteBrowseTorrent(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := s.manager.DeleteEntry(id, true); err != nil {
+		if errors.Is(err, appendstore.ErrKeyNotFound) {
+			http.Error(w, "Entry not found", http.StatusNotFound)
+			return
+		}
 		s.logger.Error().Err(err).Str("id", id).Msg("Failed to delete entry")
 		http.Error(w, "Failed to delete entry", http.StatusInternalServerError)
 		return

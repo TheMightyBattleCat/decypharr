@@ -36,6 +36,12 @@ func (h *Handler) handleGet(current *manager.FileInfo, w http.ResponseWriter, r 
 }
 
 func (h *Handler) handleDelete(current *manager.FileInfo, w http.ResponseWriter, r *http.Request) {
+	// Not deletable: the root, the groups, version.txt and a release folder
+	// itself.
+	if !current.CanDelete() {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
 	if err := h.manager.RemoveEntry(current); err != nil {
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
@@ -52,6 +58,13 @@ func (h *Handler) handleHead(entry *manager.FileInfo, w http.ResponseWriter, r *
 }
 
 func (h *Handler) handleCopy(current *manager.FileInfo, w http.ResponseWriter, r *http.Request, delete bool) {
+	// Checked before the Destination header: no destination makes these
+	// copyable.
+	if !current.CanDelete() {
+		w.Header().Set("Allow", "OPTIONS, GET, HEAD, PROPFIND")
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	destHeader := r.Header.Get("Destination")
 	if destHeader == "" {
 		http.Error(w, "Bad Request: Missing Destination header", http.StatusBadRequest)

@@ -16,6 +16,7 @@ import (
 	json "github.com/bytedance/sonic"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/arr"
@@ -260,6 +261,10 @@ func (s *Server) handleDeleteTorrent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.manager.Queue().Delete(hash, true, cleanup); err != nil {
+		if errors.Is(err, appendstore.ErrKeyNotFound) {
+			http.Error(w, "Entry not found", http.StatusNotFound)
+			return
+		}
 		s.logger.Error().Err(err).Str("hash", hash).Msg("Failed to delete entry from queue")
 		http.Error(w, "Failed to delete entry from queue", http.StatusInternalServerError)
 		return

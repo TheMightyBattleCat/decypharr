@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -239,13 +240,23 @@ func (s *Server) Start(ctx context.Context) error {
 	return err
 }
 
+// writeLogOpenError answers a log file that could not be opened: one that has
+// not been written yet is not found.
+func writeLogOpenError(w http.ResponseWriter, err error) {
+	if errors.Is(err, fs.ErrNotExist) {
+		http.Error(w, "No log file yet", http.StatusNotFound)
+		return
+	}
+	http.Error(w, "Error reading log file", http.StatusInternalServerError)
+}
+
 func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 	logFile := filepath.Join(logger.GetLogPath(), "decypharr.log")
 
 	// Open and read the file
 	file, err := os.Open(logFile)
 	if err != nil {
-		http.Error(w, "Error reading log file", http.StatusInternalServerError)
+		writeLogOpenError(w, err)
 		return
 	}
 	defer func(file *os.File) {
@@ -275,7 +286,7 @@ func (s *Server) getRcloneLogs(w http.ResponseWriter, r *http.Request) {
 	// Open and read the file
 	file, err := os.Open(logFile)
 	if err != nil {
-		http.Error(w, "Error reading log file", http.StatusInternalServerError)
+		writeLogOpenError(w, err)
 		return
 	}
 	defer func(file *os.File) {
