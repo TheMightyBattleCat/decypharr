@@ -48,8 +48,11 @@ func TestRepairBrokenHoldsTheReleasesRegrabClaim(t *testing.T) {
 				t.Fatal("setup: claim refused")
 			}
 
-			repair.repairBroken(context.Background(), &storage.RepairRun{}, brokenHealthsFor("nzb-dead"), automatic)
+			acted := repair.repairBroken(context.Background(), &storage.RepairRun{}, brokenHealthsFor("nzb-dead"), automatic)
 
+			if acted["Entry"] {
+				t.Fatal("an entry left to another re-grab was reported acted on")
+			}
 			if n := fake.count("POST /api/v3/history/failed/"); n != 0 {
 				t.Fatalf("blocklist calls %d under another re-grab's claim, want 0 (calls %v)", n, fake.calls)
 			}
@@ -68,8 +71,11 @@ func TestRepairBrokenHoldsTheReleasesRegrabClaim(t *testing.T) {
 			repair := newTestRepairForFix(t)
 			repair.manager.arr.AddOrUpdate(arr.New("radarr", srv.URL, "token", false, nil, "", ""))
 
-			repair.repairBroken(context.Background(), &storage.RepairRun{}, brokenHealthsFor("nzb-dead"), automatic)
+			acted := repair.repairBroken(context.Background(), &storage.RepairRun{}, brokenHealthsFor("nzb-dead"), automatic)
 
+			if !acted["Entry"] {
+				t.Fatal("a healed entry was not reported acted on")
+			}
 			if n := fake.count("POST /api/v3/history/failed/9"); n != 1 {
 				t.Fatalf("blocklist calls %d, want the heal to run once (calls %v)", n, fake.calls)
 			}

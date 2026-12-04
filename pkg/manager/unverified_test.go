@@ -2,10 +2,20 @@ package manager
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/puzpuzpuz/xsync/v4"
+	"github.com/sirrobot01/decypharr/pkg/arr"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
@@ -183,8 +193,58 @@ func TestListUnverified(t *testing.T) {
 	}
 }
 
-// Replace marks only tail-truncated files broken, with the keep-release
-// reason, and runs Fix on them; other unverified files stay listed.
+// markReplaceableBroken marks only the replaceable files broken, under
+// their own keep-release reason; other unverified files stay listed.
+func TestMarkReplaceableBroken(t *testing.T) {
+	for _, reason := range []string{reasonTailTruncated, reasonVolumeOrder} {
+		h := &storage.EntryHealth{EntryName: "Movie", Status: storage.HealthHealthy, FileCount: 2, UnverifiedFiles: []storage.UnverifiedFile{
+			{FileName: "Movie.mkv", InfoHash: "h1", Reason: reason, Size: 1000},
+			{FileName: "Movie.extra1.mkv", InfoHash: "h1", Reason: unverifiedNoSeekIndex, Size: 1000},
+		}}
+		markReplaceableBroken(h, time.Now())
+		if h.Status != storage.HealthBroken || h.FailureReason != reason || len(h.BrokenFiles) != 1 ||
+			h.BrokenFiles[0].FileName != "Movie.mkv" || h.BrokenFiles[0].Reason != reason || h.BrokenFiles[0].InfoHash != "h1" {
+			t.Fatalf("%s: health %+v, want the replaceable file broken", reason, h)
+		}
+		if !keepReleaseReason(h.BrokenFiles[0].Reason) {
+			t.Fatalf("%s: a replaced file would blocklist its release", reason)
+		}
+		if len(h.UnverifiedFiles) != 1 || h.UnverifiedFiles[0].Reason != unverifiedNoSeekIndex {
+			t.Fatalf("%s: unverified files %+v, want the no-seek-index file kept", reason, h.UnverifiedFiles)
+		}
+	}
+}
+
+// assertReplaceRestored fails unless name's record is back as Replace found
+// it: healthy, its unverified files as listed, nothing broken.
+func assertReplaceRestored(t *testing.T, repair *Repair, name string, reasons ...string) {
+	t.Helper()
+	h := health(t, repair, name)
+	var got []string
+	for _, uf := range h.UnverifiedFiles {
+		got = append(got, uf.Reason)
+	}
+	if h.Status != storage.HealthHealthy || len(h.BrokenFiles) != 0 || !slices.Equal(got, reasons) {
+		t.Fatalf("%s: status %q broken %+v unverified %v, want healthy with %v unverified", name, h.Status, h.BrokenFiles, got, reasons)
+	}
+}
+
+// assertRunSaysUnowned fails unless the run finished naming name as an entry
+// no Arr owns.
+func assertRunSaysUnowned(t *testing.T, repair *Repair, run *storage.RepairRun, name string) {
+	t.Helper()
+	got, err := repair.manager.storage.GetRepairRun(run.ID)
+	if err != nil || got == nil {
+		t.Fatalf("GetRepairRun: %v", err)
+	}
+	if got.Status != storage.RepairRunCompleted || !strings.Contains(got.Error, name) || !strings.Contains(got.Error, "no Arr owns") {
+		t.Fatalf("run %q error %q, want it to name %s as owned by no Arr", got.Status, got.Error, name)
+	}
+}
+
+// Replace hands only replaceable files to Fix; other unverified files stay
+// listed. With no Arr owning the file, the run acts on nothing, so the
+// record is put back as it was and the next press is not refused.
 func TestReplaceUnverified(t *testing.T) {
 	repair := newTestRepairForFix(t)
 	saveUnverified(t, repair, "h1", "Movie", reasonTailTruncated, unverifiedNoSeekIndex)
@@ -195,28 +255,18 @@ func TestReplaceUnverified(t *testing.T) {
 		t.Fatalf("ReplaceUnverified: %v", err)
 	}
 	repair.runWG.Wait()
-	if res.Eligible != 1 || !slices.Equal(res.Queued, []string{"Movie"}) || res.Remaining != 0 || res.Run == nil {
+	if res.Eligible != 1 || !slices.Equal(res.Queued, []string{"Movie"}) || res.Remaining != 0 || res.Run == nil || len(res.Deferred) != 0 {
 		t.Fatalf("result %+v, want Movie queued with a run", res)
 	}
+	assertRunSaysUnowned(t, repair, res.Run, "Movie")
+	assertReplaceRestored(t, repair, "Movie", reasonTailTruncated, unverifiedNoSeekIndex)
+	assertReplaceRestored(t, repair, "Slow", unverifiedTimeout)
 
-	h := health(t, repair, "Movie")
-	if h.Status != storage.HealthBroken || h.FailureReason != reasonTailTruncated || len(h.BrokenFiles) != 1 ||
-		h.BrokenFiles[0].FileName != "Movie.mkv" || h.BrokenFiles[0].Reason != reasonTailTruncated || h.BrokenFiles[0].InfoHash != "h1" {
-		t.Fatalf("Movie health %+v, want its truncated file broken", h)
+	res, err = repair.ReplaceUnverified(context.Background(), nil, 0)
+	if err != nil || !slices.Equal(res.Queued, []string{"Movie"}) {
+		t.Fatalf("second Replace: %+v, %v; want Movie queued again", res, err)
 	}
-	if !keepReleaseReason(h.BrokenFiles[0].Reason) {
-		t.Fatal("a replaced tail-truncated file would blocklist its release")
-	}
-	if len(h.UnverifiedFiles) != 1 || h.UnverifiedFiles[0].Reason != unverifiedNoSeekIndex {
-		t.Fatalf("Movie unverified files %+v, want the no-seek-index file kept", h.UnverifiedFiles)
-	}
-	if s := health(t, repair, "Slow"); s.Status != storage.HealthHealthy || len(s.UnverifiedFiles) != 1 {
-		t.Fatalf("a timed-out file was touched: %+v", s)
-	}
-
-	if _, err := repair.ReplaceUnverified(context.Background(), nil, 0); err == nil {
-		t.Fatal("a second Replace found something to do; only timed-out files are left")
-	}
+	repair.runWG.Wait()
 }
 
 func TestReplaceUnverifiedBatchesAndNames(t *testing.T) {
@@ -233,10 +283,12 @@ func TestReplaceUnverifiedBatchesAndNames(t *testing.T) {
 	if res.Eligible != 2 || !slices.Equal(res.Queued, []string{"B"}) || res.Remaining != 1 {
 		t.Fatalf("result %+v, want B queued and C remaining", res)
 	}
-	for name, want := range map[string]storage.HealthStatus{"A": storage.HealthHealthy, "B": storage.HealthBroken, "C": storage.HealthHealthy} {
-		if got := health(t, repair, name).Status; got != want {
-			t.Errorf("%s: status %q, want %q", name, got, want)
-		}
+	got, err := repair.manager.storage.GetRepairRun(res.Run.ID)
+	if err != nil || got == nil || got.Stats.Candidates != 1 || !strings.Contains(got.Error, "B") {
+		t.Fatalf("run %+v (%v), want B alone handed to Fix", got, err)
+	}
+	for _, name := range []string{"A", "B", "C"} {
+		assertReplaceRestored(t, repair, name, reasonTailTruncated)
 	}
 }
 
@@ -255,16 +307,9 @@ func TestReplaceUnverifiedVolumeOrder(t *testing.T) {
 	if res.Eligible != 1 || !slices.Equal(res.Queued, []string{"Kivi"}) {
 		t.Fatalf("result %+v, want Kivi queued", res)
 	}
-	h := health(t, repair, "Kivi")
-	if h.Status != storage.HealthBroken || h.FailureReason != reasonVolumeOrder || len(h.BrokenFiles) != 1 || h.BrokenFiles[0].Reason != reasonVolumeOrder {
-		t.Fatalf("Kivi health %+v, want its misordered file broken under %s", h, reasonVolumeOrder)
-	}
-	if !keepReleaseReason(h.BrokenFiles[0].Reason) {
-		t.Fatal("a replaced misordered file would blocklist its release")
-	}
-	if g := health(t, repair, "Halvard"); g.Status != storage.HealthHealthy || len(g.UnverifiedFiles) != 1 {
-		t.Fatalf("a decoded-with-errors file was touched: %+v", g)
-	}
+	assertRunSaysUnowned(t, repair, res.Run, "Kivi")
+	assertReplaceRestored(t, repair, "Kivi", reasonVolumeOrder)
+	assertReplaceRestored(t, repair, "Halvard", unverifiedDecodeErrors)
 
 	e := torrentEntry("h3", "Lamplight", "realdebrid", "realdebrid")
 	if err := repair.manager.storage.AddOrUpdate(e); err != nil {
@@ -277,6 +322,76 @@ func TestReplaceUnverifiedVolumeOrder(t *testing.T) {
 	repair.finalizeEntryRepair("Lamplight", broken, map[string]struct{}{"radarr": {}})
 	if got, err := repair.manager.storage.Get("h3"); err != nil || got == nil {
 		t.Fatalf("entry deleted after replacing a misordered file (%v)", err)
+	}
+}
+
+// A Replace whose release another handler holds leaves the playable file
+// unverified, says why and starts no run; once the claim ends, it is
+// replaced. A PAR2 pass's stored final verdict is no hold: Fix reclaims it.
+func TestReplaceUnverifiedDefersAClaimedRelease(t *testing.T) {
+	repair := newTestRepairForFix(t)
+	saveUnverified(t, repair, "h1", "Movie", reasonTailTruncated)
+	if !repair.handlers.TryAcquire("h1", handlerRegrab) {
+		t.Fatal("setup: claim refused")
+	}
+
+	res, err := repair.ReplaceUnverified(context.Background(), nil, 0)
+	if err != nil {
+		t.Fatalf("ReplaceUnverified: %v", err)
+	}
+	repair.runWG.Wait()
+	want := []ReplaceDeferred{{Name: "Movie", Reason: "being handled by a re-grab"}}
+	if len(res.Queued) != 0 || res.Run != nil || !slices.Equal(res.Deferred, want) {
+		t.Fatalf("result %+v, want Movie deferred to the re-grab and no run", res)
+	}
+	assertReplaceRestored(t, repair, "Movie", reasonTailTruncated)
+
+	// A terminal mark in memory with no stored PAR2 verdict behind it is
+	// still a hold: Fix would not take it over either.
+	repair.handlers.ReleaseRegrab("h1")
+	repair.handlers.MarkTerminal("h1")
+	res, err = repair.ReplaceUnverified(context.Background(), nil, 0)
+	if err != nil || len(res.Queued) != 0 || len(res.Deferred) != 1 {
+		t.Fatalf("terminal mark without a stored verdict: %+v, %v; want Movie deferred", res, err)
+	}
+	if err := repair.manager.storage.SavePar2RepairState(&storage.Par2RepairState{NzbID: "h1", Terminal: true}); err != nil {
+		t.Fatalf("SavePar2RepairState: %v", err)
+	}
+	res, err = repair.ReplaceUnverified(context.Background(), nil, 0)
+	if err != nil || !slices.Equal(res.Queued, []string{"Movie"}) || len(res.Deferred) != 0 || res.Run == nil {
+		t.Fatalf("after the claim ended: %+v, %v; want Movie queued", res, err)
+	}
+	repair.runWG.Wait()
+}
+
+// The run's end puts back only entries it did not act on, still as Replace
+// marked them, and still among its candidates.
+func TestRestoreUnactedReplaces(t *testing.T) {
+	repair := newTestRepairForFix(t)
+	marked := time.Now()
+	healths := xsync.NewMap[string, *storage.EntryHealth]()
+	restore := make(map[string]replaceRestore)
+	for _, name := range []string{"Acted", "Rewritten", "Superseded", "Unacted"} {
+		saveUnverified(t, repair, "h-"+name, name, reasonTailTruncated)
+		h := health(t, repair, name)
+		restore[name] = replaceRestore{orig: *h, markedAt: marked}
+		markReplaceableBroken(h, marked)
+		if name == "Rewritten" {
+			h.LastFailedAt = marked.Add(time.Minute) // a later broken verdict
+		}
+		repair.saveHealth(h)
+		if name != "Superseded" {
+			healths.Store(name, h)
+		}
+	}
+
+	repair.restoreUnactedReplaces(healths, map[string]bool{"Acted": true}, restore)
+
+	assertReplaceRestored(t, repair, "Unacted", reasonTailTruncated)
+	for _, name := range []string{"Acted", "Rewritten", "Superseded"} {
+		if h := health(t, repair, name); h.Status != storage.HealthBroken {
+			t.Errorf("%s: status %q, want it left broken", name, h.Status)
+		}
 	}
 }
 
@@ -363,5 +478,57 @@ func TestFinalizeEntryRepairKeepsTailTruncatedEntry(t *testing.T) {
 	}
 	if got := health(t, repair, "Movie"); got.LastRepairAt.IsZero() {
 		t.Fatalf("repair not stamped: %+v", got)
+	}
+}
+
+// With an Arr owning the file, the run acts on the entry: the Arr is asked to
+// delete and search, and the record is not put back to unverified.
+func TestReplaceUnverifiedOwnedEntryIsNotRestored(t *testing.T) {
+	repair := newTestRepairForFix(t)
+	saveUnverified(t, repair, "h1", "Owned.Movie.2026", reasonTailTruncated)
+	e, err := repair.manager.storage.Get("h1")
+	if err != nil || e == nil {
+		t.Fatalf("Get: %v", err)
+	}
+	libDir, mountDir := t.TempDir(), t.TempDir()
+	link := filepath.Join(libDir, e.GetFolder()+".mkv")
+	if err := os.Symlink(filepath.Join(mountDir, e.GetFolder(), "Owned.Movie.2026.mkv"), link); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var calls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/movie":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"id": 1, "title": e.Name, "movieFile": map[string]any{"id": 11, "path": link},
+			}})
+		case r.Method == http.MethodGet:
+			_, _ = w.Write([]byte("[]"))
+		default:
+			_, _ = w.Write([]byte("{}"))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	repair.manager.arr.AddOrUpdate(arr.New("radarr", srv.URL, "key", false, nil, "", ""))
+
+	res, err := repair.ReplaceUnverified(context.Background(), nil, 0)
+	if err != nil || !slices.Equal(res.Queued, []string{"Owned.Movie.2026"}) {
+		t.Fatalf("ReplaceUnverified: %+v, %v; want the entry queued", res, err)
+	}
+	repair.runWG.Wait()
+	mu.Lock()
+	deleted := slices.ContainsFunc(calls, func(c string) bool { return strings.HasPrefix(c, "DELETE ") })
+	mu.Unlock()
+	if !deleted {
+		t.Fatalf("the owned file was not deleted through its Arr (calls %v)", calls)
+	}
+	h, err := repair.manager.storage.GetEntryHealth("Owned.Movie.2026")
+	if err == nil && h != nil && h.IsUnverified() {
+		t.Fatalf("an entry the run re-grabbed was put back to unverified: %+v", h)
 	}
 }

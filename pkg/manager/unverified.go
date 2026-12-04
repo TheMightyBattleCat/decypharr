@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
@@ -229,10 +230,26 @@ type ReplaceUnverifiedResult struct {
 	Eligible int `json:"eligible"`
 	// Reordered lists the entries whose misordered files were all put back in
 	// order in place: nothing was re-grabbed for them.
-	Reordered []string           `json:"reordered,omitempty"`
-	Queued    []string           `json:"queued"`
+	Reordered []string `json:"reordered,omitempty"`
+	Queued    []string `json:"queued"`
+	// Deferred lists the entries left as they are because Replace cannot act
+	// on them now, each with why.
+	Deferred  []ReplaceDeferred  `json:"deferred,omitempty"`
 	Remaining int                `json:"remaining"`
 	Run       *storage.RepairRun `json:"run,omitempty"`
+}
+
+// ReplaceDeferred is an entry Replace left alone, and why.
+type ReplaceDeferred struct {
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
+}
+
+// replaceRestore is the record Replace found for an entry it queued, and the
+// time it marked that entry broken.
+type replaceRestore struct {
+	orig     storage.EntryHealth
+	markedAt time.Time
 }
 
 // ReplaceUnverified re-grabs up to limit unverified entries' replaceable files,
@@ -241,7 +258,10 @@ type ReplaceUnverifiedResult struct {
 // deletes and re-searches it
 // through its Arr without blocklisting the release. Files left unverified for
 // any other reason are not touched - a timed-out check says nothing about the
-// file. When FixBroken refuses (a run is active), the records are restored.
+// file. An entry whose release another handler holds is left as it is and
+// listed as deferred. When FixBroken refuses (a run is active), the records
+// are restored, and so is the record of each entry the run ends without
+// acting on (no Arr owns it, or a claim was taken meanwhile).
 func (r *Repair) ReplaceUnverified(ctx context.Context, names []string, limit int) (ReplaceUnverifiedResult, error) {
 	var res ReplaceUnverifiedResult
 	if limit <= 0 {
@@ -277,7 +297,7 @@ func (r *Repair) ReplaceUnverified(ctx context.Context, names []string, limit in
 	chosen := eligible[:min(limit, len(eligible))]
 	res.Remaining = len(eligible) - len(chosen)
 
-	originals := make([]storage.EntryHealth, 0, len(chosen))
+	originals := make(map[string]replaceRestore, len(chosen))
 	for _, h := range chosen {
 		// A misordered file whose right order is known and confirmed by its
 		// own content is fixed where it is. Only what that leaves is re-grabbed.
@@ -288,25 +308,32 @@ func (r *Repair) ReplaceUnverified(ctx context.Context, names []string, limit in
 				continue
 			}
 		}
+		// The run would defer to the handler holding the release and leave
+		// the playable file listed broken, so leave it unverified now.
+		if holder := r.replaceClaimHolder(h); holder != "" {
+			res.Deferred = append(res.Deferred, ReplaceDeferred{Name: h.EntryName, Reason: "being handled by " + holder})
+			continue
+		}
 		orig := *h
 		orig.UnverifiedFiles = slices.Clone(h.UnverifiedFiles)
 		orig.BrokenFiles = slices.Clone(h.BrokenFiles)
-		originals = append(originals, orig)
-		markReplaceableBroken(h, time.Now())
+		now := time.Now()
+		originals[h.EntryName] = replaceRestore{orig: orig, markedAt: now}
+		markReplaceableBroken(h, now)
 		r.saveHealth(h)
 		res.Queued = append(res.Queued, h.EntryName)
 	}
 
 	if len(res.Queued) == 0 {
-		r.logger.Info().Int("entries", len(res.Reordered)).Int("remaining", res.Remaining).
-			Msg("Repair: every chosen file was put back in volume order in place; nothing to re-grab")
+		r.logger.Info().Int("reordered", len(res.Reordered)).Int("deferred", len(res.Deferred)).Int("remaining", res.Remaining).
+			Msg("Repair: nothing to re-grab now; chosen files were put back in volume order in place or are being handled")
 		return res, nil
 	}
 
-	run, err := r.FixBroken(ctx, res.Queued)
+	run, err := r.fixBroken(ctx, res.Queued, originals)
 	if err != nil {
-		for i := range originals {
-			r.saveHealth(&originals[i])
+		for _, o := range originals {
+			r.saveHealth(&o.orig)
 		}
 		res.Queued = nil
 		res.Remaining = res.Eligible
@@ -316,6 +343,62 @@ func (r *Repair) ReplaceUnverified(ctx context.Context, names []string, limit in
 	r.logger.Info().Int("entries", len(res.Queued)).Int("remaining", res.Remaining).Str("run_id", run.ID).
 		Msg("Repair: replacing files assembled wrong at import, re-grabbing each release without blocklisting it")
 	return res, nil
+}
+
+// replaceClaimHolder names the handler holding the re-grab claim of a release
+// behind h's replaceable files, or "" when Fix could take each claim. A
+// terminal mark backed by a PAR2 pass's stored final verdict is no hold: the
+// heal reclaims it, as claimSweepRegrab does.
+func (r *Repair) replaceClaimHolder(h *storage.EntryHealth) string {
+	if r.handlers == nil {
+		return ""
+	}
+	for _, uf := range h.UnverifiedFiles {
+		if !isReplaceable(uf) || uf.InfoHash == "" {
+			continue
+		}
+		kind, terminal, held := r.handlers.State(uf.InfoHash)
+		if !held {
+			continue
+		}
+		if terminal && kind == handlerNone {
+			if state, err := r.manager.storage.GetPar2RepairState(uf.InfoHash); err == nil && state != nil && state.Terminal {
+				continue
+			}
+		}
+		switch kind {
+		case handlerRegrab:
+			return "a re-grab"
+		case handlerPar2Queued, handlerPar2Running:
+			return "a PAR2 repair"
+		default:
+			return "another repair"
+		}
+	}
+	return ""
+}
+
+// restoreUnactedReplaces puts back the record Replace found for each entry in
+// restore that the run did not act on, unless something else rewrote the
+// record since Replace marked it. Entries the run dropped from healths (the
+// Arr already replaced the file) keep what that wrote.
+func (r *Repair) restoreUnactedReplaces(healths *xsync.Map[string, *storage.EntryHealth], acted map[string]bool, restore map[string]replaceRestore) {
+	for name, o := range restore {
+		if acted[name] {
+			continue
+		}
+		if _, ok := healths.Load(name); !ok {
+			continue
+		}
+		cur, err := r.manager.storage.GetEntryHealth(name)
+		if err != nil || cur == nil || cur.Status != storage.HealthBroken || !cur.LastFailedAt.Equal(o.markedAt) {
+			continue
+		}
+		orig := o.orig
+		r.saveHealth(&orig)
+		r.logger.Info().Str("entry", name).
+			Msg("Replace: nothing was re-grabbed for this entry; it stays listed unverified")
+	}
 }
 
 // markReplaceableBroken turns h's replaceable files into broken files with

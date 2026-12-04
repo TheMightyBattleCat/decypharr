@@ -1284,11 +1284,14 @@ class RepairManager {
             const data = text ? JSON.parse(text) : {};
             const queued = data.queued?.length ?? 0;
             const reordered = data.reordered?.length ?? 0;
+            const deferred = data.deferred ?? [];
             const plural = (n) => `${n} entr${n === 1 ? 'y' : 'ies'}`;
             const parts = [];
             if (reordered) parts.push(`Put the volumes of ${plural(reordered)} back in order in place, nothing re-grabbed`);
-            if (queued || !reordered) parts.push(`Replacing ${plural(queued)}: deleting and re-searching through their Arr, releases kept`);
-            this.toast(parts.join('. '), 'success');
+            if (queued || (!reordered && !deferred.length)) parts.push(`Replacing ${plural(queued)}: deleting and re-searching through their Arr, releases kept`);
+            // Left unverified: Replace cannot act on these now.
+            if (deferred.length) parts.push(`Not replaced now: ${deferred.map((d) => `${d.name} (${d.reason})`).join(', ')}`);
+            this.toast(parts.join('. '), deferred.length ? 'warning' : 'success');
             await Promise.all([this.loadStatus(), this.loadHistory(), this.loadUnverified()]);
         } catch (e) {
             this.toast(`Replace failed: ${e.message}`, 'error');

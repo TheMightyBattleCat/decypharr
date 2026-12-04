@@ -1403,8 +1403,11 @@ func firstProtocol(results []fileResult) config.Protocol {
 // only the automatic caller is subject to r.regrabGuard, via
 // healBrokenEntryGuarded, matching repairPlaybackFileNow's own auto/manual
 // split. A manual Fix always proceeds and is never blocked by a guard trip.
-func (r *Repair) repairBroken(ctx context.Context, run *storage.RepairRun, healths *xsync.Map[string, *storage.EntryHealth], automatic bool) {
+// It returns the entries it handed to a heal with an Arr file to act on;
+// ReplaceUnverified puts the others back as they were.
+func (r *Repair) repairBroken(ctx context.Context, run *storage.RepairRun, healths *xsync.Map[string, *storage.EntryHealth], automatic bool) map[string]bool {
 	var statsMu sync.Mutex
+	acted := make(map[string]bool)
 	healths.Range(func(name string, h *storage.EntryHealth) bool {
 		if ctx != nil && ctx.Err() != nil {
 			return false
@@ -1424,6 +1427,9 @@ func (r *Repair) repairBroken(ctx context.Context, run *storage.RepairRun, healt
 				Msg("Repair: broken entry already being handled; deferring to it")
 			return true
 		}
+		if slices.ContainsFunc(h.BrokenFiles, hasArrFile) {
+			acted[name] = true
+		}
 		if automatic {
 			r.healBrokenEntryGuarded(ctx, run, &statsMu, name, h, false)
 		} else {
@@ -1436,6 +1442,7 @@ func (r *Repair) repairBroken(ctx context.Context, run *storage.RepairRun, healt
 		}
 		return true
 	})
+	return acted
 }
 
 // healWouldInterruptStream reports whether healing h now would pull a file
@@ -2404,6 +2411,14 @@ func isAlreadyClearedFileError(err error) bool {
 // entries and the user wants to act on them without paying for another
 // probe pass.
 func (r *Repair) FixBroken(ctx context.Context, names []string) (*storage.RepairRun, error) {
+	return r.fixBroken(ctx, names, nil)
+}
+
+// fixBroken is FixBroken. restore holds, by entry name, the record to put
+// back for each entry the run ends without acting on (another handler held
+// its claim, no Arr owns it, or the run stopped first), so an entry Replace
+// marked broken for this run is not left broken when nothing was done.
+func (r *Repair) fixBroken(ctx context.Context, names []string, restore map[string]replaceRestore) (*storage.RepairRun, error) {
 	if ctx == nil {
 		ctx = r.parentCtx
 	}
@@ -2466,7 +2481,8 @@ func (r *Repair) FixBroken(ctx context.Context, names []string) (*storage.Repair
 		r.filterSupersededHealths(runCtx, healths)
 		run.Stats.Cleared += before - healths.Size()
 		unowned := r.unownedBrokenHealths(healths)
-		r.repairBroken(runCtx, run, healths, false)
+		acted := r.repairBroken(runCtx, run, healths, false)
+		r.restoreUnactedReplaces(healths, acted, restore)
 		if runCtx.Err() != nil {
 			r.finalizeRun(run, storage.RepairRunCancelled, "", "context cancelled during repair")
 			return
