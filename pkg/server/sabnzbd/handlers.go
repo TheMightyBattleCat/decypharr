@@ -63,7 +63,7 @@ func (s *SABnzbd) handleQueue(w http.ResponseWriter, r *http.Request) {
 	name = strings.ToLower(strings.TrimSpace(name))
 	switch name {
 	case "delete":
-		s.handleDelete(w, r, false)
+		s.handleDelete(w, r)
 	case "pause":
 		s.handleQueuePause(w, r)
 	case "resume":
@@ -77,12 +77,13 @@ func (s *SABnzbd) handleQueueResume(w http.ResponseWriter, r *http.Request) {
 	utils.JSONResponse(w, response, http.StatusOK)
 }
 
-// handleDelete handles delete operations. With goneIsDeleted an entry that no
-// longer exists counts as deleted, as SABnzbd's history delete does: the Arr
-// retries a failed removal on every refresh, so answering 500 for an entry
-// that is already gone loops forever.
-func (s *SABnzbd) handleDelete(w http.ResponseWriter, r *http.Request, goneIsDeleted bool) {
+// handleDelete handles the queue and history delete operations. As in
+// SABnzbd, files are removed only with del_files=1. An entry that no longer
+// exists counts as deleted: the Arr retries a failed removal on every
+// refresh, so answering 500 for an entry that is already gone loops forever.
+func (s *SABnzbd) handleDelete(w http.ResponseWriter, r *http.Request) {
 	nzoIDs := r.FormValue("value")
+	deleteFiles := r.FormValue("del_files") == "1"
 	cat := getCategory(r.Context())
 	if nzoIDs == "" {
 		s.writeError(w, "No NZB IDs provided", http.StatusBadRequest)
@@ -93,8 +94,12 @@ func (s *SABnzbd) handleDelete(w http.ResponseWriter, r *http.Request, goneIsDel
 	var errors []string
 
 	if nzoIDs == "failed" {
-		// Delete all failed entries
-		if err := s.manager.Queue().DeleteWhere(cat, config.ProtocolNZB, storage.EntryStateError, nil, nil); err != nil {
+		// An empty category would match every category's failed rows.
+		if cat == "" {
+			s.writeError(w, "A category is required to delete failed NZBs", http.StatusBadRequest)
+			return
+		}
+		if err := s.deleteFailed(cat, deleteFiles); err != nil {
 			s.logger.Error().
 				Err(err).
 				Msg("Failed to delete all failed NZBs")
@@ -115,11 +120,8 @@ func (s *SABnzbd) handleDelete(w http.ResponseWriter, r *http.Request, goneIsDel
 		}
 
 		// Use atomic delete operation
-		err := s.manager.Queue().Delete(nzoID, true, nil)
-		if err != nil && goneIsDeleted && stderrors.Is(err, appendstore.ErrKeyNotFound) {
-			err = nil
-		}
-		if err != nil {
+		err := s.manager.Queue().Delete(nzoID, deleteFiles, nil)
+		if err != nil && !stderrors.Is(err, appendstore.ErrKeyNotFound) {
 			errors = append(errors, fmt.Sprintf("Failed to delete %s: %v", nzoID, err))
 		} else {
 			successCount++
@@ -147,6 +149,22 @@ func (s *SABnzbd) handleDelete(w http.ResponseWriter, r *http.Request, goneIsDel
 		Error:  strings.Join(errors, "; "),
 	}
 	utils.JSONResponse(w, response, http.StatusOK)
+}
+
+// deleteFailed removes the failed NZB rows of one category.
+func (s *SABnzbd) deleteFailed(category string, deleteFiles bool) error {
+	queue := s.manager.Queue()
+	if deleteFiles {
+		return queue.DeleteWhere(category, config.ProtocolNZB, storage.EntryStateError, nil, nil)
+	}
+	// DeleteWhere always removes files, so rows that keep theirs go one by one.
+	for _, e := range queue.ListFilter(category, config.ProtocolNZB, storage.EntryStateError, nil, "", false) {
+		// A season row is already gone when its pack went first.
+		if err := queue.Delete(e.InfoHash, false, nil); err != nil && !stderrors.Is(err, appendstore.ErrKeyNotFound) {
+			return err
+		}
+	}
+	return nil
 }
 
 // handlePause handles pause operations
@@ -235,7 +253,7 @@ func (s *SABnzbd) handleHistory(w http.ResponseWriter, r *http.Request) {
 	name = strings.ToLower(strings.TrimSpace(name))
 	switch name {
 	case "delete":
-		s.handleDelete(w, r, true)
+		s.handleDelete(w, r)
 	default:
 		s.writeError(w, "Unknown history action", http.StatusBadRequest)
 	}
