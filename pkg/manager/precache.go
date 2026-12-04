@@ -1100,12 +1100,13 @@ type PurgeFailure struct {
 // still short of 1.0 (see EpisodeReadiness.CacheCoverage), groups them by
 // the (infoHash, entryName) cache directory they actually live in, and, when
 // execute is true, removes each directory once via
-// Repair.RemoveEntryCacheDir - the same path the stale-NZB sweep already
+// Repair.PurgeEntryCacheDir - the same path the stale-NZB sweep already
 // uses, so it keeps that path's safeguards (won't touch a directory another
-// healthy entry still shares, won't leave the configured cache root). A
-// directory with any file a burst is actively writing into (see
-// InflightHas) is always skipped, dry-run or not, so this is safe to call
-// while precache/read-ahead is running.
+// healthy entry still shares, won't leave the configured cache root), and
+// it evicts the directory's idle DFS cache items first. A directory with
+// any file a burst is actively writing into (see InflightHas) or any file
+// open in the DFS cache is always skipped, dry-run or not, so this is safe
+// to call while precache/read-ahead is running.
 //
 // execute=false previews what would be deleted without touching disk -
 // freedBytes is then the candidates' last-known CachedBytes rather than what
@@ -1148,9 +1149,12 @@ func (p *Precache) PurgeIncomplete(execute bool) (deleted, skippedInflight []str
 	}
 	p.readinessMu.Unlock()
 
+	use, _ := p.manager.MountManager().(dfsEntryCacheUse)
 	for _, gKey := range order {
 		g := groups[gKey]
-		if g.inflightAny {
+		// A file open in the DFS cache can't be evicted, so its directory
+		// is not removed: preview and execute both list it here.
+		if g.inflightAny || (use != nil && use.EntryCacheInUse(g.entryName)) {
 			skippedInflight = append(skippedInflight, g.entryName)
 			continue
 		}
@@ -1163,7 +1167,7 @@ func (p *Precache) PurgeIncomplete(execute bool) (deleted, skippedInflight []str
 			failed = append(failed, PurgeFailure{Name: g.entryName, Reason: "repair service unavailable"})
 			continue
 		}
-		freed, ok := p.manager.repair.RemoveEntryCacheDir(g.entryName, g.infoHash)
+		freed, ok := p.manager.repair.PurgeEntryCacheDir(g.entryName, g.infoHash)
 		if !ok {
 			failed = append(failed, PurgeFailure{Name: g.entryName, Reason: "could not be removed (shared with another entry, in use, or already gone)"})
 			continue

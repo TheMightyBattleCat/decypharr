@@ -688,6 +688,14 @@ func (r *Repair) peekStaleNZBCacheBytesLogged(entryName string) int64 {
 // there" case alike - this must never be treated as a failure; not removing
 // a directory is always safe, removing the wrong one is not.
 func (r *Repair) removeStaleNZBCacheDir(entryName, excludeInfoHash string) (int64, bool) {
+	return r.removeEntryCacheDir(entryName, excludeInfoHash, false)
+}
+
+// removeEntryCacheDir is removeStaleNZBCacheDir with one option: evictLive
+// first closes and evicts every idle cache item under the directory (see
+// evictEntryCacheItems), so no live item keeps serving from, and later
+// rewrites, the files the removal unlinks.
+func (r *Repair) removeEntryCacheDir(entryName, excludeInfoHash string, evictLive bool) (int64, bool) {
 	if item, err := r.manager.GetEntryItem(entryName); err == nil && item != nil {
 		for _, f := range item.Files {
 			if f == nil || f.Deleted {
@@ -716,6 +724,10 @@ func (r *Repair) removeStaleNZBCacheDir(entryName, excludeInfoHash string) (int6
 	if err != nil {
 		return 0, false
 	}
+	if evictLive && !r.evictEntryCacheItems(entryName, path) {
+		r.logger.Debug().Str("entry", entryName).Msg("StaleNZB: cache dir has a file that could not be evicted; leaving it")
+		return 0, false
+	}
 	if err := os.RemoveAll(path); err != nil {
 		r.logger.Warn().Err(err).Str("path", path).Msg("StaleNZB: failed to remove cache dir")
 		return 0, false
@@ -738,6 +750,50 @@ type dfsEntryCacheUse interface {
 // whether anything was removed.
 func (r *Repair) RemoveEntryCacheDir(entryName, infoHash string) (int64, bool) {
 	return r.removeStaleNZBCacheDir(entryName, infoHash)
+}
+
+// PurgeEntryCacheDir is RemoveEntryCacheDir for a directory whose files may
+// still have idle cache items: the DFS keeps an item for a while after its
+// last use, and one left live would keep serving from the removed data file
+// and write the folder and sidecar back on its next flush, so the space is
+// not freed until it closes. Each item is evicted before the removal; if
+// one cannot be (a file was opened meanwhile), nothing more is removed.
+func (r *Repair) PurgeEntryCacheDir(entryName, infoHash string) (int64, bool) {
+	return r.removeEntryCacheDir(entryName, infoHash, true)
+}
+
+// evictEntryCacheItems evicts the cache item of every data file under dir
+// (the cache directory of entryName). False if any file could not be
+// evicted. Without a DFS mount that evicts, there are no items: true.
+func (r *Repair) evictEntryCacheItems(entryName, dir string) bool {
+	ev, _ := r.manager.MountManager().(dfsCacheFileEvictor)
+	if ev == nil {
+		return true
+	}
+	var names []string
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || strings.HasSuffix(p, ".json") {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		names = append(names, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		return false
+	}
+	for _, name := range names {
+		if _, ok := ev.EvictCachedFile(entryName, name); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // RemoveEntryCache frees the DFS cache of an entry being deleted or
