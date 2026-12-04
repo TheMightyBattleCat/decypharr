@@ -71,6 +71,32 @@ func TestWithPasswordMeta(t *testing.T) {
 	}
 }
 
+// A spliced password is read back in the document's declared encoding, so it
+// must not depend on that encoding.
+func TestMovePasswordIntoNZBDeclaredEncoding(t *testing.T) {
+	const body = `<nzb><file><segments><segment>0</segment></segments></file></nzb>`
+	for _, test := range []struct{ name, prolog, password string }{
+		{"iso-8859-1, outside its range", `<?xml encoding="iso88591"?>`, "팴"},
+		{"iso-8859-1, inside its range", `<?xml version="1.0" encoding="ISO-8859-1"?>`, "pé&<ss"},
+		{"utf-8", `<?xml version="1.0" encoding="UTF-8"?>`, "팴"},
+		{"no declaration", "", "pé😀"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, out := MovePasswordIntoNZB("{{"+test.password+"}}", []byte(test.prolog+body))
+			_, _, _, passwords, err := parseNZBWithPasswords(strings.NewReader(string(out)))
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if !reflect.DeepEqual(passwords, []string{test.password}) {
+				t.Fatalf("passwords = %q, want %q\n%s", passwords, test.password, out)
+			}
+			if again := WithPasswordMeta(out, test.password); string(again) != string(out) {
+				t.Fatalf("a password already listed was added again:\n%s", again)
+			}
+		})
+	}
+}
+
 func TestMovePasswordIntoNZB(t *testing.T) {
 	doc := []byte(`<nzb>` + passwordTestFiles)
 	name, out := MovePasswordIntoNZB("Show.S01{{from name}}.nzb", doc, "from field")

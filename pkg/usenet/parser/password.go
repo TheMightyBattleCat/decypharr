@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/net/html/charset"
 )
@@ -66,9 +68,7 @@ func WithPasswordMeta(content []byte, password string) []byte {
 			return content
 		}
 	}
-	var escaped bytes.Buffer
-	_ = xml.EscapeText(&escaped, []byte(password))
-	meta := `<meta type="password">` + escaped.String() + `</meta>`
+	meta := `<meta type="password">` + escapePassword(password) + `</meta>`
 
 	// Only the document's start is searched: a subject can quote "<head>".
 	limit := min(len(content), 64<<10)
@@ -96,6 +96,23 @@ func WithPasswordMeta(content []byte, password string) []byte {
 		return splice(loc[1], "<head>"+meta+"</head>", 0)
 	}
 	return content
+}
+
+// escapePassword returns password as XML character data holding ASCII only:
+// every other rune is a numeric character reference, so it reads back the
+// same whatever encoding the document it is spliced into declares.
+func escapePassword(password string) string {
+	var escaped bytes.Buffer
+	_ = xml.EscapeText(&escaped, []byte(password))
+	var out strings.Builder
+	for _, r := range escaped.String() {
+		if r < utf8.RuneSelf {
+			out.WriteRune(r)
+		} else {
+			fmt.Fprintf(&out, "&#x%X;", r)
+		}
+	}
+	return out.String()
 }
 
 // headPasswords returns the password metas in an NZB's head, stopping at
