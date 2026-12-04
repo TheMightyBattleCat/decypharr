@@ -1,6 +1,10 @@
 package config
 
-import "slices"
+import (
+	"slices"
+
+	json "github.com/bytedance/sonic"
+)
 
 // NotificationEvent defines the type of notification event
 type NotificationEvent string
@@ -80,6 +84,25 @@ type Notifications struct {
 	// Events is a list of enabled notification events
 	// If empty, all events are enabled
 	Events []NotificationEvent `json:"events,omitempty"`
+}
+
+func (n Notifications) hasURL() bool {
+	return n.WebhookURL != "" || n.CallbackURL != ""
+}
+
+// MarshalJSON writes "enabled": false when a URL is set, as a missing key
+// there loads as enabled. With no URL, false is left out, so a URL added to
+// the file by hand later still turns notifications on.
+func (n Notifications) MarshalJSON() ([]byte, error) {
+	type plain Notifications
+	out := struct {
+		Enabled *bool `json:"enabled,omitempty"`
+		plain
+	}{plain: plain(n)}
+	if n.Enabled || n.hasURL() {
+		out.Enabled = &n.Enabled
+	}
+	return json.Marshal(out)
 }
 
 // IsEventEnabled checks if a specific event is enabled for notifications

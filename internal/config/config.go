@@ -670,6 +670,7 @@ func (c *Config) loadConfig() error {
 	if _, _, err := loadAuthFile(c.AuthFile()); err != nil {
 		return err
 	}
+	c.enableUnmarkedNotifications(data)
 	hadSessionSecret := c.SessionSecret != ""
 	hadStrmSecret := c.Strm.Secret != ""
 
@@ -889,9 +890,21 @@ func (c *Config) migrateNotifications() {
 		c.Notifications.CallbackURL = c.CallbackURL
 		c.Notifications.Enabled = true
 	}
+}
 
-	// Auto-enable notifications if any URL is configured
-	if c.Notifications.WebhookURL != "" || c.Notifications.CallbackURL != "" {
+// enableUnmarkedNotifications turns notifications on for a config.json that
+// has a notification URL and no "enabled" key. A file with the key keeps what
+// it says, so notifications can be switched off with the URLs left in place.
+func (c *Config) enableUnmarkedNotifications(data []byte) {
+	var file struct {
+		Notifications struct {
+			Enabled *bool `json:"enabled"`
+		} `json:"notifications"`
+	}
+	if json.Unmarshal(data, &file) != nil || file.Notifications.Enabled != nil {
+		return
+	}
+	if c.Notifications.hasURL() {
 		c.Notifications.Enabled = true
 	}
 }
