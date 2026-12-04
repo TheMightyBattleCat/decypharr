@@ -667,10 +667,16 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 		// actually fails. When it does fail, pendingErr lets the retry closure
 		// process that first error as attempt 1 so retry counts and failover
 		// behavior stay identical to the original path.
-		pendingErr := c.safeExecute(currentConn, fn)
+		pendingErr := c.executeOnConn(ctx, currentConn, fn)
 		if pendingErr == nil {
 			c.returnOrReleaseConn(currentConn, currentProvider)
 			return currentProvider.Host, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(pendingErr, ctxErr) {
+			// The caller gave up: no answer from the provider, so it is
+			// neither excluded nor charged.
+			c.release(currentConn)
+			return "", withOutcomes(ctxErr, outcomes)
 		}
 		err = retry.Do(
 			func() error {
@@ -678,10 +684,19 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 				if execErr != nil {
 					pendingErr = nil
 				} else {
-					execErr = c.safeExecute(currentConn, fn)
+					execErr = c.executeOnConn(ctx, currentConn, fn)
 				}
 				if execErr == nil {
 					return nil
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(execErr, ctxErr) {
+					// The caller gave up mid-call: not the provider's
+					// failure. Recorded (a deadline reads as a timeout
+					// there, which the reader avoids on its next try),
+					// but neither excluded nor charged. The connection
+					// is closed, so it is released below, not pooled.
+					note(currentProvider, execErr)
+					return retry.Unrecoverable(execErr)
 				}
 
 				errProvider = currentProvider
@@ -1003,8 +1018,8 @@ func (c *Client) CanServe(ctx context.Context) (bool, string) {
 // operations (e.g. the parser's PAR2 source-size probe) where eating a
 // multi-provider retry ladder on a dead article costs far more than the
 // operation is worth, and a documented fallback estimate covers the loss.
-// Callers should wrap ctx with a short deadline; this only bounds connection
-// acquisition, not the operation itself.
+// Callers should wrap ctx with a short deadline: it bounds both connection
+// acquisition and the operation (the connection is closed when ctx ends).
 func (c *Client) ExecuteOnce(ctx context.Context, fn func(conn *Connection) error) error {
 	if c.closed.Load() {
 		return errClientClosed
@@ -1013,10 +1028,14 @@ func (c *Client) ExecuteOnce(ctx context.Context, fn func(conn *Connection) erro
 	if err != nil {
 		return err
 	}
-	execErr := c.safeExecute(conn, fn)
+	execErr := c.executeOnConn(ctx, conn, fn)
 	if execErr == nil {
 		c.returnOrReleaseConn(conn, provider)
 		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(execErr, ctxErr) {
+		c.release(conn)
+		return execErr
 	}
 
 	// Pool the connection again only after a clean single-line status
@@ -1086,6 +1105,29 @@ func (c *Client) safeExecute(conn *Connection, fn func(conn *Connection) error) 
 		}
 	}()
 	return fn(conn)
+}
+
+// executeOnConn runs fn on conn and closes conn if ctx ends first, so a
+// caller that gives up is not held until the read deadline
+// (StreamBodyTimeout, 60 s) by a stalled reply when fn does not watch ctx
+// itself. An error fn returns after that is reported as ctx.Err(): the
+// caller gave up, the provider did not fail. A closed conn is released by
+// returnOrReleaseConn, never pooled.
+func (c *Client) executeOnConn(ctx context.Context, conn *Connection, fn func(conn *Connection) error) error {
+	if ctx.Done() == nil {
+		return c.safeExecute(conn, fn)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	err := c.safeExecute(conn, fn)
+	if !stop() {
+		// The close may still be running: finish it here, so the
+		// connection reads as closed before anyone decides to pool it.
+		_ = conn.Close()
+		if err != nil {
+			return ctx.Err()
+		}
+	}
+	return err
 }
 
 // getAnyAvailableConnection gets a connection from ANY provider that isn't excluded.
