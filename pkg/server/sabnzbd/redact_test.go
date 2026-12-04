@@ -12,6 +12,9 @@ import (
 )
 
 func TestAddNZBURLLogAndErrorHaveNoKey(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
