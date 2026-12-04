@@ -635,7 +635,35 @@ func (c *Config) TorrentsFile() string {
 	return filepath.Join(GetMainPath(), "torrents.json")
 }
 
+// fileModeLog reports what tightenFileMode did. The logger package imports
+// this one, so it prints like the other messages from loading.
+var fileModeLog = func(level, msg string) {
+	fmt.Printf("%s: %s\n", level, msg)
+}
+
+// tightenFileMode makes path owner-only if its group or others have any
+// access: a file written by an older version stays 644 until rewritten. A
+// failure is reported and does not stop the start.
+func tightenFileMode(path string) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 == 0 {
+		return
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		fileModeLog("WARN", fmt.Sprintf("%s is readable by other users (mode %o) and could not be made owner-only: %v", path, info.Mode().Perm(), err))
+		return
+	}
+	fileModeLog("INFO", fmt.Sprintf("made %s owner-only (mode was %o, now 600)", path, info.Mode().Perm()))
+}
+
 func (c *Config) loadConfig() error {
+	// Both hold secrets.
+	tightenFileMode(c.JsonFile())
+	tightenFileMode(c.AuthFile())
+
 	// Load the config file
 	// Read the JSON config file directly
 	configFile := c.JsonFile()
