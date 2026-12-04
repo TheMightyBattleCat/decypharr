@@ -182,8 +182,12 @@ type EntryMetaInfo struct {
 
 // ForEachMeta iterates over entry metadata without reading full entries from disk.
 // This is O(n) in-memory only - no disk reads, no protobuf deserialization.
+// The store's own records (keys starting "__") are not entries and are skipped.
 func (s *Storage) ForEachMeta(fn func(*EntryMetaInfo) error) error {
 	return s.entries.ForEachMetadata(func(key string, meta *appendstore.Metadata) error {
+		if strings.HasPrefix(key, "__") {
+			return nil
+		}
 		return fn(&EntryMetaInfo{
 			InfoHash: key,
 			Name:     meta.Attribute(attributeName),

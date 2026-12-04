@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -29,6 +30,9 @@ type FS struct {
 
 	// Handle management
 	handles *HandleManager
+
+	// Names readdir has already reported leaving out
+	unlisted sync.Map
 }
 
 // NewFS creates a new cgofuse filesystem
@@ -121,7 +125,7 @@ func (f *FS) Readdir(path string, fill func(name string, stat *fuse.Stat_t, ofst
 		// Root directory - list all torrents/entries
 		entries := f.vfs.GetManager().GetEntries()
 		for _, entry := range entries {
-			fill(entry.Name(), f.entryStat(&entry), 0)
+			f.fillChild(fill, path, &entry)
 		}
 		return 0
 	}
@@ -142,7 +146,7 @@ func (f *FS) Readdir(path string, fill func(name string, stat *fuse.Stat_t, ofst
 			_, children = f.vfs.GetManager().GetTorrentChildren(groupOrTorrent)
 		}
 		for _, child := range children {
-			fill(child.Name(), f.entryStat(&child), 0)
+			f.fillChild(fill, path, &child)
 		}
 		return 0
 	}
@@ -154,10 +158,24 @@ func (f *FS) Readdir(path string, fill func(name string, stat *fuse.Stat_t, ofst
 	// get the torrent's children (files)
 	_, children := f.vfs.GetManager().GetTorrentChildren(torrentName)
 	for _, child := range children {
-		fill(child.Name(), f.entryStat(&child), 0)
+		f.fillChild(fill, path, &child)
 	}
 
 	return 0
+}
+
+// fillChild hands one child of dir to readdir, unless its name is one FUSE
+// cannot list: empty, ".", "..", holding "/" or over 255 bytes.
+func (f *FS) fillChild(fill func(name string, stat *fuse.Stat_t, ofst int64) bool, dir string, info *manager.FileInfo) {
+	name := info.Name()
+	if name == "" || name == "." || name == ".." || len(name) > 255 || strings.Contains(name, "/") {
+		if _, logged := f.unlisted.LoadOrStore(dir+"\x00"+name, struct{}{}); !logged {
+			f.logger.Error().Str("dir", dir).Str("name", name).
+				Msg("Name left out of directory listing: FUSE cannot list it")
+		}
+		return
+	}
+	fill(name, f.entryStat(info), 0)
 }
 
 // entryStat creates a fuse.Stat_t for a FileInfo entry

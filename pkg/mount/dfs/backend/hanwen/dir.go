@@ -5,6 +5,7 @@ package hanwen
 import (
 	"context"
 	"path"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -263,6 +264,12 @@ func (d *Dir) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 
 	fuseEntries := make([]fuse.DirEntry, 0, len(entries))
 	for _, info := range entries {
+		if !listableName(info.Name()) {
+			d.rlLogger.ErrorOnce("unlistable:"+d.childPath(info.Name())).
+				Str("dir", d.virtualPath).Str("name", info.Name()).
+				Msg("Name left out of directory listing: FUSE cannot list it")
+			continue
+		}
 		mode := uint32(fuse.S_IFREG | 0644)
 		if info.IsDir() {
 			mode = fuse.S_IFDIR | 0755
@@ -275,6 +282,13 @@ func (d *Dir) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 	}
 
 	return fs.NewListDirStream(fuseEntries), 0
+}
+
+// listableName reports whether name may be returned by readdir. The kernel
+// fails the whole listing at an empty name, one holding "/" or one over 255
+// bytes, and "." and ".." are not children.
+func listableName(name string) bool {
+	return name != "" && name != "." && name != ".." && len(name) <= 255 && !strings.Contains(name, "/")
 }
 
 // listChildren returns the children of this directory
