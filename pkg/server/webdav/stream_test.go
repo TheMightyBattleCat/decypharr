@@ -163,3 +163,26 @@ func TestStreamUnknownIdentity(t *testing.T) {
 		t.Errorf("unknown infohash status = %d, want 404", resp.StatusCode)
 	}
 }
+
+// A Range that starts past the end of the file (a player whose cached size
+// is larger than the file now served) gets 416 with the real size, not a
+// 206 for byte 0.
+func TestStreamRangePastEndIs416(t *testing.T) {
+	srv, entry := newStreamServer(t)
+
+	for _, h := range []string{"bytes=1234-", "bytes=5000-6000", "bytes=-0"} {
+		req, _ := http.NewRequest(http.MethodGet, streamURL(srv, entry, ""), nil)
+		req.Header.Set("Range", h)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+			t.Errorf("Range %q: status %d, want 416", h, resp.StatusCode)
+		}
+		if got := resp.Header.Get("Content-Range"); got != "bytes */1234" {
+			t.Errorf("Range %q: Content-Range %q, want %q", h, got, "bytes */1234")
+		}
+	}
+}

@@ -49,31 +49,39 @@ type entryItem struct {
 
 type httpRange struct{ start, end int64 }
 
-func parseRange(s string, size int64) ([]httpRange, error) {
+// parseRange reads a Range header for a file of size bytes. It returns the
+// satisfiable ranges and the number of well-formed range specs: a spec past
+// the end counts in specs but is not in ranges. The unit is compared without
+// case and may have spaces round it. Any spec that is not digits-dash-digits
+// (a sign, a reversed range, garbage) makes the whole header invalid.
+func parseRange(s string, size int64) (ranges []httpRange, specs int, err error) {
 	if s == "" {
-		return nil, nil
+		return nil, 0, nil
 	}
-	const b = "bytes="
-	if !strings.HasPrefix(s, b) {
-		return nil, fmt.Errorf("invalid range")
+	unit, set, ok := strings.Cut(s, "=")
+	if !ok || !strings.EqualFold(strings.TrimSpace(unit), "bytes") {
+		return nil, 0, fmt.Errorf("invalid range")
 	}
 
-	var ranges []httpRange
-	for ra := range strings.SplitSeq(s[len(b):], ",") {
+	for ra := range strings.SplitSeq(set, ",") {
 		ra = strings.TrimSpace(ra)
 		if ra == "" {
 			continue
 		}
 		before, after, ok := strings.Cut(ra, "-")
 		if !ok {
-			return nil, fmt.Errorf("invalid range")
+			return nil, 0, fmt.Errorf("invalid range")
 		}
 		start, end := strings.TrimSpace(before), strings.TrimSpace(after)
 		var r httpRange
 		if start == "" {
-			i, err := strconv.ParseInt(end, 10, 64)
-			if err != nil {
-				return nil, fmt.Errorf("invalid range")
+			i, ok := parseRangeInt(end)
+			if !ok {
+				return nil, 0, fmt.Errorf("invalid range")
+			}
+			specs++
+			if i == 0 {
+				continue // a zero-length suffix: unsatisfiable
 			}
 			if i > size {
 				i = size
@@ -81,30 +89,40 @@ func parseRange(s string, size int64) ([]httpRange, error) {
 			r.start = size - i
 			r.end = size - 1
 		} else {
-			i, err := strconv.ParseInt(start, 10, 64)
-			if err != nil || i < 0 {
-				return nil, fmt.Errorf("invalid range")
+			i, ok := parseRangeInt(start)
+			if !ok {
+				return nil, 0, fmt.Errorf("invalid range")
 			}
 			r.start = i
 			if end == "" {
 				r.end = size - 1
 			} else {
-				i, err := strconv.ParseInt(end, 10, 64)
-				if err != nil || r.start > i {
-					return nil, fmt.Errorf("invalid range")
+				i, ok := parseRangeInt(end)
+				if !ok || r.start > i {
+					return nil, 0, fmt.Errorf("invalid range")
 				}
 				if i >= size {
 					i = size - 1
 				}
 				r.end = i
 			}
+			specs++
 		}
 		if r.start > size-1 {
 			continue
 		}
 		ranges = append(ranges, r)
 	}
-	return ranges, nil
+	return ranges, specs, nil
+}
+
+// parseRangeInt reads a range position: digits only, no sign.
+func parseRangeInt(s string) (int64, bool) {
+	if s == "" || strings.TrimLeft(s, "0123456789") != "" {
+		return 0, false
+	}
+	i, err := strconv.ParseInt(s, 10, 64)
+	return i, err == nil
 }
 
 // xmlEscape escapes the XML specials and drops the runes XML 1.0 does not
