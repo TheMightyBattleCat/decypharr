@@ -145,6 +145,25 @@ func TestDeleteWhereKeepsASameNameRegrabsLinks(t *testing.T) {
 	}
 }
 
+// Two completed grabs of one name, both with a stored entry, removed in one
+// delete: neither's stored entry keeps the folder for the other.
+func TestDeleteWhereOfBothStoredGrabsRemovesTheFolder(t *testing.T) {
+	f := newRegrabFixture(t, completed)
+	completed(f.first)
+	if err := f.q.Update(f.first); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if err := f.strg.AddOrUpdate(f.first); err != nil {
+		t.Fatalf("AddOrUpdate: %v", err)
+	}
+	if err := f.q.DeleteWhere("radarr", config.ProtocolAll, "", nil, nil); err != nil {
+		t.Fatalf("DeleteWhere: %v", err)
+	}
+	if _, err := os.Stat(f.dir); !os.IsNotExist(err) {
+		t.Fatalf("deleting both grabs left their folder (err %v)", err)
+	}
+}
+
 // A rejected import while another grab of the name is importing into the
 // same folder takes out only its own links.
 func TestRejectedImportKeepsASameNameGrabsLinks(t *testing.T) {

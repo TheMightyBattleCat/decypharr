@@ -134,7 +134,7 @@ func (q *Queue) deleteEntryFiles(entry *storage.Entry) {
 
 // deleteEntryFilesExcept is deleteEntryFiles for a delete that removes
 // several rows at once: going reports the other rows of the same delete,
-// which do not keep a shared download folder.
+// whose queue rows and stored entries do not keep a shared download folder.
 func (q *Queue) deleteEntryFilesExcept(entry *storage.Entry, going func(*storage.Entry) bool) {
 	if entry.IsNZB() && entry.Magnet != "" {
 		if staged := filepath.Clean(entry.Magnet); filepath.Ext(staged) == ".queued" &&
@@ -169,9 +169,9 @@ func (q *Queue) deleteEntryFilesExcept(entry *storage.Entry, going func(*storage
 // rows and stored entries with another InfoHash, the same DownloadPath and
 // no failed state. Every grab of one release name gets the folder
 // <category folder>/<name>, so a re-grab's links sit in the folder an
-// earlier failed grab of that name also names. skip leaves out rows the
-// same delete removes. A row whose queue row failed is skipped together
-// with its stored entry.
+// earlier failed grab of that name also names. skip leaves out the rows
+// and stored entries the same delete removes. A row whose queue row failed
+// is skipped together with its stored entry.
 func (q *Queue) downloadPathSharers(entry *storage.Entry, p string, skip func(*storage.Entry) bool) []*storage.Entry {
 	if q == nil || q.storage == nil {
 		return nil
@@ -206,7 +206,7 @@ func (q *Queue) downloadPathSharers(entry *storage.Entry, p string, skip func(*s
 			return nil
 		}
 		if e, err := q.storage.Get(m.InfoHash); err == nil {
-			consider(e, false)
+			consider(e, skip != nil && skip(e))
 		}
 		return nil
 	})
@@ -377,9 +377,24 @@ func (q *Queue) DeleteWhere(category string, protocol config.Protocol, state sto
 			match = func(e *storage.Entry) bool { return rowMatch(e) || extra[strings.ToLower(e.InfoHash)] }
 		}
 	}
-	going := match
-	if going == nil {
-		going = func(*storage.Entry) bool { return true }
+	rows, err := q.storage.FilterQueued(match)
+	if err != nil {
+		return err
+	}
+	// The storage deletes every record before the first cleanup, so by then
+	// the rows this delete removed are those no longer queued. A row whose
+	// delete failed is still there and keeps a folder it shares.
+	var gone map[string]bool
+	going := func(e *storage.Entry) bool {
+		if gone == nil {
+			gone = make(map[string]bool, len(rows))
+			for _, row := range rows {
+				if _, err := q.storage.GetQueued(row.InfoHash); err != nil {
+					gone[strings.ToLower(row.InfoHash)] = true
+				}
+			}
+		}
+		return gone[strings.ToLower(e.InfoHash)]
 	}
 	return q.storage.DeleteWhereQueued(match, func(entry *storage.Entry) error {
 		q.deleteEntryFilesExcept(entry, going)
@@ -399,7 +414,7 @@ func (q *Queue) DeleteWhere(category string, protocol config.Protocol, state sto
 // retry loop. A torrent downloading on the provider with no seeders whose
 // progress has not changed since the cutoff (LastProgressAt, set by the
 // status pass) is stalled: removeFromProvider deletes the provider's copy
-// before its row goes. Other rows are measured from AddedOn when they
+// once its row is deleted. Other rows are measured from AddedOn when they
 // have no progress time.
 func (q *Queue) DeleteStalled(restored bool, pending func(infoHash string) bool, removeFromProvider func(*storage.Entry)) error {
 	if !restored || q.removeStalledAfter <= 0 {

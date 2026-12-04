@@ -115,10 +115,15 @@ func (s *Storage) ClearPar2RepairAttempts() error {
 	if err != nil {
 		return err
 	}
+	return s.deletePar2Attempts(attempts)
+}
+
+func (s *Storage) deletePar2Attempts(attempts []*Par2RepairAttempt) error {
+	ids := make([]string, 0, len(attempts))
 	for _, a := range attempts {
-		_ = s.par2Repairs.Delete(a.ID)
+		ids = append(ids, a.ID)
 	}
-	return nil
+	return deleteKeys(s.par2Repairs, ids)
 }
 
 // PrunePar2RepairAttempts keeps the newest `keep` attempts and deletes the
@@ -134,8 +139,5 @@ func (s *Storage) PrunePar2RepairAttempts(keep int) error {
 	if len(attempts) <= keep {
 		return nil
 	}
-	for _, a := range attempts[keep:] {
-		_ = s.par2Repairs.Delete(a.ID)
-	}
-	return nil
+	return s.deletePar2Attempts(attempts[keep:])
 }

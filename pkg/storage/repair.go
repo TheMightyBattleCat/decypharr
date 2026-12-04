@@ -194,13 +194,7 @@ func (s *Storage) PruneRepairRuns(keep int) error {
 	if len(runs) <= keep {
 		return nil
 	}
-	for _, run := range runs[keep:] {
-		if run.Status == RepairRunRunning {
-			continue
-		}
-		_ = s.repairRuns.Delete(run.ID)
-	}
-	return nil
+	return s.deleteFinishedRuns(runs[keep:])
 }
 
 // ClearRepairRuns deletes every non-running run.
@@ -209,13 +203,17 @@ func (s *Storage) ClearRepairRuns() error {
 	if err != nil {
 		return err
 	}
+	return s.deleteFinishedRuns(runs)
+}
+
+func (s *Storage) deleteFinishedRuns(runs []*RepairRun) error {
+	var ids []string
 	for _, run := range runs {
-		if run.Status == RepairRunRunning {
-			continue
+		if run.Status != RepairRunRunning {
+			ids = append(ids, run.ID)
 		}
-		_ = s.repairRuns.Delete(run.ID)
 	}
-	return nil
+	return deleteKeys(s.repairRuns, ids)
 }
 
 // HealthStatus is the rolled-up state of an entry as seen by the repair system.
@@ -588,7 +586,10 @@ func (s *Storage) MarkEntryDirty(entryName string, protocol config.Protocol, rea
 	state.Dirty = true
 	state.DirtyReason = reason
 	state.NextCheckDueAt = time.Time{}
-	_ = s.SaveEntryHealth(state)
+	if err := s.SaveEntryHealth(state); err != nil {
+		s.logger.Warn().Err(err).Str("entry", entryName).Str("reason", reason).
+			Msg("Failed to flag entry for a health re-check")
+	}
 }
 
 // healthCountsTTL bounds how often CountEntryHealthByStatus scans the entire

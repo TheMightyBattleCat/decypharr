@@ -3,6 +3,7 @@ package storage
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -424,27 +425,56 @@ func (s *Storage) FilterQueued(filter func(*Entry) bool) ([]*Entry, error) {
 	return entries, nil
 }
 
-// DeleteWhereQueued deletes matching queued entries
+// DeleteWhereQueued deletes matching queued entries. cleanup runs only for
+// entries whose record was deleted, after all the deletes: a record that
+// stays (a full disk) keeps its files. The failed deletes are returned.
 func (s *Storage) DeleteWhereQueued(predicate func(*Entry) bool, cleanup func(*Entry) error) error {
-	var keysToDelete []string
+	type match struct {
+		key   string
+		entry *Entry
+	}
+	var matches []match
 	_ = s.queue.ForEach(func(key string, value []byte) error {
 		var pb EntryProto
 		if proto.Unmarshal(value, &pb) == nil {
 			entry := ProtoToEntry(&pb)
 			if predicate == nil || predicate(entry) {
-				if cleanup != nil {
-					_ = cleanup(entry)
-				}
-				keysToDelete = append(keysToDelete, key)
+				matches = append(matches, match{key, entry})
 			}
 		}
 		return nil
 	})
 
-	for _, key := range keysToDelete {
-		_ = s.queue.Delete(key)
+	var errs []error
+	var deleted []*Entry
+	for _, m := range matches {
+		if err := s.queue.Delete(m.key); err != nil {
+			// Already gone: whoever deleted it decided about its files.
+			if !errors.Is(err, appendstore.ErrKeyNotFound) {
+				errs = append(errs, fmt.Errorf("delete queued %s: %w", m.key, err))
+			}
+			continue
+		}
+		deleted = append(deleted, m.entry)
 	}
-	return nil
+	if cleanup != nil {
+		for _, entry := range deleted {
+			_ = cleanup(entry)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// deleteKeys deletes every key from store and returns the failed deletes. A
+// key that is already gone is not a failure.
+func deleteKeys(store *appendstore.Store, keys []string) error {
+	var errs []error
+	for _, key := range keys {
+		if err := store.Delete(key); err != nil && !errors.Is(err, appendstore.ErrKeyNotFound) {
+			errs = append(errs, fmt.Errorf("delete %s: %w", key, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // UpdateWhereQueued updates matching queued entries

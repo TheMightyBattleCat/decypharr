@@ -755,7 +755,9 @@ func (r *Repair) finalizeRun(run *storage.RepairRun, status storage.RepairRunSta
 	if err := r.manager.storage.SaveRepairRun(run); err != nil {
 		r.logger.Warn().Err(err).Str("run_id", run.ID).Msg("Failed to persist final run state")
 	}
-	_ = r.manager.storage.PruneRepairRuns(repairHistoryRetained)
+	if err := r.manager.storage.PruneRepairRuns(repairHistoryRetained); err != nil {
+		r.logger.Warn().Err(err).Msg("Failed to prune the repair run history")
+	}
 	r.logRunFinished(run)
 
 	if r.manager.Notifications != nil {
