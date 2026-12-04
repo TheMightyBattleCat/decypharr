@@ -20,6 +20,9 @@ const (
 	// PostRestoreHoldFile says the first start after a swap must run in the
 	// post-restore hold until the user releases it.
 	PostRestoreHoldFile = "post-restore-hold.json"
+	// SetupRestoreWaitingFile says the setup wizard restored files and the
+	// process still holds the config from before them.
+	SetupRestoreWaitingFile = "setup.restore-waiting"
 )
 
 // PendingRestore is the content of PendingRestoreFile.
@@ -40,6 +43,18 @@ type PostRestoreHold struct {
 // PendingRestoreExists reports whether a staged restore is waiting.
 func PendingRestoreExists(mainPath string) bool {
 	_, err := os.Stat(filepath.Join(mainPath, PendingRestoreFile))
+	return err == nil
+}
+
+// MarkSetupRestoreWaiting records that a setup restore waits for a restart.
+// The next ApplyPendingRestore, at start-up, removes the mark.
+func MarkSetupRestoreWaiting(mainPath string) error {
+	return os.WriteFile(filepath.Join(mainPath, SetupRestoreWaitingFile), nil, 0o600)
+}
+
+// SetupRestoreWaiting reports whether a setup restore waits for a restart.
+func SetupRestoreWaiting(mainPath string) bool {
+	_, err := os.Stat(filepath.Join(mainPath, SetupRestoreWaitingFile))
 	return err == nil
 }
 
@@ -195,13 +210,18 @@ func importAndOpenNamed(dir string, records int, naming config.WebDavFolderNamin
 }
 
 // ApplyPendingRestore swaps in a staged database restore before storage
-// opens; mainPath is the data folder. With no pending restore it does
-// nothing. The current db/ is renamed to db.before-restore-<ts>/ (kept, never
-// deleted) and the staged folder becomes db/. It then writes the
+// opens; mainPath is the data folder. It first removes the setup restore's
+// waiting mark: this start reads the restored files. With no pending database
+// restore it does nothing else. The current db/ is renamed to
+// db.before-restore-<ts>/ (kept, never deleted) and the staged folder becomes
+// db/. It then writes the
 // post-restore hold marker first. The pending marker is removed once the
 // swap has succeeded, or at once when the marker or stage is itself broken
 // (so that cannot block every start); a failed swap leaves it for a retry.
 func ApplyPendingRestore(mainPath string) error {
+	if err := os.Remove(filepath.Join(mainPath, SetupRestoreWaitingFile)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove the setup restore mark: %w", err)
+	}
 	markerPath := filepath.Join(mainPath, PendingRestoreFile)
 	data, err := os.ReadFile(markerPath)
 	if os.IsNotExist(err) {

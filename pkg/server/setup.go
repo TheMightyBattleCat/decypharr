@@ -112,12 +112,27 @@ type SetupCompleteRequest struct {
 	} `json:"mount"`
 }
 
+// refuseWhileRestoreWaits answers 409 once a setup restore has written files
+// and the restart has not happened. The config in memory is still the one from
+// before, so a setup route would act as on an empty install and save over the
+// restored files.
+func refuseWhileRestoreWaits(w http.ResponseWriter) bool {
+	if !backup.SetupRestoreWaiting(config.GetMainPath()) {
+		return false
+	}
+	http.Error(w, "a restore is waiting for a restart; restart Decypharr to finish restoring", http.StatusConflict)
+	return true
+}
+
 // setupCompleteHandler handles the complete setup in a single request
 func (s *Server) setupCompleteHandler(w http.ResponseWriter, r *http.Request) {
 	cfg := config.Get()
 	// Prevent re-running setup once it has already been completed
 	if err := cfg.SetupComplete(); err == nil {
 		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if refuseWhileRestoreWaits(w) {
 		return
 	}
 	// A restore from a backup is waiting for a restart. Finishing now would
