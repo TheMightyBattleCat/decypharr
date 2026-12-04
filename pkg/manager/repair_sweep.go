@@ -640,7 +640,8 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 }
 
 // probeCutShort reports whether the sweep's context ended before probeFiles
-// reached every file: some results are placeholders for files never probed.
+// finished every file: some results are for files never probed, or whose
+// probe the cancel interrupted.
 func probeCutShort(ctx context.Context, results []fileResult) bool {
 	if ctx == nil || ctx.Err() == nil {
 		return false
@@ -700,7 +701,16 @@ func (r *Repair) probeFiles(ctx context.Context, c *candidate, names []string, o
 				results[i] = fileResult{name: name, reason: "context_cancelled"}
 				return nil
 			}
-			results[i] = probe(gctx, c, name, opts, skipDecode)
+			res := probe(gctx, c, name, opts, skipDecode)
+			// A check the run's stop cut short comes back inconclusive, which
+			// reads as healthy: count the file as never probed. A broken
+			// verdict stays, so its re-grab claim is still released. The
+			// per-read time limits are the checker's own and don't trip this.
+			if res.healthy && gctx.Err() != nil {
+				res.healthy = false
+				res.reason = "context_cancelled"
+			}
+			results[i] = res
 			return nil
 		})
 	}

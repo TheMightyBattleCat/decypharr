@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
@@ -49,5 +50,51 @@ func TestProbeCutShortRecordsNothing(t *testing.T) {
 	}
 	if !h.LastCheckedAt.Equal(checked) || !h.DecodeVerifiedAt.Equal(verified) {
 		t.Fatal("an interrupted probe changed LastCheckedAt or the decode stamp")
+	}
+}
+
+// A Stop that lands while a file's probe is still running leaves that probe
+// inconclusive, and so "healthy". The entry must keep its previous record and
+// stay due, not be recorded as verified.
+func TestStopMidProbeKeepsPreviousRecord(t *testing.T) {
+	repair, _ := newTestRepairForBrake(t)
+	const entry, file = "stopped-mid-probe", "stopped-mid-probe.mkv"
+	checked := time.Now().Add(-48 * time.Hour)
+	if err := repair.manager.storage.SaveEntryHealth(&storage.EntryHealth{
+		EntryName:     entry,
+		Status:        storage.HealthUnknown,
+		LastCheckedAt: checked,
+		LastOKAt:      checked,
+	}); err != nil {
+		t.Fatalf("SaveEntryHealth: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	repair.probeFileFn = func(_ context.Context, _ *candidate, name string, _ RepairRunOptions, _ bool) fileResult {
+		cancel() // StopRun while the check is reading
+		return fileResult{name: name, infoHash: "nzb-stop", protocol: config.ProtocolNZB, healthy: true}
+	}
+	c := &candidate{name: entry, item: &storage.EntryItem{
+		Name:  entry,
+		Files: map[string]*storage.File{file: {Name: file, InfoHash: "nzb-stop"}},
+	}}
+	got, _ := repair.probeEntry(ctx, "run-stop", c, newHealCache(), RepairRunOptions{}, true, &supersessionContext{})
+	if got == nil || got.Status != storage.HealthUnknown || len(got.BrokenFiles) != 0 {
+		t.Fatalf("returned verdict %+v, want unknown with no broken files", got)
+	}
+
+	h, err := repair.manager.storage.GetEntryHealth(entry)
+	if err != nil || h == nil {
+		t.Fatalf("GetEntryHealth: %v", err)
+	}
+	if h.Status != storage.HealthUnknown || h.ActiveRunID != "" {
+		t.Fatalf("status=%v run=%q, want the previous status and no active run", h.Status, h.ActiveRunID)
+	}
+	if !h.LastOKAt.Equal(checked) || !h.LastCheckedAt.Equal(checked) {
+		t.Fatalf("LastOKAt=%v LastCheckedAt=%v, want both left at %v", h.LastOKAt, h.LastCheckedAt, checked)
+	}
+	if !h.Dirty || h.DirtyReason == "" {
+		t.Fatalf("dirty=%v reason=%q, want the entry due for the next sweep", h.Dirty, h.DirtyReason)
 	}
 }
