@@ -82,7 +82,9 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 // validSession reports whether r carries a session cookie that is valid for
 // the stored credentials. A session is valid only for the credentials it
 // logged in under: saving the credentials again (a new password, a new API
-// token) changes their session version.
+// token, Sign out everywhere) changes their session version. It must also
+// carry a session id that has not signed out; a cookie from before session
+// ids has none and must log in again.
 func (s *Server) validSession(r *http.Request, cfg *config.Config) bool {
 	if s.cookie == nil {
 		return false
@@ -90,8 +92,10 @@ func (s *Server) validSession(r *http.Request, cfg *config.Config) bool {
 	session, err := s.cookie.Get(r, "auth-session")
 	auth, ok := session.Values["authenticated"].(bool)
 	version, hasVersion := session.Values["auth_version"].(string)
+	sid, hasSID := session.Values["sid"].(string)
 	currentAuth := cfg.GetAuth()
-	return err == nil && ok && auth && hasVersion && currentAuth != nil && version == currentAuth.SessionVersion
+	return err == nil && ok && auth && hasVersion && currentAuth != nil && version == currentAuth.SessionVersion &&
+		hasSID && sid != "" && !s.signedOutSet().has(sid)
 }
 
 // setupAuthMiddleware guards the setup wizard's write routes. They are public
@@ -255,10 +259,10 @@ func (s *Server) setupRedirectMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// With a login stored, the owner can still sign in and open the
-		// settings page to undo a config that stopped validating; both stay
-		// behind the login.
-		if (path == "/login" || path == "/settings") && cfg.UseAuth && !cfg.NeedsAuth() {
+		// With a login stored, the owner can still sign in (and out) and
+		// open the settings page to undo a config that stopped validating;
+		// all stay behind the login.
+		if (path == "/login" || path == "/logout" || path == "/settings") && cfg.UseAuth && !cfg.NeedsAuth() {
 			next.ServeHTTP(w, r)
 			return
 		}

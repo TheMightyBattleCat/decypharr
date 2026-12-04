@@ -71,6 +71,10 @@ type Server struct {
 	urlBase     string
 	restartFunc func()
 
+	// signedOut is loaded on first use; see signedOutSet.
+	signedOutOnce sync.Once
+	signedOut     *signedOutSessions
+
 	// shownArrs is the Arr list the last settings read returned and no save
 	// has used yet. See takeShownArrs.
 	shownArrsMu sync.Mutex
@@ -105,10 +109,12 @@ func New(mgr *manager.Manager) *Server {
 	cookieStore := sessions.NewCookieStore([]byte(cfg.SecretKey()))
 	cookieStore.Options = &sessions.Options{
 		Path:     utils.CookiePath(cfg.URLBase),
-		MaxAge:   86400 * 7,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 	}
+	// Sets the codecs' limit too (30 days by default): a cookie value older
+	// than this is refused even if a copy of it is sent again.
+	cookieStore.MaxAge(int(sessionMaxAge / time.Second))
 
 	statsCollector := stats.New(mgr)
 
@@ -120,6 +126,7 @@ func New(mgr *manager.Manager) *Server {
 		templates: templates,
 		urlBase:   cfg.URLBase,
 	}
+	s.signedOutSet() // load it now, so a bad file is logged at start
 	// Before any route: refuses state-changing requests from other sites'
 	// pages on every mount, whatever use_auth is.
 	r.Use(s.sameOriginOnly)

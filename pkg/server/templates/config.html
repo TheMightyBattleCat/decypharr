@@ -501,7 +501,12 @@
                                         token</span>
                                 </div>
                             </div>
-                            <div class="flex justify-end items-center mt-5">
+                            <div class="flex justify-end items-center gap-2 mt-5">
+                                <button type="button" id="sign-out-everywhere-btn" class="btn btn-outline btn-warning"
+                                        onclick="signOutEverywhere();"
+                                        title="Ends every signed-in browser, this one too; the login and API token stay">
+                                    <i class="bi bi-box-arrow-right mr-2"></i>Sign out everywhere
+                                </button>
                                 <button type="button" id="update-auth-btn" class="btn btn-primary"
                                         onclick="updateAuthSettings();">
                                     <i class="bi bi-shield-check mr-2"></i>Update Authentication
@@ -2310,6 +2315,30 @@ fe80::/10</textarea>
             window.decypharrUtils.createToast('Failed to refresh token: ' + error.message, 'error');
         } finally {
             window.decypharrUtils.setButtonLoading(refreshBtn, false);
+        }
+    }
+
+    // Ends every browser session, this one included; the login, password and
+    // API token are kept.
+    async function signOutEverywhere() {
+        if (!confirm('Sign out every browser, this one included? The login and the API token stay as they are.')) {
+            return;
+        }
+        const btn = document.getElementById('sign-out-everywhere-btn');
+        window.decypharrUtils.setButtonLoading(btn, true, 'Sign out everywhere');
+        try {
+            const response = await window.decypharrUtils.fetcher('/api/sign-out-everywhere', {
+                method: 'POST'
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                throw new Error(data.error || 'request failed');
+            }
+            window.location.href = window.decypharrUtils.joinURL(window.decypharrUtils.urlBase || '/', 'login');
+        } catch (error) {
+            console.error('Error signing out everywhere:', error);
+            window.decypharrUtils.createToast('Failed to sign out everywhere: ' + error.message, 'error');
+            window.decypharrUtils.setButtonLoading(btn, false);
         }
     }
 

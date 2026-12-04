@@ -43,9 +43,7 @@ func (s *Server) LoginHandler(w http.ResponseWriter, r *http.Request) {
 
 	if config.VerifyAuth(credentials.Username, credentials.Password) {
 		session, _ := s.cookie.Get(r, "auth-session")
-		session.Values["authenticated"] = true
-		session.Values["username"] = credentials.Username
-		session.Values["auth_version"] = sessionVersion(cfg)
+		startSession(session, credentials.Username, cfg)
 		if err := s.saveSession(w, r, session); err != nil {
 			http.Error(w, "Error saving session", http.StatusInternalServerError)
 			return
@@ -55,17 +53,6 @@ func (s *Server) LoginHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	http.Error(w, "Invalid credentials", http.StatusUnauthorized)
-}
-
-func (s *Server) LogoutHandler(w http.ResponseWriter, r *http.Request) {
-	session, _ := s.cookie.Get(r, "auth-session")
-	session.Values["authenticated"] = false
-	session.Options.MaxAge = -1
-	err := s.saveSession(w, r, session)
-	if err != nil {
-		return
-	}
-	s.redirect(w, r, "/login", http.StatusSeeOther)
 }
 
 func (s *Server) RegisterHandler(w http.ResponseWriter, r *http.Request) {
@@ -140,9 +127,7 @@ func (s *Server) RegisterHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Create a session
 	session, _ := s.cookie.Get(r, "auth-session")
-	session.Values["authenticated"] = true
-	session.Values["username"] = username
-	session.Values["auth_version"] = sessionVersion(updated)
+	startSession(session, username, updated)
 	if err := s.saveSession(w, r, session); err != nil {
 		http.Error(w, "Error saving session", http.StatusInternalServerError)
 		return

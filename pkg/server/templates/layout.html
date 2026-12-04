@@ -144,6 +144,15 @@
                     Loading...
                 </div>
             </div>
+
+            {{ if not (or (eq .Page "login") (eq .Page "register")) }}
+            <form method="post" action="{{.URLBase}}logout" class="tooltip tooltip-left" data-tip="Sign out">
+                <button type="submit" class="btn btn-ghost btn-square btn-sm hover:bg-base-300 transition-colors"
+                        aria-label="Sign out">
+                    <i class="bi bi-box-arrow-right text-lg"></i>
+                </button>
+            </form>
+            {{ end }}
         </div>
     </div>
 </header>

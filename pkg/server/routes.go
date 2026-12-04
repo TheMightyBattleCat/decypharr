@@ -51,6 +51,8 @@ func (s *Server) WebRoutes() http.Handler {
 		r.Get("/links", s.LinksHandler)
 		r.Get("/stats", s.StatsHandler)
 		r.Get("/settings", s.ConfigHandler)
+		// POST only, so the cross-site check covers it.
+		r.Post("/logout", s.LogoutHandler)
 
 		// API routes
 		r.Route("/api", func(r chi.Router) {
@@ -197,6 +199,7 @@ func (s *Server) WebRoutes() http.Handler {
 			r.Post("/mount/cache/purge", s.handlePurgeMountCache)
 			r.With(s.requireSession).Post("/refresh-token", s.handleRefreshAPIToken)
 			r.With(s.requireSession).Post("/update-auth", s.handleUpdateAuth)
+			r.With(s.requireSession).Post("/sign-out-everywhere", s.handleSignOutEverywhere)
 			r.With(s.requireSession).Post("/webhook-token/refresh", s.handleRefreshWebhookToken)
 			r.Post("/webhook-teardown", s.handleUpdateWebhookTeardown)
 		})
