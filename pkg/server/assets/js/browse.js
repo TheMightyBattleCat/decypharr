@@ -443,8 +443,8 @@ class FileBrowser {
         let currentPath = '';
         parts.forEach(part => {
             currentPath += '/' + part;
-            const displayName = decodeURIComponent(part);
-            html += `<li><a href="${window.urlBase}browse?path=${encodeURIComponent(currentPath)}" data-path="${this.escapeAttr(currentPath)}">${this.escapeHtml(displayName)}</a></li>`;
+            // currentPath holds the names as they are, so there is nothing to decode.
+            html += `<li><a href="${window.urlBase}browse?path=${encodeURIComponent(currentPath)}" data-path="${this.escapeAttr(currentPath)}">${this.escapeHtml(part)}</a></li>`;
         });
 
         this.refs.breadcrumbNav.innerHTML = html;
