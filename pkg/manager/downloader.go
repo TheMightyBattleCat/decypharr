@@ -186,8 +186,14 @@ func (d *Downloader) process(entry *storage.Entry, mountPath string) error {
 		if err := d.completeEntry(entry); err != nil {
 			return err
 		}
-		// Remove entry from queue
-		_ = d.manager.queue.Delete(entry.InfoHash, true, nil)
+		// An Arr's grab keeps its row as Completed, as with the other
+		// actions: the Arr reads the end of the download from the client's
+		// history (built from queue rows) and removes the row itself. A
+		// download no Arr tracks (no category, such as a watched NZB) would
+		// keep its row for ever, so it leaves the queue here.
+		if entry.Category == "" {
+			_ = d.manager.queue.Delete(entry.InfoHash, true, nil)
+		}
 		return nil
 	default:
 		return d.processSymlink(entry, mountPath)
