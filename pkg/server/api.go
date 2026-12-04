@@ -1519,12 +1519,15 @@ func (s *Server) handleListUnverified(w http.ResponseWriter, r *http.Request) {
 // handleReplaceUnverified re-grabs the replaceable files (tail truncated,
 // volumes out of order) of unverified
 // entries without blocklisting their releases. Body: {"names": [...],
-// "limit": N}; no names means every such entry, limit defaults to 25. 409
-// while another repair run is active.
+// "limit": N, "force": bool}; no names means every such entry, limit
+// defaults to 25; force re-grabs a posting the Arr brought back after a
+// re-grab away from it (listed as deferred otherwise). 409 while another
+// repair run is active.
 func (s *Server) handleReplaceUnverified(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Names []string `json:"names,omitempty"`
 		Limit int      `json:"limit,omitempty"`
+		Force bool     `json:"force,omitempty"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := json.ConfigDefault.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1540,7 +1543,7 @@ func (s *Server) handleReplaceUnverified(w http.ResponseWriter, r *http.Request)
 	if s.preActionRefused(w, r, backup.ActionReplaceUnverified) {
 		return
 	}
-	res, err := svc.ReplaceUnverified(s.manager.Context(), req.Names, req.Limit)
+	res, err := svc.ReplaceUnverified(s.manager.Context(), req.Names, req.Limit, req.Force)
 	if err != nil {
 		status := http.StatusBadRequest
 		if strings.Contains(err.Error(), "already running") {

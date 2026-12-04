@@ -250,7 +250,7 @@ func TestReplaceUnverified(t *testing.T) {
 	saveUnverified(t, repair, "h1", "Movie", reasonTailTruncated, unverifiedNoSeekIndex)
 	saveUnverified(t, repair, "h2", "Slow", unverifiedTimeout)
 
-	res, err := repair.ReplaceUnverified(context.Background(), nil, 0)
+	res, err := repair.ReplaceUnverified(context.Background(), nil, 0, false)
 	if err != nil {
 		t.Fatalf("ReplaceUnverified: %v", err)
 	}
@@ -262,7 +262,7 @@ func TestReplaceUnverified(t *testing.T) {
 	assertReplaceRestored(t, repair, "Movie", reasonTailTruncated, unverifiedNoSeekIndex)
 	assertReplaceRestored(t, repair, "Slow", unverifiedTimeout)
 
-	res, err = repair.ReplaceUnverified(context.Background(), nil, 0)
+	res, err = repair.ReplaceUnverified(context.Background(), nil, 0, false)
 	if err != nil || !slices.Equal(res.Queued, []string{"Movie"}) {
 		t.Fatalf("second Replace: %+v, %v; want Movie queued again", res, err)
 	}
@@ -275,7 +275,7 @@ func TestReplaceUnverifiedBatchesAndNames(t *testing.T) {
 		saveUnverified(t, repair, "h-"+name, name, reasonTailTruncated)
 	}
 
-	res, err := repair.ReplaceUnverified(context.Background(), []string{"B", "C"}, 1)
+	res, err := repair.ReplaceUnverified(context.Background(), []string{"B", "C"}, 1, false)
 	if err != nil {
 		t.Fatalf("ReplaceUnverified: %v", err)
 	}
@@ -299,7 +299,7 @@ func TestReplaceUnverifiedVolumeOrder(t *testing.T) {
 	saveUnverified(t, repair, "h1", "Kivi", reasonVolumeOrder)
 	saveUnverified(t, repair, "h2", "Halvard", unverifiedDecodeErrors)
 
-	res, err := repair.ReplaceUnverified(context.Background(), nil, 0)
+	res, err := repair.ReplaceUnverified(context.Background(), nil, 0, false)
 	if err != nil {
 		t.Fatalf("ReplaceUnverified: %v", err)
 	}
@@ -335,7 +335,7 @@ func TestReplaceUnverifiedDefersAClaimedRelease(t *testing.T) {
 		t.Fatal("setup: claim refused")
 	}
 
-	res, err := repair.ReplaceUnverified(context.Background(), nil, 0)
+	res, err := repair.ReplaceUnverified(context.Background(), nil, 0, false)
 	if err != nil {
 		t.Fatalf("ReplaceUnverified: %v", err)
 	}
@@ -350,14 +350,14 @@ func TestReplaceUnverifiedDefersAClaimedRelease(t *testing.T) {
 	// still a hold: Fix would not take it over either.
 	repair.handlers.ReleaseRegrab("h1")
 	repair.handlers.MarkTerminal("h1")
-	res, err = repair.ReplaceUnverified(context.Background(), nil, 0)
+	res, err = repair.ReplaceUnverified(context.Background(), nil, 0, false)
 	if err != nil || len(res.Queued) != 0 || len(res.Deferred) != 1 {
 		t.Fatalf("terminal mark without a stored verdict: %+v, %v; want Movie deferred", res, err)
 	}
 	if err := repair.manager.storage.SavePar2RepairState(&storage.Par2RepairState{NzbID: "h1", Terminal: true}); err != nil {
 		t.Fatalf("SavePar2RepairState: %v", err)
 	}
-	res, err = repair.ReplaceUnverified(context.Background(), nil, 0)
+	res, err = repair.ReplaceUnverified(context.Background(), nil, 0, false)
 	if err != nil || !slices.Equal(res.Queued, []string{"Movie"}) || len(res.Deferred) != 0 || res.Run == nil {
 		t.Fatalf("after the claim ended: %+v, %v; want Movie queued", res, err)
 	}
@@ -401,7 +401,7 @@ func TestReplaceUnverifiedDuringARun(t *testing.T) {
 	saveUnverified(t, repair, "h1", "Movie", reasonTailTruncated)
 	repair.activeRunID = "sweep-1"
 
-	if _, err := repair.ReplaceUnverified(context.Background(), nil, 0); err == nil {
+	if _, err := repair.ReplaceUnverified(context.Background(), nil, 0, false); err == nil {
 		t.Fatal("Replace ran during another run")
 	}
 	if h := health(t, repair, "Movie"); !h.IsUnverified() || len(h.BrokenFiles) != 0 {
@@ -516,7 +516,7 @@ func TestReplaceUnverifiedOwnedEntryIsNotRestored(t *testing.T) {
 	t.Cleanup(srv.Close)
 	repair.manager.arr.AddOrUpdate(arr.New("radarr", srv.URL, "key", false, nil, "", ""))
 
-	res, err := repair.ReplaceUnverified(context.Background(), nil, 0)
+	res, err := repair.ReplaceUnverified(context.Background(), nil, 0, false)
 	if err != nil || !slices.Equal(res.Queued, []string{"Owned.Movie.2026"}) {
 		t.Fatalf("ReplaceUnverified: %+v, %v; want the entry queued", res, err)
 	}
@@ -530,5 +530,105 @@ func TestReplaceUnverifiedOwnedEntryIsNotRestored(t *testing.T) {
 	h, err := repair.manager.storage.GetEntryHealth("Owned.Movie.2026")
 	if err == nil && h != nil && h.IsUnverified() {
 		t.Fatalf("an entry the run re-grabbed was put back to unverified: %+v", h)
+	}
+}
+
+// A Replace re-grab keeps the release, so the Arr may bring the very same
+// posting back, still assembled wrong. The next press leaves it unverified,
+// lists it as deferred (forceable) and calls no Arr; a press with force
+// re-grabs it anyway. The first press records the re-grab under the Arr's
+// identity too, so the automatic heal sees the repeat.
+func TestReplaceUnverifiedSamePostingBack(t *testing.T) {
+	const name = "Same.Movie.2026"
+	repair := newTestRepairForFix(t)
+	repair.postingID = func(nzb string) string {
+		if nzb == "h1" || nzb == "h2" {
+			return "posting:same"
+		}
+		return ""
+	}
+	saveUnverified(t, repair, "h1", name, reasonTailTruncated)
+	e, err := repair.manager.storage.Get("h1")
+	if err != nil || e == nil {
+		t.Fatalf("Get: %v", err)
+	}
+	libDir, mountDir := t.TempDir(), t.TempDir()
+	link := filepath.Join(libDir, e.GetFolder()+".mkv")
+	if err := os.Symlink(filepath.Join(mountDir, e.GetFolder(), name+".mkv"), link); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var deletes, searches int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		switch {
+		case r.Method == http.MethodDelete:
+			deletes++
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/command":
+			searches++
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/movie":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"id": 1, "title": name, "movieFile": map[string]any{"id": 11, "path": link},
+			}})
+		case r.Method == http.MethodGet:
+			_, _ = w.Write([]byte("[]"))
+		default:
+			_, _ = w.Write([]byte("{}"))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	repair.manager.arr.AddOrUpdate(arr.New("radarr", srv.URL, "key", false, nil, "", ""))
+	press := func(force bool) (ReplaceUnverifiedResult, int, int) {
+		t.Helper()
+		mu.Lock()
+		d0, s0 := deletes, searches
+		mu.Unlock()
+		res, err := repair.ReplaceUnverified(context.Background(), nil, 0, force)
+		if err != nil {
+			t.Fatalf("ReplaceUnverified(force=%v): %v", force, err)
+		}
+		repair.runWG.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		return res, deletes - d0, searches - s0
+	}
+
+	res, d, s := press(false)
+	if !slices.Equal(res.Queued, []string{name}) || d != 1 || s != 1 {
+		t.Fatalf("press 1: %+v, deletes %d searches %d; want a re-grab", res, d, s)
+	}
+	if !repair.regrabGuard.keepReleaseRepeated(regrabIdentityKey("radarr", 1, 0, name), "posting:same", "h2") {
+		t.Fatal("press 1 recorded no keep-release re-grab under the Arr identity; the automatic heal would re-grab the same posting")
+	}
+
+	// The Arr's search lands the same posting again: a new import of it
+	// under the same name, listed tail truncated by the next sweep.
+	saveUnverified(t, repair, "h2", name, reasonTailTruncated)
+	item, err := repair.manager.storage.GetEntryItem(name)
+	if err != nil || item == nil || item.Files[name+".mkv"] == nil {
+		t.Fatalf("GetEntryItem: %+v, %v", item, err)
+	}
+	item.Files[name+".mkv"].InfoHash = "h2"
+	if err := repair.manager.storage.UpdateItem(item); err != nil {
+		t.Fatalf("UpdateItem: %v", err)
+	}
+	// The heal removed the library link; the re-import puts it back.
+	if err := os.Symlink(filepath.Join(mountDir, e.GetFolder(), name+".mkv"), link); err != nil && !os.IsExist(err) {
+		t.Fatal(err)
+	}
+	res, d, s = press(false)
+	want := []ReplaceDeferred{{Name: name, Reason: replaceSamePostingReason, Forceable: true}}
+	if len(res.Queued) != 0 || res.Run != nil || !slices.Equal(res.Deferred, want) || d != 0 || s != 0 {
+		t.Fatalf("press 2 (same posting back): %+v, deletes %d searches %d; want it deferred and no Arr call", res, d, s)
+	}
+	assertReplaceRestored(t, repair, name, reasonTailTruncated)
+
+	res, d, s = press(true)
+	if !slices.Equal(res.Queued, []string{name}) || len(res.Deferred) != 0 || d != 1 || s != 1 {
+		t.Fatalf("press 3 (force): %+v, deletes %d searches %d; want a re-grab", res, d, s)
 	}
 }

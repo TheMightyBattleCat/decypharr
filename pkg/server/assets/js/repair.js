@@ -1270,14 +1270,15 @@ class RepairManager {
             : `Replace all${total ? ` (${total})` : ''}`;
     }
 
-    async replaceUnverified(names) {
+    async replaceUnverified(names, force = false) {
         const btn = document.getElementById('replaceUnverifiedBtn');
         if (btn) btn.disabled = true;
+        let again = [];
         try {
             const res = await fetch(`${this.api}/repair/unverified/replace`, {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({names, limit: names.length}),
+                body: JSON.stringify({names, limit: names.length, force}),
             });
             const text = await res.text();
             if (!res.ok) throw new Error(text.trim() || `HTTP ${res.status}`);
@@ -1293,10 +1294,18 @@ class RepairManager {
             if (deferred.length) parts.push(`Not replaced now: ${deferred.map((d) => `${d.name} (${d.reason})`).join(', ')}`);
             this.toast(parts.join('. '), deferred.length ? 'warning' : 'success');
             await Promise.all([this.loadStatus(), this.loadHistory(), this.loadUnverified()]);
+            // The Arr brought the same posting back after a re-grab away
+            // from it: another re-grab most likely lands it again.
+            again = deferred.filter((d) => d.forceable).map((d) => d.name);
         } catch (e) {
             this.toast(`Replace failed: ${e.message}`, 'error');
         } finally {
             this.updateReplaceUnverifiedButton();
+        }
+        if (again.length && window.confirm(
+            `The Arr brought back the same posting, still assembled wrong, for: ${again.join(', ')}.\n\n`
+            + 'Re-grabbing it again will most likely bring the same posting back. Replace anyway?')) {
+            await this.replaceUnverified(again, true);
         }
     }
 

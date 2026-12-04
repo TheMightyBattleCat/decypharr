@@ -2481,6 +2481,7 @@ func (r *Repair) fixBroken(ctx context.Context, names []string, restore map[stri
 		r.filterSupersededHealths(runCtx, healths)
 		run.Stats.Cleared += before - healths.Size()
 		unowned := r.unownedBrokenHealths(healths)
+		r.recordReplaceKeepRelease(healths, restore)
 		acted := r.repairBroken(runCtx, run, healths, false)
 		r.restoreUnactedReplaces(healths, acted, restore)
 		if runCtx.Err() != nil {
