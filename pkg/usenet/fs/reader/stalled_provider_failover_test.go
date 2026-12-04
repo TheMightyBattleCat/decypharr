@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,9 +33,10 @@ type stallingNNTP struct {
 	fault string
 	stop  chan struct{}
 
-	mu    sync.Mutex
-	asked map[string]int
-	conns []net.Conn
+	mu      sync.Mutex
+	asked   map[string]int
+	askedAt map[string][]time.Time
+	conns   []net.Conn
 }
 
 func startStallingNNTP(t *testing.T, network, addr, fault string) *stallingNNTP {
@@ -43,7 +45,7 @@ func startStallingNNTP(t *testing.T, network, addr, fault string) *stallingNNTP 
 	if err != nil {
 		t.Skipf("listen %s: %v", addr, err)
 	}
-	s := &stallingNNTP{ln: ln, fault: fault, stop: make(chan struct{}), asked: map[string]int{}}
+	s := &stallingNNTP{ln: ln, fault: fault, stop: make(chan struct{}), asked: map[string]int{}, askedAt: map[string][]time.Time{}}
 	t.Cleanup(func() {
 		close(s.stop)
 		_ = ln.Close()
@@ -76,6 +78,12 @@ func (s *stallingNNTP) bodyCount(id string) int {
 	return s.asked[id]
 }
 
+func (s *stallingNNTP) bodyTimes(id string) []time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.askedAt[id])
+}
+
 func stallBodyLines() []string {
 	var lines []string
 	lines = append(lines,
@@ -102,6 +110,7 @@ func (s *stallingNNTP) serve(c net.Conn) {
 		case "BODY":
 			s.mu.Lock()
 			s.asked[arg]++
+			s.askedAt[arg] = append(s.askedAt[arg], time.Now())
 			s.mu.Unlock()
 			status := "222 0 " + arg + "\r\n"
 			if arg == stallTarget && s.fault != "" {

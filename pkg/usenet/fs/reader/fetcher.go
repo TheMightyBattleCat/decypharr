@@ -657,8 +657,13 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 		// total attempts by retries×providers, leading to very long failure times.
 		// A provider that timed out on this segment since its last
 		// success is asked last, so this try starts elsewhere.
+		// So is one that broke off the body earlier in this read; asking
+		// it again waits a growing pause, and stops after
+		// maxBrokenOffTries broken bodies.
+		brokenOff := brokenOffTriesFrom(ctx)
+		avoid := append(sf.timedOutHosts(segIdx), brokenOff.hosts()...)
 		execStart := time.Now()
-		err = sf.client.ExecuteWithFailoverAvoiding(downloadCtx, sf.timedOutHosts(segIdx), func(conn *nntp.Connection) error {
+		err = sf.client.ExecuteWithFailoverAvoiding(downloadCtx, avoid, func(conn *nntp.Connection) error {
 			connStart := time.Now()
 			defer func() { phases.onConn += time.Since(connStart) }()
 
@@ -666,6 +671,21 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 				_ = conn.Close()
 			})
 			defer stopCancel()
+
+			host := conn.Host()
+			pause, ok := brokenOff.before(host)
+			if !ok {
+				return &brokenOffCapError{host: host, last: brokenOff.lastErr(host)}
+			}
+			if pause > 0 {
+				t := time.NewTimer(pause)
+				select {
+				case <-t.C:
+				case <-downloadCtx.Done():
+					t.Stop()
+					return downloadCtx.Err()
+				}
+			}
 
 			// Get the segment writer for the disk cache. Making room for it
 			// (StreamWriter's drainOverBudget) is time spent storing.
@@ -683,6 +703,9 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 				writer.Discard()
 				if ctxErr := downloadCtx.Err(); ctxErr != nil {
 					return ctxErr
+				}
+				if nntp.IsBodyBrokenOff(err) {
+					brokenOff.note(host, err)
 				}
 				return err
 			}
@@ -768,6 +791,13 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 		// starts over. That is what let one article wedge a whole file for
 		// 55 minutes (Grant S04E10) while other offsets read in under 1.5s.
 		err = sf.escalateTimeoutStreak(ctx, segIdx, err, timeout)
+
+		// A provider this read stopped asking: the read gets the broken
+		// body's own error, as it did when that provider was asked again.
+		var capped *brokenOffCapError
+		if errors.As(err, &capped) && capped.last != nil {
+			err = capped.last
+		}
 
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			sf.cache.ReleaseFetching(segIdx)
@@ -1328,6 +1358,109 @@ func (sf *SegmentFetcher) ensureSegmentsConcurrent(ctx context.Context, startSeg
 	return firstErr
 }
 
+// maxBrokenOffTries is how many times one read asks the same provider for a
+// segment whose body that provider keeps breaking off (222, part of the
+// body, then a hang-up). brokenOffPause is the pause before the second try
+// and doubles for each one after it. Another provider is asked at once.
+const (
+	maxBrokenOffTries = 3
+	brokenOffPause    = 200 * time.Millisecond
+)
+
+// brokenOffTries is, for one read of one segment, how many bodies each
+// provider broke off. Shared by the fetches of that read (fetchWithRetry's
+// attempts and the failover tries inside each one); safe for concurrent use.
+type brokenOffTries struct {
+	mu     sync.Mutex
+	byHost map[string]int
+	last   map[string]error
+	capped bool
+}
+
+type brokenOffKey struct{}
+
+// withBrokenOffTries gives ctx a fresh brokenOffTries for one read of one
+// segment.
+func withBrokenOffTries(ctx context.Context) (context.Context, *brokenOffTries) {
+	t := &brokenOffTries{}
+	return context.WithValue(ctx, brokenOffKey{}, t), t
+}
+
+// brokenOffTriesFrom returns the read's record, or a new one that lasts one
+// fetch when the caller did not start one.
+func brokenOffTriesFrom(ctx context.Context) *brokenOffTries {
+	if t, ok := ctx.Value(brokenOffKey{}).(*brokenOffTries); ok && t != nil {
+		return t
+	}
+	return &brokenOffTries{}
+}
+
+// before says how long to wait before asking host again, and false once
+// host has broken off maxBrokenOffTries bodies in this read.
+func (t *brokenOffTries) before(host string) (time.Duration, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := t.byHost[host]
+	if n >= maxBrokenOffTries {
+		t.capped = true
+		return 0, false
+	}
+	if n == 0 {
+		return 0, true
+	}
+	return brokenOffPause << (n - 1), true
+}
+
+func (t *brokenOffTries) note(host string, err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.byHost == nil {
+		t.byHost = make(map[string]int)
+		t.last = make(map[string]error)
+	}
+	t.byHost[host]++
+	t.last[host] = err
+}
+
+// hosts lists the providers that broke off a body in this read, for the
+// next fetch to ask last.
+func (t *brokenOffTries) hosts() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var hs []string
+	for h := range t.byHost {
+		hs = append(hs, h)
+	}
+	slices.Sort(hs)
+	return hs
+}
+
+func (t *brokenOffTries) lastErr(host string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.last[host]
+}
+
+func (t *brokenOffTries) wasCapped() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.capped
+}
+
+// brokenOffCapError is the answer, without asking, for a provider that has
+// broken off maxBrokenOffTries bodies of the segment in this read. It does
+// not unwrap to the provider's connection error, so the failover call does
+// not close the connection and dial again: it stops at once. doFetch
+// hands the read the provider's last error in its place.
+type brokenOffCapError struct {
+	host string
+	last error
+}
+
+func (e *brokenOffCapError) Error() string {
+	return fmt.Sprintf("%s broke off the body %d times in this read; not asked again: %v", e.host, maxBrokenOffTries, e.last)
+}
+
 // fetchWithRetry fetches a single segment, retrying transient failures so a
 // momentary provider hiccup or stall does not tear down the whole stream.
 // Permanent failures (article-not-found) and cancellations return immediately.
@@ -1336,6 +1469,7 @@ func (sf *SegmentFetcher) fetchWithRetry(ctx context.Context, segIdx int) error 
 	if maxAttempts < 1 {
 		maxAttempts = 3
 	}
+	ctx, brokenOff := withBrokenOffTries(ctx)
 
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -1362,7 +1496,10 @@ func (sf *SegmentFetcher) fetchWithRetry(ctx context.Context, segIdx int) error 
 		// Don't retry permanent errors or cancellations, nor a partial
 		// answer this read pads in its buffer (a corrupt one is no 430):
 		// the next read asks the providers again.
-		if nntp.IsArticleNotFoundError(err) || sf.padsThisReadOnly(ctx, err) || ctx.Err() != nil || sf.ctx.Err() != nil {
+		// Nor a provider this read has stopped asking: it broke off the
+		// body every time it was asked.
+		if nntp.IsArticleNotFoundError(err) || sf.padsThisReadOnly(ctx, err) || ctx.Err() != nil || sf.ctx.Err() != nil ||
+			brokenOff.wasCapped() {
 			return err
 		}
 	}

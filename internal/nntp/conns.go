@@ -85,6 +85,18 @@ var errBodyNotConsumed = fmt.Errorf("yEnc decoder did not read the reply to its 
 // deadline, before its status line or partway through its body.
 var errStreamIdle = errors.New("no bytes arrived")
 
+// errBodyBrokenOff marks a BODY reply the provider stopped sending part-way:
+// part of it arrived, then the provider hung up or reset the connection
+// before the end. Not a stall (errStreamIdle), nor a close from our side.
+var errBodyBrokenOff = errors.New("the provider closed the connection part-way through the body")
+
+// IsBodyBrokenOff reports whether err is a BODY reply the provider began
+// and then broke off by closing the connection. Asking the same provider
+// again at once usually gets the same broken body.
+func IsBodyBrokenOff(err error) bool {
+	return errors.Is(err, errBodyBrokenOff)
+}
+
 func (b *bodyReader) Read(p []byte) (int, error) {
 	if b.c.bodyTail&respTerminatorMask == respTerminator {
 		// The reply's terminator has been handed over and the decoder
@@ -342,6 +354,11 @@ func (c *Connection) Close() error {
 
 func (c *Connection) IsClosed() bool {
 	return c.closed.Load()
+}
+
+// Host is the provider host this connection was dialed for.
+func (c *Connection) Host() string {
+	return c.address
 }
 
 func (c *Connection) authenticate() error {
@@ -646,6 +663,15 @@ func (c *Connection) requestBody(messageID string, idle time.Duration) (nntpyenc
 
 	res, err := c.nextBodyWithIdleDeadline(idle)
 	if err != nil {
+		// Part of the reply had arrived (the decoder drops a reply cut off
+		// mid-body, so its status line is not in res), then the provider
+		// hung up. Read before this function closes the connection
+		// itself: a close from our side (a cancelled caller, the idle
+		// janitor) is not the provider breaking off, nor is a pooled
+		// connection found closed before any byte arrived.
+		brokenOff := (res.StatusCode == 222 || res.StatusCode == 0) && c.firstReadNS != 0 && !c.closed.Load() &&
+			!errors.Is(err, errStreamIdle) && !errors.Is(err, errBodyNotConsumed) &&
+			!nntpyenc.IsCorruptArticle(err) && !isTimeoutLike(err) && isConnectionLike(err)
 		putBodyBuf(res.Data)
 		res.Data = nil
 		if errors.Is(err, errBodyNotConsumed) {
@@ -658,6 +684,9 @@ func (c *Connection) requestBody(messageID string, idle time.Duration) (nntpyenc
 			// Not one of the checks run at the terminator: the response
 			// may be half read.
 			_ = c.Close()
+		}
+		if brokenOff {
+			err = fmt.Errorf("%w: %w", errBodyBrokenOff, err)
 		}
 		if res.StatusCode == 0 {
 			return res, NewConnectionError(fmt.Errorf("failed to read body response: %w", err))
