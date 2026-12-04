@@ -1119,8 +1119,15 @@ func (s *Server) overlayOrphanScan(ctx context.Context, execute bool) (OverlayGC
 // overlay.DeleteEntry for a whole nzbID whose backing entry is gone
 // entirely, overlay.DeleteFile for an individual file superseded by a
 // re-grabbed twin under the same (entry, file) slot. A manual "clean up
-// ghosts" action - never runs automatically.
+// ghosts" action - never runs automatically. Refused while the post-restore
+// hold is on: the restored database may lack entries whose records (PAR2
+// patches, pad marks) the user still wants after restoring again. The count
+// route stays available.
 func (s *Server) handleOverlayGCOrphans(w http.ResponseWriter, r *http.Request) {
+	if s.manager.PostRestoreHold() {
+		utils.JSONResponse(w, map[string]string{"error": "the post-restore hold is on; release it on the Backups page first"}, http.StatusConflict)
+		return
+	}
 	result, err := s.overlayOrphanScan(r.Context(), true)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
