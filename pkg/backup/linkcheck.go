@@ -107,10 +107,10 @@ type LinkPlanInput struct {
 }
 
 // resolveTarget works out what restore would write for a row, and whether
-// the database still knows it.
-func resolveTarget(r LinkRow, mountRoot string, lk EntryLookup) (target, note string, resolved bool) {
+// the database still knows it. An error means the database could not answer.
+func resolveTarget(r LinkRow, mountRoot string, lk EntryLookup) (target, note string, resolved bool, err error) {
 	if r.Entry == "" || r.State == LinkExternal {
-		return r.Target, "", true
+		return r.Target, "", true, nil
 	}
 	mountRoot = strings.TrimRight(mountRoot, "/")
 	build := func(entry string) string {
@@ -120,19 +120,39 @@ func resolveTarget(r LinkRow, mountRoot string, lk EntryLookup) (target, note st
 		}
 		return t
 	}
-	okEntry := func(e string) bool { return lk.EntryExists(e) && (r.File == "" || lk.FileInEntry(e, r.File)) }
-	if okEntry(r.Entry) {
-		return build(r.Entry), "", true
+	okEntry := func(e string) (bool, error) {
+		exists, err := lk.EntryExists(e)
+		if err != nil || !exists || r.File == "" {
+			return exists, err
+		}
+		return lk.FileInEntry(e, r.File)
+	}
+	ok, err := okEntry(r.Entry)
+	if err != nil {
+		return build(r.Entry), "", false, err
+	}
+	if ok {
+		return build(r.Entry), "", true, nil
 	}
 	if r.EntryID != "" {
-		if e, ok := lk.EntryByID(r.EntryID); ok && okEntry(e) {
-			return build(e), "entry was renamed or replaced", true
+		if e, found := lk.EntryByID(r.EntryID); found {
+			ok, err := okEntry(e)
+			if err != nil {
+				return build(r.Entry), "", false, err
+			}
+			if ok {
+				return build(e), "entry was renamed or replaced", true, nil
+			}
 		}
 	}
-	if lk.EntryExists(r.Entry) {
-		return build(r.Entry), "file is not in the entry any more", false
+	exists, err := lk.EntryExists(r.Entry)
+	if err != nil {
+		return build(r.Entry), "", false, err
 	}
-	return build(r.Entry), "entry is no longer in the database", false
+	if exists {
+		return build(r.Entry), "file is not in the entry any more", false, nil
+	}
+	return build(r.Entry), "entry is no longer in the database", false, nil
 }
 
 // BuildLinkPlan classifies each manifest row in scope. It reads the disk with
@@ -148,11 +168,14 @@ func BuildLinkPlan(in LinkPlanInput) LinkPlan {
 		if !inScope(in.Scope, r.Path, r.Root) {
 			continue
 		}
-		target, note, resolved := resolveTarget(r, in.MountRoot, in.Lookup)
+		target, note, resolved, lerr := resolveTarget(r, in.MountRoot, in.Lookup)
 		row := LinkPlanRow{Path: r.Path, Target: target, Recorded: r.Target, EntryID: r.EntryID,
 			Arr: r.Arr, ArrItemID: r.ArrItemID, Note: note, MTime: r.MTime}
 		fi, err := in.FS.Lstat(r.Path)
 		switch {
+		case lerr != nil:
+			// Nothing is known about the target: an apply skips a conflict.
+			row.Class, row.Note = PlanConflict, "database not readable: "+lerr.Error()
 		case err == nil && fi.Mode()&fs.ModeSymlink != 0:
 			cur, rerr := in.FS.Readlink(r.Path)
 			if rerr != nil {
@@ -379,7 +402,8 @@ func BuildCleanupPlan(rows []LinkRow, f LinksCleanupFilter, now time.Time) Clean
 // longer a symlink, or that no longer points at the target recorded in the
 // plan, is left alone. So is a link the database no longer puts in its
 // group's state: a re-grab under the same name makes an old dead link live
-// again. A plan that was not built by this process is refused.
+// again. A database that cannot answer stops the run and keeps the link. A
+// plan that was not built by this process is refused.
 func ApplyCleanup(ctx context.Context, fsys LinkFS, lk EntryLookup, mountRoot string, plan CleanupPlan, groups []string) CleanupResult {
 	var res CleanupResult
 	targets, known := cleanupTargetsFor(plan.PlanID)
@@ -419,7 +443,13 @@ func ApplyCleanup(ctx context.Context, fsys LinkFS, lk EntryLookup, mountRoot st
 			if err != nil || cur != targets[p] {
 				continue
 			}
-			if state, _, _, _ := classifyTarget(cur, mountRoot, lk); state != g.State {
+			state, _, _, _, err := classifyTarget(cur, mountRoot, lk)
+			if err != nil {
+				res.Failed++
+				res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", p, err))
+				return res
+			}
+			if state != g.State {
 				if state == LinkLive {
 					res.LiveAgain++
 					res.Errors = append(res.Errors, p+": live again, link kept")

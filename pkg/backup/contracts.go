@@ -28,6 +28,9 @@ var (
 	ErrBusy = errors.New("backup: another backup is already running")
 	// ErrNotConfigured is returned when no backup folder is set (409).
 	ErrNotConfigured = errors.New("backup: no backup folder is configured")
+	// ErrDatabaseUnreadable is a link lookup the database could not answer,
+	// so nothing is known about the link (503).
+	ErrDatabaseUnreadable = errors.New("backup: database not readable, try again")
 )
 
 // Component names one part of a snapshot.

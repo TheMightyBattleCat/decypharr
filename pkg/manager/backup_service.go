@@ -2,10 +2,12 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"runtime/debug"
 	"sort"
 
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/pkg/backup"
 	"github.com/sirrobot01/decypharr/pkg/notifications"
@@ -192,18 +194,29 @@ func (m *Manager) backupRescan(ctx context.Context, arrName string, itemID int) 
 // backupEntryLookup answers the link classifier from the database alone.
 type backupEntryLookup struct{ st *storage.Storage }
 
-func (l backupEntryLookup) EntryExists(entry string) bool {
-	_, err := l.st.GetEntryItem(entry)
-	return err == nil
+// item reads an entry folder's record. Only a not-found answer gives a nil
+// item with no error: a closed store or a failed read says nothing about
+// whether the entry exists.
+func (l backupEntryLookup) item(entry string) (*storage.EntryItem, error) {
+	item, err := l.st.GetEntryItem(entry)
+	if errors.Is(err, appendstore.ErrKeyNotFound) {
+		return nil, nil
+	}
+	return item, err
 }
 
-func (l backupEntryLookup) FileInEntry(entry, file string) bool {
-	item, err := l.st.GetEntryItem(entry)
-	if err != nil {
-		return false
+func (l backupEntryLookup) EntryExists(entry string) (bool, error) {
+	item, err := l.item(entry)
+	return item != nil, err
+}
+
+func (l backupEntryLookup) FileInEntry(entry, file string) (bool, error) {
+	item, err := l.item(entry)
+	if item == nil {
+		return false, err
 	}
 	_, err = item.GetFile(file)
-	return err == nil
+	return err == nil, nil
 }
 
 // EntryID is the info hash of the entry's first file by name.

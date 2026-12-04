@@ -539,10 +539,10 @@ func stringsReader(s string) *strings.Reader { return strings.NewReader(s) }
 
 type noEntries struct{}
 
-func (noEntries) EntryExists(string) bool         { return false }
-func (noEntries) FileInEntry(_, _ string) bool    { return false }
-func (noEntries) EntryByID(string) (string, bool) { return "", false }
-func (noEntries) EntryID(string) string           { return "" }
+func (noEntries) EntryExists(string) (bool, error)      { return false, nil }
+func (noEntries) FileInEntry(_, _ string) (bool, error) { return false, nil }
+func (noEntries) EntryByID(string) (string, bool)       { return "", false }
+func (noEntries) EntryID(string) string                 { return "" }
 
 func TestStopWaitsForARunToFinish(t *testing.T) {
 	config.SetConfigPath(t.TempDir())

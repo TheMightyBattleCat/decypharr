@@ -66,6 +66,9 @@ func (s *Server) writeBackupError(w http.ResponseWriter, err error) {
 		status = http.StatusBadRequest
 	case errors.Is(err, backup.ErrBusy), errors.Is(err, backup.ErrNotConfigured):
 		status = http.StatusConflict
+	case errors.Is(err, backup.ErrDatabaseUnreadable):
+		status = http.StatusServiceUnavailable
+		s.logger.Warn().Err(err).Msg("Backup request failed")
 	case errors.Is(err, context.Canceled):
 		// The browser went away (page closed or reloaded); nothing failed.
 		s.logger.Debug().Err(err).Msg("Backup request cancelled by the client")

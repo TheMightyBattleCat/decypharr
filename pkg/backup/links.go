@@ -51,12 +51,13 @@ func (OSLinkFS) SetLinkTime(p string, t time.Time) error      { return setLinkTi
 func (OSLinkFS) Stat(p string) (fs.FileInfo, error)           { return os.Stat(p) }
 
 // EntryLookup answers the questions the classifier asks of the database. It
-// never touches the mount.
+// never touches the mount. An error means the database could not answer; it
+// is never the same as "not there".
 type EntryLookup interface {
 	// EntryExists reports whether an entry folder of that name exists.
-	EntryExists(entry string) bool
+	EntryExists(entry string) (bool, error)
 	// FileInEntry reports whether the entry has a file of that name.
-	FileInEntry(entry, file string) bool
+	FileInEntry(entry, file string) (bool, error)
 	// EntryByID finds an entry's current folder name from its id.
 	EntryByID(id string) (string, bool)
 	// EntryID returns the id of an entry, or "" when it is not known.
@@ -253,11 +254,12 @@ type ManifestInput struct {
 const allFolder = "__all__"
 
 // classifyTarget decides a link's state from its raw target string and the
-// database lookup alone.
-func classifyTarget(target, mountRoot string, lk EntryLookup) (state LinkState, entry, file, entryID string) {
+// database lookup alone. A lookup that fails gives ErrDatabaseUnreadable and
+// no state.
+func classifyTarget(target, mountRoot string, lk EntryLookup) (state LinkState, entry, file, entryID string, err error) {
 	mountRoot = strings.TrimRight(mountRoot, "/")
 	if mountRoot == "" || !strings.HasPrefix(target, mountRoot+"/"+allFolder+"/") {
-		return LinkExternal, "", "", ""
+		return LinkExternal, "", "", "", nil
 	}
 	rest := target[len(mountRoot)+len(allFolder)+2:]
 	parts := strings.SplitN(rest, "/", 2)
@@ -266,16 +268,26 @@ func classifyTarget(target, mountRoot string, lk EntryLookup) (state LinkState, 
 		file = parts[1]
 	}
 	if entry == "" {
-		return LinkExternal, "", "", ""
+		return LinkExternal, "", "", "", nil
 	}
-	if !lk.EntryExists(entry) {
-		return LinkEntryGone, entry, file, ""
+	exists, err := lk.EntryExists(entry)
+	if err != nil {
+		return "", entry, file, "", fmt.Errorf("%w: %w", ErrDatabaseUnreadable, err)
+	}
+	if !exists {
+		return LinkEntryGone, entry, file, "", nil
 	}
 	entryID = lk.EntryID(entry)
-	if file != "" && !lk.FileInEntry(entry, file) {
-		return LinkTargetGone, entry, file, entryID
+	if file != "" {
+		found, err := lk.FileInEntry(entry, file)
+		if err != nil {
+			return "", entry, file, "", fmt.Errorf("%w: %w", ErrDatabaseUnreadable, err)
+		}
+		if !found {
+			return LinkTargetGone, entry, file, entryID, nil
+		}
 	}
-	return LinkLive, entry, file, entryID
+	return LinkLive, entry, file, entryID, nil
 }
 
 // BuildManifest walks every root and returns the manifest. It uses Lstat and
@@ -318,7 +330,10 @@ func BuildManifest(ctx context.Context, in ManifestInput, p Progress) (*Manifest
 				row.Mode = uint32(fi.Mode().Perm())
 				row.MTime = fi.ModTime().UTC()
 			}
-			row.State, row.Entry, row.File, row.EntryID = classifyTarget(target, in.MountRoot, in.Lookup)
+			row.State, row.Entry, row.File, row.EntryID, err = classifyTarget(target, in.MountRoot, in.Lookup)
+			if err != nil {
+				return err
+			}
 			if row.State != LinkExternal {
 				row.MountRoot = strings.TrimRight(in.MountRoot, "/")
 			}

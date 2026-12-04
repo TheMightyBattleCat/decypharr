@@ -38,9 +38,9 @@ type fakeLookup struct {
 	ids   map[string]string          // id -> entry
 }
 
-func (l fakeLookup) EntryExists(e string) bool { _, ok := l.files[e]; return ok }
-func (l fakeLookup) FileInEntry(e, f string) bool {
-	return l.files[e][f]
+func (l fakeLookup) EntryExists(e string) (bool, error) { _, ok := l.files[e]; return ok, nil }
+func (l fakeLookup) FileInEntry(e, f string) (bool, error) {
+	return l.files[e][f], nil
 }
 func (l fakeLookup) EntryByID(id string) (string, bool) { e, ok := l.ids[id]; return e, ok }
 func (l fakeLookup) EntryID(e string) string {
