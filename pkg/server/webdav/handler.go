@@ -172,6 +172,10 @@ func (h *Handler) handleTorrentFolder(w http.ResponseWriter, r *http.Request) {
 	torrent := utils.PathUnescape(chi.URLParam(r, "torrent"))
 
 	currentInfo, children := h.manager.GetTorrentChildren(torrent)
+	if currentInfo == nil {
+		http.Error(w, "Not Found", http.StatusNotFound)
+		return
+	}
 	h.handler(currentInfo, children, w, r)
 }
 
