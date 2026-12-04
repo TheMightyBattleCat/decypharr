@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	json "github.com/bytedance/sonic"
 	"github.com/sirrobot01/decypharr/internal/config"
@@ -223,12 +224,13 @@ func (s *Server) tautulliAuth(next http.Handler) http.Handler {
 	})
 }
 
-// arrWebhookWarnOnce logs the unauthenticated-endpoint warning at most once
-// per process, the first time the endpoint is actually hit with no token
-// configured - not at startup, since config can change without a restart via
-// /api/config, and re-checking here always reflects the current value.
-var arrWebhookWarnedUnauthenticated bool
-var arrWebhookWarnedDeleteNoToken bool
+// These keep each no-token warning to once per process. It is logged the first
+// time the endpoint is actually hit with no token configured - not at startup,
+// since config can change without a restart via /api/config, and re-checking
+// per request always reflects the current value. Atomic because requests run
+// concurrently.
+var arrWebhookWarnedUnauthenticated atomic.Bool
+var arrWebhookWarnedDeleteNoToken atomic.Bool
 
 // handleRefreshWebhookToken generates a new Arr webhook token and saves it,
 // for the settings page's Generate/Refresh Token action.
@@ -293,8 +295,7 @@ func (s *Server) handleArrWebhook(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Invalid or missing token", http.StatusUnauthorized)
 			return
 		}
-	} else if !arrWebhookWarnedUnauthenticated {
-		arrWebhookWarnedUnauthenticated = true
+	} else if arrWebhookWarnedUnauthenticated.CompareAndSwap(false, true) {
 		s.logger.Warn().Msg("Arr webhook: no webhook_token configured - /webhooks/arr accepts any request")
 	}
 
@@ -328,8 +329,7 @@ func (s *Server) handleArrWebhook(w http.ResponseWriter, r *http.Request) {
 	if config.Get().WebhookToken == "" {
 		// Any caller can reach this route without a token, so a delete
 		// notice is not trusted to remove a download.
-		if !arrWebhookWarnedDeleteNoToken {
-			arrWebhookWarnedDeleteNoToken = true
+		if arrWebhookWarnedDeleteNoToken.CompareAndSwap(false, true) {
 			s.logger.Warn().Msg("Arr webhook: file delete ignored, no webhook_token configured")
 		}
 		w.WriteHeader(http.StatusOK)
