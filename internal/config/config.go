@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"cmp"
 	"crypto/rand"
 	"encoding/hex"
@@ -657,8 +658,10 @@ func (c *Config) loadConfig() error {
 		return fmt.Errorf("error reading config file: %w", err)
 	}
 
-	// Parse JSON
-	if err := json.Unmarshal(data, &c); err != nil {
+	// Parse JSON. Anything but an object is refused here: "null" decodes
+	// without an error, and the defaults would then be saved over the file.
+	object := bytes.HasPrefix(bytes.TrimLeft(data, " \t\r\n"), []byte("{"))
+	if !object || json.Unmarshal(data, c) != nil {
 		// The parser's error quotes the file text (secrets); leave it out.
 		return fmt.Errorf("config.json is not valid JSON (%s): fix it or restore it from a backup", configFile)
 	}
