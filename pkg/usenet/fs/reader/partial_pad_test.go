@@ -59,6 +59,7 @@ type ppProvider struct {
 	ln     net.Listener
 	mode   atomic.Int32
 	bodies atomic.Int32 // BODY commands for the faulted article
+	syntax atomic.Int32 // BODY commands answered 501: the ID held white space
 	wg     sync.WaitGroup
 }
 
@@ -118,6 +119,12 @@ func (p *ppProvider) serve(c net.Conn) {
 		cmd, arg, _ := strings.Cut(strings.TrimRight(line, "\r\n"), " ")
 		switch strings.ToUpper(cmd) {
 		case "BODY":
+			if strings.IndexFunc(arg, func(r rune) bool { return r <= 0x20 || r == 0x7f }) >= 0 {
+				// What a real server answers to two arguments.
+				p.syntax.Add(1)
+				_, _ = c.Write([]byte("501 syntax error\r\n"))
+				continue
+			}
 			part := 0
 			if s, ok := strings.CutPrefix(arg, "<pp-"); ok {
 				part, _ = strconv.Atoi(strings.TrimSuffix(s, "@test>"))
@@ -163,6 +170,12 @@ type ppEnv struct {
 // newPPEnv builds the two-provider client with retries per provider (-1:
 // the configured default).
 func newPPEnv(t *testing.T, retries int) *ppEnv {
+	t.Helper()
+	return newPPEnvIDs(t, retries, ppMessageID)
+}
+
+// newPPEnvIDs is newPPEnv with each segment's stored message ID from id.
+func newPPEnvIDs(t *testing.T, retries int, id func(int) string) *ppEnv {
 	t.Helper()
 	// The handshake deadline reads the cached clock; without its ticker it
 	// is the test binary's start time.
@@ -211,7 +224,7 @@ func newPPEnv(t *testing.T, retries int) *ppEnv {
 	segments := make([]SegmentMeta, ppSegCount)
 	for i := range segments {
 		segments[i] = SegmentMeta{
-			MessageID: ppMessageID(i), Number: i + 1, Bytes: ppSegSize,
+			MessageID: id(i), Number: i + 1, Bytes: ppSegSize,
 			StartOffset: int64(i * ppSegSize), EndOffset: int64((i+1)*ppSegSize - 1),
 		}
 	}

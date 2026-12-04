@@ -444,19 +444,40 @@ func (c *Connection) sendCommandArg(command, arg string) error {
 	return c.writer.Flush()
 }
 
-// errBadCommandArg refuses a command argument that would end the command
-// line early. A message ID holding CR LF sends a second command; the server
+// errBadCommandArg refuses a command argument that cannot go out as one
+// argument. A message ID holding CR LF sends a second command; the server
 // answers both, and the connection is left one reply behind for its next
-// user. Nothing is written, so the connection stays in step and can be
-// pooled. It is not an *Error: never read as a missing article or a dead
-// connection, and failover returns it at once.
-var errBadCommandArg = errors.New("command argument holds CR, LF or NUL; not sent")
+// user. A message ID holding a space or a tab goes out as two arguments: a
+// server answers 501, which reads as the provider refusing commands, or
+// echoes part of it, which reads as a reply out of step. Nothing is written,
+// so the connection stays in step and can be pooled. It is not an *Error:
+// never read as a missing article, a dead connection or a refusal by the
+// provider, and failover returns it at once.
+var errBadCommandArg = errors.New("command argument holds white space or a control character; not sent")
+
+// IsBadMessageIDError reports whether err is a message ID refused before it
+// was sent (see errBadCommandArg). No provider was asked about the article.
+func IsBadMessageIDError(err error) bool {
+	return errors.Is(err, errBadCommandArg)
+}
+
+// badCommandArg reports whether arg cannot be sent as command's argument.
+// A message ID (ARTICLE, BODY, HEAD, STAT) must be printable US-ASCII with
+// no space: any byte up to 0x20 or 0x7f is refused. Other commands refuse
+// only CR, LF and NUL, so a password holding a space still logs in.
+func badCommandArg(command, arg string) bool {
+	switch command {
+	case "ARTICLE", "BODY", "HEAD", "STAT":
+		return strings.IndexFunc(arg, func(r rune) bool { return r <= 0x20 || r == 0x7f }) >= 0
+	}
+	return strings.ContainsAny(arg, "\r\n\x00")
+}
 
 // writeCommandArg buffers one command line without flushing it or touching
-// the connection's deadlines. An argument holding CR, LF or NUL is refused
+// the connection's deadlines. An argument badCommandArg refuses is refused
 // before anything is buffered.
 func (c *Connection) writeCommandArg(command, arg string) error {
-	if strings.ContainsAny(arg, "\r\n\x00") {
+	if badCommandArg(command, arg) {
 		return fmt.Errorf("%s %q: %w", command, arg, errBadCommandArg)
 	}
 	if _, err := c.writer.WriteString(command); err != nil {
@@ -1033,9 +1054,9 @@ var errStatDesync = errors.New("STAT pipeline replies out of step with commands"
 // last one, bytes left over after it, a reply that is neither 223 nor
 // not-found, a 223 echoing a message ID other than asked, or a transport
 // error fails the whole window as a connection error. The connection is
-// then unusable and the caller must release it. A message ID holding CR, LF
-// or NUL fails the window with errBadCommandArg before anything is written;
-// the connection is still usable.
+// then unusable and the caller must release it. A message ID badCommandArg
+// refuses fails the window with errBadCommandArg before anything is
+// written; the connection is still usable.
 func (c *Connection) StatBatch(messageIDs []string) ([]StatResult, time.Duration, error) {
 	results := make([]StatResult, len(messageIDs))
 	for i, id := range messageIDs {
@@ -1059,7 +1080,7 @@ func (c *Connection) StatBatch(messageIDs []string) ([]StatResult, time.Duration
 	asked := make([]string, len(messageIDs))
 	for i, id := range messageIDs {
 		asked[i] = FormatMessageID(id)
-		if strings.ContainsAny(asked[i], "\r\n\x00") {
+		if badCommandArg("STAT", asked[i]) {
 			err := fmt.Errorf("STAT %q: %w", asked[i], errBadCommandArg)
 			for j := range results {
 				results[j].Error = err

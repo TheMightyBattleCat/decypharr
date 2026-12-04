@@ -49,6 +49,12 @@ type fakeNNTP struct {
 	extraReply map[string]string
 	dates      atomic.Int64 // DATE commands received
 	accepts    atomic.Int64 // connections accepted
+
+	// strictArgs answers 501 (syntax error), as a real server does, to a
+	// STAT or BODY whose line holds white space or a control character
+	// after the command; spacedArgs counts them.
+	strictArgs bool
+	spacedArgs atomic.Int64
 }
 
 func startFakeNNTP(t *testing.T, delay time.Duration, missing ...string) *fakeNNTP {
@@ -96,6 +102,13 @@ func (s *fakeNNTP) serve(conn net.Conn) {
 			return
 		}
 		line = strings.TrimRight(line, "\r\n")
+		if cmd, arg, _ := strings.Cut(line, " "); s.strictArgs && (cmd == "STAT" || cmd == "BODY") &&
+			strings.IndexFunc(arg, func(r rune) bool { return r <= 0x20 || r == 0x7f }) >= 0 {
+			s.spacedArgs.Add(1)
+			_, _ = w.WriteString("501 syntax error\r\n")
+			_ = w.Flush()
+			continue
+		}
 		switch {
 		case strings.HasPrefix(line, "STAT "):
 			if s.dropAfter > 0 && served >= s.dropAfter {
