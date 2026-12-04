@@ -38,15 +38,28 @@ func newDamageTestStorage(t *testing.T) string {
 }
 
 // appendZeros extends a store file with zero bytes: the size grew but the
-// data never reached the disk.
+// data never reached the disk. The store drops such a tail and keeps every
+// record before it.
 func appendZeros(t *testing.T, path string, n int) {
+	t.Helper()
+	appendBytes(t, path, make([]byte, n))
+}
+
+// appendDamage extends a store file with a zero record length followed by
+// a byte that is not zero: not an unwritten tail, so the store refuses it.
+func appendDamage(t *testing.T, path string) {
+	t.Helper()
+	appendBytes(t, path, append(make([]byte, 64), 1))
+}
+
+func appendBytes(t *testing.T, path string, data []byte) {
 	t.Helper()
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if _, err := f.Write(make([]byte, n)); err != nil {
+	if _, err := f.Write(data); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -71,7 +84,7 @@ func TestDamagedRebuildableStoreIsMovedAsideAndStartedEmpty(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir := newDamageTestStorage(t)
 			path := filepath.Join(dir, name+".db")
-			appendZeros(t, path, 64)
+			appendDamage(t, path)
 			damaged, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
@@ -127,8 +140,8 @@ func TestDamagedLibraryStoreStopsStartAndNamesTheFile(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		{"queue", func(t *testing.T, path string) { appendZeros(t, path, 64) }},
-		{"pending_deletes", func(t *testing.T, path string) { appendZeros(t, path, 64) }},
+		{"queue", func(t *testing.T, path string) { appendDamage(t, path) }},
+		{"pending_deletes", func(t *testing.T, path string) { appendDamage(t, path) }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -185,5 +198,96 @@ func TestLockedStoreIsNotMovedAside(t *testing.T) {
 	runs, err := open.ListRepairRuns()
 	if err != nil || len(runs) != 1 {
 		t.Fatalf("repair runs in the open storage: %d, %v; want 1", len(runs), err)
+	}
+}
+
+// A store whose file ends in zeros where the next record should start lost
+// only writes that never reached the disk. The start keeps every record
+// before the zeros, for the library stores and the rebuildable ones alike
+// (nothing is moved aside), and the store takes the next write.
+func TestZeroTailKeepsEveryRecordAndStarts(t *testing.T) {
+	for _, name := range []string{"entries", "queue", "pending_deletes", "repair_runs", "regrab_guard"} {
+		for _, n := range []int{4, 64, 4096} {
+			dir := newDamageTestStorage(t)
+			seed, err := NewStorage(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := seed.AddQueue(&Entry{InfoHash: "q1", Name: "Queued", Protocol: "nzb", AddedOn: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+			if err := seed.SavePendingDelete(&PendingDelete{InfoHash: "d1"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := seed.SaveRegrabGuardRecord(&RegrabGuardRecord{Identity: "g1"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := seed.Close(); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, name+".db")
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			appendZeros(t, path, n)
+
+			s, err := NewStorage(dir)
+			if err != nil {
+				t.Fatalf("%s.db with %d zero bytes after its last record: the start fails: %v", name, n, err)
+			}
+			if copies := corruptCopies(t, dir); len(copies) != 0 {
+				t.Errorf("%s.db with %d zero bytes: moved aside %v", name, n, copies)
+			}
+			if got := s.storeByName(name).Len(); got != 1 {
+				t.Errorf("%s.db with %d zero bytes: %d records after the start, want 1", name, n, got)
+			}
+			if after, err := os.Stat(path); err != nil || after.Size() != info.Size() {
+				t.Errorf("%s.db with %d zero bytes: zeros not cut off (err %v)", name, n, err)
+			}
+			if name == "entries" {
+				if err := s.AddOrUpdate(&Entry{InfoHash: "after", Name: "After", Protocol: "nzb", AddedOn: time.Now(),
+					Files: map[string]*File{"b.mkv": {Name: "b.mkv", Size: 1}}}); err != nil {
+					t.Fatalf("entries.db with %d zero bytes: write after the start: %v", n, err)
+				}
+			}
+			_ = s.Close()
+
+			if name != "entries" {
+				continue
+			}
+			again, err := NewStorage(dir)
+			if err != nil {
+				t.Fatalf("entries.db with %d zero bytes: second start: %v", n, err)
+			}
+			if _, err := again.Get("after"); err != nil || again.storeByName("entries").Len() != 2 {
+				t.Errorf("entries.db with %d zero bytes: after the second start %d entries, the new one: %v",
+					n, again.storeByName("entries").Len(), err)
+			}
+			_ = again.Close()
+		}
+	}
+}
+
+// A store file cut before any of its header reached the disk (all zeros,
+// shorter than a header) holds nothing: the start writes it again.
+func TestAllZeroShortStoreFileStarts(t *testing.T) {
+	for _, name := range []string{"entries", "pending_deletes", "repair_runs"} {
+		dir := newDamageTestStorage(t)
+		path := filepath.Join(dir, name+".db")
+		if err := os.WriteFile(path, make([]byte, 8), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		s, err := NewStorage(dir)
+		if err != nil {
+			t.Fatalf("%s.db holding 8 zero bytes: the start fails: %v", name, err)
+		}
+		if copies := corruptCopies(t, dir); len(copies) != 0 {
+			t.Errorf("%s.db holding 8 zero bytes: moved aside %v", name, copies)
+		}
+		if got := s.storeByName(name).Len(); got != 0 {
+			t.Errorf("%s.db holding 8 zero bytes: %d records, want 0", name, got)
+		}
+		_ = s.Close()
 	}
 }

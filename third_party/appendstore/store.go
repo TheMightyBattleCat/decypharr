@@ -78,6 +78,12 @@ type Options struct {
 	// aborts Open and leaves the log in its original format. Optional.
 	OnMigrate func(MigrationInfo) error
 
+	// OnZeroTail is called when Open drops zero bytes where the next record,
+	// or the header of a store whose creation was cut off, should be. Every
+	// record before them is kept. The file grew but its data never reached
+	// the disk; report it, because it means writes were lost. Optional.
+	OnZeroTail func(ZeroTailInfo)
+
 	// NoMigrationBackup skips the copy Open keeps of a pre-migration log.
 	// Migrating is one-way — a build that predates the new format refuses to
 	// read a migrated log — so only set this where the caller has its own way
@@ -94,6 +100,17 @@ type MigrationInfo struct {
 	// Backup is the copy of the original log, or "" when NoMigrationBackup is
 	// set. Report it: it is what a downgrade restores.
 	Backup string
+}
+
+// ZeroTailInfo describes zero bytes Open cut off the end of a log.
+type ZeroTailInfo struct {
+	// Path is the store path.
+	Path string
+	// Offset is where the zeros started and the log now ends (0 for a header
+	// that never landed, which Open writes again).
+	Offset int64
+	// Bytes is how many zero bytes were dropped.
+	Bytes int64
 }
 
 // Store is an append-only storage engine.
@@ -209,6 +226,9 @@ func Open(path string, options Options) (*Store, error) {
 		_ = lock.release()
 		cancel()
 		return nil, fmt.Errorf("failed to recover from log: %w", err)
+	}
+	if s.log.zeroTail != nil && options.OnZeroTail != nil {
+		options.OnZeroTail(*s.log.zeroTail)
 	}
 
 	// An old header cannot accept a current record. Migrate it before the store

@@ -152,6 +152,11 @@ type appendLog struct {
 	// front of them and leave the rest to be read as a record at the next
 	// open, so every later append is refused until the log is reopened.
 	broken error
+
+	// zeroTail is set when opening or scanning the log dropped zero bytes
+	// where a record or the header should be (see Iterate and
+	// openAppendLogFile). Store.Open reports it through Options.OnZeroTail.
+	zeroTail *ZeroTailInfo
 }
 
 // defaultMapSlack is the address-space headroom mapped beyond the end of the
@@ -180,7 +185,26 @@ func openAppendLogFile(path string) (*appendLog, error) {
 		return nil, err
 	}
 	log := &appendLog{file: file, path: path, mapSlack: defaultMapSlack, version: logVersion}
-	if info.Size() == 0 {
+	size := info.Size()
+	if size > 0 && size < logHeaderSize {
+		// A file shorter than the header cannot hold a record. When none of
+		// its bytes landed (all zero), it is a store whose creation was cut
+		// off: start it again. Anything else is left to readHeader to refuse.
+		zero, err := zeroRange(file, 0, size)
+		if err != nil {
+			_ = file.Close()
+			return nil, err
+		}
+		if zero {
+			if err := file.Truncate(0); err != nil {
+				_ = file.Close()
+				return nil, fmt.Errorf("recreate a header that never landed: %w", err)
+			}
+			log.zeroTail = &ZeroTailInfo{Path: path, Offset: 0, Bytes: size}
+			size = 0
+		}
+	}
+	if size == 0 {
 		if err := log.writeHeader(); err != nil {
 			_ = file.Close()
 			return nil, err
@@ -191,7 +215,7 @@ func openAppendLogFile(path string) (*appendLog, error) {
 			_ = file.Close()
 			return nil, err
 		}
-		log.writePos = info.Size()
+		log.writePos = size
 	}
 	log.remap()
 	return log, nil
@@ -770,7 +794,21 @@ func (l *appendLog) Iterate(fn func(*logRecord) error) error {
 			record, nextPos, err = readLegacyRecordFrom(r, pos, l.version, fixed[:8], &stringScratch)
 		}
 		if err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			// A zero length where a record should start, with nothing but
+			// zeros from there to the end, is a file that grew while its data
+			// never reached the disk (a crash on a filesystem that does not
+			// order data before size). Every record before it is whole, so it
+			// is dropped like a torn record. A zero length followed by any
+			// other byte is still corruption.
+			zeroTail := false
+			if errors.Is(err, errZeroRecordLength) {
+				zero, zeroErr := zeroRange(l.file, pos, fileSize)
+				if zeroErr != nil {
+					return errors.Join(fmt.Errorf("%w at offset %d: %v", ErrCorruptedData, pos, err), zeroErr)
+				}
+				zeroTail = zero
+			}
+			if zeroTail || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				// Discarding the incomplete record repairs the log, and a repair
 				// is a write. A log that needs a feature this build does not know
 				// keeps its bytes: stop at the torn record and serve what came
@@ -778,6 +816,9 @@ func (l *appendLog) Iterate(fn func(*logRecord) error) error {
 				if l.unknownReadOnly() == 0 {
 					if truncateErr := l.file.Truncate(pos); truncateErr != nil {
 						return errors.Join(err, fmt.Errorf("truncate incomplete record: %w", truncateErr))
+					}
+					if zeroTail {
+						l.zeroTail = &ZeroTailInfo{Path: l.path, Offset: pos, Bytes: fileSize - pos}
 					}
 				}
 				l.writePos = pos
@@ -796,6 +837,33 @@ func (l *appendLog) Iterate(fn func(*logRecord) error) error {
 	return nil
 }
 
+// errZeroRecordLength is the error readRecordFrom gives for a record length
+// of 0. Iterate checks whether zeros run from there to the end of the file.
+var errZeroRecordLength = errors.New("invalid record length 0")
+
+// zeroRange reports whether every byte of file in [start, end) is zero. It
+// reads in chunks: a file that grew without its data can be large.
+func zeroRange(file *os.File, start, end int64) (bool, error) {
+	buf := make([]byte, 64<<10)
+	for pos := start; pos < end; {
+		n := int64(len(buf))
+		if end-pos < n {
+			n = end - pos
+		}
+		read, err := file.ReadAt(buf[:n], pos)
+		for _, b := range buf[:read] {
+			if b != 0 {
+				return false, nil
+			}
+		}
+		if err != nil && !(errors.Is(err, io.EOF) && int64(read) == n) {
+			return false, fmt.Errorf("read the tail at offset %d: %w", pos, err)
+		}
+		pos += int64(read)
+	}
+	return true, nil
+}
+
 // readRecordFrom reads one version 4 or version 5 record. The two differ only
 // in whether the extension area may be non-empty, so one reader serves both.
 func readRecordFrom(r *bufio.Reader, startPos int64, fixed []byte, keyScratch, attributesScratch, extensionsScratch *[]byte, copyScratch []byte) (*logRecord, int64, error) {
@@ -805,6 +873,9 @@ func readRecordFrom(r *bufio.Reader, startPos int64, fixed []byte, keyScratch, a
 	}
 	pos += 4
 	recordLength := binary.LittleEndian.Uint32(fixed[:4])
+	if recordLength == 0 {
+		return nil, 0, errZeroRecordLength
+	}
 	if recordLength < recordMinimumLength {
 		return nil, 0, fmt.Errorf("invalid record length %d", recordLength)
 	}

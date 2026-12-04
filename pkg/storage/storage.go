@@ -148,6 +148,16 @@ func NewStorage(dbPath string) (*Storage, error) {
 				Msg("Upgrading database format. Older Decypharr builds cannot read it; restore the backup to go back")
 			return nil
 		},
+		// A file that ends in zeros lost writes that never reached the disk
+		// (a crash on a filesystem that does not order data before size).
+		// The records before them are kept; say what was dropped.
+		OnZeroTail: func(info appendstore.ZeroTailInfo) {
+			log.Warn().
+				Str("database", info.Path).
+				Int64("offset", info.Offset).
+				Int64("bytes", info.Bytes).
+				Msg("Database ended in zero bytes where data should be: dropped them and kept every record before them. Writes made just before the last stop may be lost")
+		},
 	}
 
 	itemStores, err := createItemStores(dbPath, baseOptions, log)
