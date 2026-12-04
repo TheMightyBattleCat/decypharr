@@ -2412,7 +2412,8 @@ func (c *Client) SpeedTest(ctx context.Context, providerHost string, messageID s
 	}(conn)
 
 	// Measure latency using ping (true network RTT)
-	pingStart := utils.Now()
+	// time.Now, not the cached utils.Now: that one lags by up to 500 ms.
+	pingStart := time.Now()
 	if err := conn.ping(); err != nil {
 		result.Error = fmt.Sprintf("ping failed: %v", err)
 		c.speedTestResults.Store(providerHost, result)
@@ -2427,7 +2428,7 @@ func (c *Client) SpeedTest(ctx context.Context, providerHost string, messageID s
 	}
 
 	// Download the segment to measure actual speed
-	downloadStart := utils.Now()
+	downloadStart := time.Now()
 	data, err := conn.GetBody(messageID)
 	downloadDuration := time.Since(downloadStart)
 
