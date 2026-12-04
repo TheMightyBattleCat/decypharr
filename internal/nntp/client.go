@@ -355,6 +355,7 @@ func (c *Client) put(conn *Connection, provider config.UsenetProvider) {
 	}
 
 	pp.activeConns.Delete(conn) // Deregister from active tracking
+	c.endExploreTurn(conn)
 
 	// Don't return closed connections to pool
 	if conn.IsClosed() {
@@ -393,6 +394,7 @@ func (c *Client) put(conn *Connection, provider config.UsenetProvider) {
 func (c *Client) release(conn *Connection) {
 	if conn != nil {
 		_ = conn.Close()
+		c.endExploreTurn(conn)
 		if pp, ok := c.pools[conn.address]; ok {
 			pp.activeConns.Delete(conn) // Deregister from active tracking
 			<-pp.slots                  // Release slot
@@ -1158,7 +1160,14 @@ func (c *Client) getAnyAvailableConnection(ctx context.Context, exclusions provi
 	// far slower than the others is tried after them (body_routing.go).
 	eligibleCount := 0
 	var scanErr error
-	for _, provider := range c.bodyScanOrder(time.Now()) {
+	order, turn := c.bodyScanTurn(time.Now())
+	defer func() {
+		// The explorer turn went to no connection from its provider.
+		if turn != nil {
+			turn.giveBack()
+		}
+	}()
+	for _, provider := range order {
 		if c.providerTier(ctx, provider) != target || exclusions.excludes(provider) {
 			continue
 		}
@@ -1176,6 +1185,9 @@ func (c *Client) getAnyAvailableConnection(ctx context.Context, exclusions provi
 				<-pp.slots // Release slot on error
 				scanErr = err
 				continue // Try next provider
+			}
+			if turn != nil && turn.host == provider.Host {
+				conn.explore, turn = turn, nil
 			}
 			return conn, provider, nil
 		default:

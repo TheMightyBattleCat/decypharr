@@ -179,13 +179,51 @@ func (b *bodyThroughput) usable(now time.Time) int64 {
 }
 
 // tryExplore lets one fetch through to a deferred primary whose sample has gone
-// stale, at most once per bodyExploreAfter.
-func (b *bodyThroughput) tryExplore(now time.Time) bool {
+// stale, at most once per bodyExploreAfter. It returns the turn taken, or nil.
+func (b *bodyThroughput) tryExplore(host string, now time.Time) *bodyExploreTurn {
 	last := b.exploredAt.Load()
 	if last != 0 && now.Sub(time.Unix(0, last)) < bodyExploreAfter {
-		return false
+		return nil
 	}
-	return b.exploredAt.CompareAndSwap(last, now.UnixNano())
+	if !b.exploredAt.CompareAndSwap(last, now.UnixNano()) {
+		return nil
+	}
+	return &bodyExploreTurn{host: host, b: b, prev: last, at: now.UnixNano()}
+}
+
+// bodyExploreTurn is the one fetch let through to re-measure a deferred
+// primary: the provider, and the explore mark taken (at) over the one before
+// (prev).
+//
+// The acquisition that takes the turn does not know what its caller will send.
+// A STAT, or a body under bodySampleMinBytes, records no sample, and the
+// primary would stay deferred another bodyExploreAfter although it may be fast
+// again. So the turn rides on the connection it was handed with, and goes back
+// when that checkout ends without a sample (endExploreTurn), or at once when
+// the scan handed the connection to another provider.
+type bodyExploreTurn struct {
+	host     string
+	b        *bodyThroughput
+	prev, at int64
+}
+
+// giveBack puts the explore mark back as it was, so the next acquisition takes
+// the turn - unless another turn has been taken since.
+func (t *bodyExploreTurn) giveBack() {
+	t.b.exploredAt.CompareAndSwap(t.at, t.prev)
+}
+
+// endExploreTurn ends the explorer turn conn was handed with, if any: when the
+// checkout recorded no body sample, the turn goes back.
+func (c *Client) endExploreTurn(conn *Connection) {
+	t := conn.explore
+	if t == nil {
+		return
+	}
+	conn.explore = nil
+	if t.b.sampledAt.Load() < t.at {
+		t.giveBack()
+	}
 }
 
 // recordBody records a body download against provider host.
@@ -266,30 +304,36 @@ func (c *Client) takeBodyVerdicts(now time.Time) *bodyScan {
 	return &bodyScan{at: now.UnixNano(), deferred: deferred, order: c.orderDeferring(deferred)}
 }
 
-// bodyScanOrder is the order getAnyAvailableConnection's non-blocking scan
+// bodyScanTurn gives the order getAnyAvailableConnection's non-blocking scan
 // tries providers in: priority order, except that deferred primaries move to
 // just after the last remaining primary, fastest of them first. Backups keep
-// their places. Returns c.providers itself when nothing is deferred.
-func (c *Client) bodyScanOrder(now time.Time) []config.UsenetProvider {
+// their places. Returns c.providers itself when nothing is deferred. When a
+// stale deferred primary is let through at its priority position, the turn
+// is returned too; the caller hands it on with the connection or gives it
+// back.
+func (c *Client) bodyScanTurn(now time.Time) ([]config.UsenetProvider, *bodyExploreTurn) {
 	s := c.bodyScan.Load()
 	if s == nil || now.UnixNano()-s.at >= int64(bodyVerdictEvery) || now.UnixNano() < s.at {
 		s = c.takeBodyVerdicts(now)
 		c.bodyScan.Store(s)
 	}
 	if s.deferred == 0 {
-		return s.order
+		return s.order, nil
 	}
 	for i, p := range c.providers {
 		if i >= 64 || s.deferred&(1<<i) == 0 {
 			continue
 		}
 		b := &c.pools[p.Host].body
-		if b.usable(now) == 0 && b.tryExplore(now) {
+		if b.usable(now) != 0 {
+			continue
+		}
+		if turn := b.tryExplore(p.Host, now); turn != nil {
 			// This one acquisition measures the stale primary again.
-			return c.orderDeferring(s.deferred &^ (1 << i))
+			return c.orderDeferring(s.deferred &^ (1 << i)), turn
 		}
 	}
-	return s.order
+	return s.order, nil
 }
 
 // orderDeferring is c.providers with the primaries in deferred moved to just

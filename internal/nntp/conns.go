@@ -327,6 +327,10 @@ type Connection struct {
 	// long it took from sending BODY to the end of the body, for the owning
 	// client's body routing (body_routing.go). Nil outside a client pool.
 	onBody func(n int64, d time.Duration)
+
+	// explore is the body-routing explorer turn this checkout was handed
+	// with (body_routing.go), nil otherwise. Ended on put or release.
+	explore *bodyExploreTurn
 }
 
 func (c *Connection) Close() error {
