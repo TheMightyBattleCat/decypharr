@@ -26,6 +26,18 @@ func stubNZBProviders(t *testing.T, ready func() (bool, string)) {
 
 func providersReady() (bool, string) { return true, "" }
 
+// parserError is the error the real parser gives for content, as the queued
+// parse hands it to retryNZBParse. The content must fail before any NNTP work:
+// the parser has no client.
+func parserError(t *testing.T, content string) error {
+	t.Helper()
+	_, _, err := parser.NewParser(nil, 1, zerolog.Nop()).Parse(t.Context(), "release", []byte(content))
+	if err == nil {
+		t.Fatalf("parsed %q, want an error", content)
+	}
+	return err
+}
+
 func TestRetryNZBParseOnlyRetriesErrorsThatMayPass(t *testing.T) {
 	stubNZBProviders(t, providersReady)
 	m := &Manager{logger: zerolog.Nop()}
@@ -44,6 +56,9 @@ func TestRetryNZBParseOnlyRetriesErrorsThatMayPass(t *testing.T) {
 	}{
 		{"dead release", fmt.Errorf("stat: %w", parser.ErrReleaseUnavailable), t.Context},
 		{"invalid NZB", fmt.Errorf("%w: missing <nzb> tag", usenet.ErrInvalidNZB), t.Context},
+		{"malformed XML", parserError(t, "<nzb><file subject=\"a\x00b\"></file></nzb>"), t.Context},
+		{"no valid message ID", parserError(t, `<nzb><file subject="one.bin" poster="p"><segments>`+
+			`<segment bytes="100" number="1">a b@test</segment></segments></file></nzb>`), t.Context},
 		{"stopping", transient, func() context.Context {
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()

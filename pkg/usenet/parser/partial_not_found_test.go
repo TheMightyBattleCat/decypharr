@@ -62,6 +62,9 @@ func TestPartialNotFoundAtFirstStatIsCouldNotCheck(t *testing.T) {
 		if errors.Is(err, ErrReleaseUnavailable) {
 			t.Fatalf("partial 430 tagged ErrReleaseUnavailable (posting marked dead, Arr blocklists): %v", err)
 		}
+		if errors.Is(err, ErrInvalidNZB) {
+			t.Fatalf("partial 430 tagged ErrInvalidNZB (failed without another parse): %v", err)
+		}
 		// Not ErrReleaseUnavailable is what retryNZBParse needs to parse the
 		// NZB again; the cause stays readable for the log.
 		if !errors.Is(err, statErr) || !nntp.IsPartialNotFound(err) {

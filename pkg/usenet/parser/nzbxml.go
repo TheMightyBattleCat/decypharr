@@ -14,6 +14,11 @@ import (
 	"golang.org/x/net/html/charset"
 )
 
+// ErrInvalidNZB marks a parse that failed on the NZB's own content. Parsing
+// the same content again cannot help, unlike a provider or connection error
+// during the parse.
+var ErrInvalidNZB = errors.New("invalid NZB content")
+
 // parseNZB is nzbparser.Parse with two changes.
 //
 // It sorts files and segments stably, so files sharing a subject file number
@@ -40,6 +45,8 @@ func parseNZB(r io.Reader) (nzb *nzbparser.Nzb, dropped []string, err error) {
 // Segment message IDs are cleaned the same way (see cleanSegmentIDs); badIDs
 // names each file dropped for an ID that cannot be sent, with the reason. An
 // NZB left with no file that way is an error.
+//
+// Both errors match ErrInvalidNZB.
 func parseNZBWithPasswords(r io.Reader) (nzb *nzbparser.Nzb, dropped, badIDs, passwords []string, err error) {
 	var x struct {
 		XMLName  xml.Name           `xml:"nzb"`
@@ -51,11 +58,11 @@ func parseNZBWithPasswords(r io.Reader) (nzb *nzbparser.Nzb, dropped, badIDs, pa
 	decoder.CharsetReader = charset.NewReaderLabel
 	decoder.Strict = false // as nzbparser: ignore unknown or malformed character entities
 	if err := decoder.Decode(&x); err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("unable to parse NZB file: %s", err.Error())
+		return nil, nil, nil, nil, fmt.Errorf("%w: unable to parse NZB file: %s", ErrInvalidNZB, err.Error())
 	}
 	files, badIDs := cleanSegmentIDs(x.Files)
 	if len(files) == 0 && len(badIDs) > 0 {
-		return nil, nil, badIDs, nil, fmt.Errorf("unable to parse NZB file: no file has valid message IDs (%s)", badIDs[0])
+		return nil, nil, badIDs, nil, fmt.Errorf("%w: unable to parse NZB file: no file has valid message IDs (%s)", ErrInvalidNZB, badIDs[0])
 	}
 
 	nzb = &nzbparser.Nzb{Comment: x.Comment, Meta: make(map[string]string, len(x.Metadata))}
