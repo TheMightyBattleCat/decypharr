@@ -827,17 +827,6 @@ class ConfigManager {
                     <div>
                         <label class="label cursor-pointer justify-start gap-2">
                             <input type="checkbox" class="checkbox checkbox-primary" 
-                                   name="debrid[${index}].add_samples" id="debrid[${index}].add_samples">
-                             <div>
-                                <span class=" font-medium">Add Samples</span>
-                                <div class="label-text-alt">Include sample files</div>
-                            </div>
-                        </label>
-                    </div>
-
-                    <div>
-                        <label class="label cursor-pointer justify-start gap-2">
-                            <input type="checkbox" class="checkbox checkbox-primary" 
                                    name="debrid[${index}].unpack_rar" id="debrid[${index}].unpack_rar">
                              <div>
                                 <span class="font-medium">Unpack RAR</span>
@@ -1774,7 +1763,6 @@ class ConfigManager {
             const proxyInput = getField('proxy');
             const downloadUncachedInput = getField('download_uncached');
             const unpackRarInput = getField('unpack_rar');
-            const addSamplesInput = getField('add_samples');
             const userAgentInput = getField('user_agent');
             const downloadKeysTextarea = getField('download_api_keys');
             const torrentsRefreshIntervalInput = getField('torrents_refresh_interval');
@@ -1782,7 +1770,7 @@ class ConfigManager {
             const autoExpireLinksAfterInput = getField('auto_expire_links_after');
 
             if (!nameInput || !providerInput || !apiKeyInput || !rateLimitInput || !repairRateLimitInput || !downloadRateLimitInput ||
-                !minimumFreeSlotInput || !proxyInput || !downloadUncachedInput || !unpackRarInput || !addSamplesInput ||
+                !minimumFreeSlotInput || !proxyInput || !downloadUncachedInput || !unpackRarInput ||
                 !userAgentInput || !torrentsRefreshIntervalInput || !downloadLinksRefreshIntervalInput || !autoExpireLinksAfterInput) {
                 return;
             }
@@ -1798,12 +1786,13 @@ class ConfigManager {
                 proxy: proxyInput.value,
                 download_uncached: downloadUncachedInput.checked,
                 unpack_rar: unpackRarInput.checked,
-                add_samples: addSamplesInput.checked,
                 user_agent: userAgentInput.value
             };
 
-            // Handle download API keys
-            if (downloadKeysTextarea && downloadKeysTextarea.value.trim()) {
+            // Download API keys: always sent, so clearing the box clears
+            // them (an empty list means the main API key); a save keeps any
+            // key it leaves out.
+            if (downloadKeysTextarea) {
                 debrid.download_api_keys = downloadKeysTextarea.value
                     .split('\n')
                     .map(key => key.trim())

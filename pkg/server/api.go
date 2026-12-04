@@ -1,6 +1,7 @@
 package server
 
 import (
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"github.com/sirrobot01/decypharr/pkg/backup"
@@ -512,6 +513,10 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 
 		keepUnsentArrWantedSearch(body, current.Arrs, newConfig.Arrs)
+		if err := keepUnsentDebridKeys(body, current.Debrids, newConfig.Debrids); err != nil {
+			invalid = true
+			return fmt.Errorf("Invalid request body: %w", err)
+		}
 		if err := validateArrWantedSearch(newConfig.Arrs); err != nil {
 			invalid = true
 			return err
@@ -564,6 +569,54 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	utils.JSONResponse(w, map[string]any{"status": "success", "restarted": restarted}, http.StatusOK)
+}
+
+// keepUnsentDebridKeys gives each posted debrid every key the request left
+// out, from the live entry with the same name. config.MergeJSON replaces
+// arrays whole, and the Settings card has inputs for only some keys, so
+// without this a save reset the rest: the torrent limit, the worker count
+// and the deprecated per-debrid folder, rclone and directory settings. A
+// key the request sends, even as zero or empty, replaces the live value.
+// next is the decoded debrids list, index-aligned with body's.
+func keepUnsentDebridKeys(body []byte, live, next []config.Debrid) error {
+	var patch struct {
+		Debrids []map[string]stdjson.RawMessage `json:"debrids"`
+	}
+	if err := stdjson.Unmarshal(body, &patch); err != nil || patch.Debrids == nil || len(patch.Debrids) != len(next) {
+		return nil // no debrids posted: the merge kept the live list
+	}
+	byName := make(map[string]config.Debrid, len(live))
+	for _, d := range live {
+		if _, seen := byName[d.Name]; !seen {
+			byName[d.Name] = d
+		}
+	}
+	for i, sent := range patch.Debrids {
+		old, ok := byName[next[i].Name]
+		if !ok {
+			continue
+		}
+		raw, err := stdjson.Marshal(old)
+		if err != nil {
+			return err
+		}
+		var keys map[string]stdjson.RawMessage
+		if err := stdjson.Unmarshal(raw, &keys); err != nil {
+			return err
+		}
+		for k, v := range sent {
+			keys[k] = v
+		}
+		if raw, err = stdjson.Marshal(keys); err != nil {
+			return err
+		}
+		var d config.Debrid
+		if err := stdjson.Unmarshal(raw, &d); err != nil {
+			return fmt.Errorf("debrid %q: %w", next[i].Name, err)
+		}
+		next[i] = d
+	}
+	return nil
 }
 
 // checkListenAddr refuses a port outside 1-65535 and, when the bind address
