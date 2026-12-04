@@ -99,8 +99,10 @@ type BackupService struct {
 	cleanPlanIDs []string
 
 	// last link check
-	linkMu       sync.Mutex
-	checking     bool
+	linkMu   sync.Mutex
+	checking bool
+	// checkDone is closed when the running check ends.
+	checkDone    chan struct{}
 	lastManifest *Manifest
 	lastLinks    LinksStatusResponse
 	lastLive     int
@@ -658,14 +660,17 @@ func (s *BackupService) LinksCheck(ctx context.Context) (LinksStatusResponse, er
 	s.linkMu.Lock()
 	if s.checking {
 		s.linkMu.Unlock()
-		return LinksStatusResponse{}, ErrBusy
+		return LinksStatusResponse{}, ErrLinkCheckBusy
 	}
 	s.checking = true
+	done := make(chan struct{})
+	s.checkDone = done
 	s.linkMu.Unlock()
 	defer func() {
 		s.linkMu.Lock()
 		s.checking = false
 		s.linkMu.Unlock()
+		close(done)
 	}()
 	m, err := s.buildManifest(ctx, nil)
 	if err != nil {
@@ -683,19 +688,30 @@ func (s *BackupService) LinksCheck(ctx context.Context) (LinksStatusResponse, er
 	return st, nil
 }
 
+// currentManifest is the last check's manifest. With none yet it runs a
+// check, or waits for the one already running.
 func (s *BackupService) currentManifest(ctx context.Context) (*Manifest, error) {
-	s.linkMu.Lock()
-	m := s.lastManifest
-	s.linkMu.Unlock()
-	if m != nil {
-		return m, nil
+	for {
+		s.linkMu.Lock()
+		m, checking, done := s.lastManifest, s.checking, s.checkDone
+		s.linkMu.Unlock()
+		if m != nil {
+			return m, nil
+		}
+		if checking {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			// A check that failed left no manifest: go round and run one.
+			continue
+		}
+		// ErrLinkCheckBusy: another caller started one in between.
+		if _, err := s.LinksCheck(ctx); err != nil && !errors.Is(err, ErrLinkCheckBusy) {
+			return nil, err
+		}
 	}
-	if _, err := s.LinksCheck(ctx); err != nil {
-		return nil, err
-	}
-	s.linkMu.Lock()
-	defer s.linkMu.Unlock()
-	return s.lastManifest, nil
 }
 
 // ListLinks pages the last check's rows.

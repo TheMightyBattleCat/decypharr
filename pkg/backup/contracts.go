@@ -31,7 +31,15 @@ var (
 	// ErrDatabaseUnreadable is a link lookup the database could not answer,
 	// so nothing is known about the link (503).
 	ErrDatabaseUnreadable = errors.New("backup: database not readable, try again")
+	// ErrLinkCheckBusy is returned when a link check is already running. It
+	// matches ErrBusy (409).
+	ErrLinkCheckBusy error = linkCheckBusyError{}
 )
+
+type linkCheckBusyError struct{}
+
+func (linkCheckBusyError) Error() string        { return "backup: a link check is already running" }
+func (linkCheckBusyError) Is(target error) bool { return target == ErrBusy }
 
 // Component names one part of a snapshot.
 type Component string
