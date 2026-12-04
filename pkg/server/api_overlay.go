@@ -20,6 +20,7 @@ import (
 	json "github.com/bytedance/sonic"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/manager"
@@ -1050,7 +1051,9 @@ type OverlayOrphanCount struct {
 // overlayOrphanScan walks every overlay record and either reaps (execute
 // true) or merely counts (execute false) whichever ones are orphaned - see
 // overlayFileIsOrphan. Shared by handleOverlayGCOrphans (the actual GC pass)
-// and handleOverlayOrphanCount (a read-only preview of the same walk).
+// and handleOverlayOrphanCount (a read-only preview of the same walk). An
+// entry read that fails for any reason but not-found ends the walk with that
+// error.
 func (s *Server) overlayOrphanScan(ctx context.Context, execute bool) (OverlayGCResult, error) {
 	result := OverlayGCResult{}
 	u := s.manager.Usenet()
@@ -1067,8 +1070,10 @@ func (s *Server) overlayOrphanScan(ctx context.Context, execute bool) (OverlayGC
 	result.RefsAvailable = refs != nil
 
 	for _, nzbID := range nzbIDs {
+		// Only a not-found answer makes the record an orphan. Any other error
+		// (a closed or unreadable database) says nothing about the entry.
 		entry, err := s.manager.GetEntry(nzbID)
-		if err != nil || entry == nil {
+		if errors.Is(err, appendstore.ErrKeyNotFound) {
 			if manifest, merr := u.OverlayManifest(nzbID); merr == nil && manifest != nil {
 				result.Checked += len(manifest.Files)
 			} else {
@@ -1082,6 +1087,9 @@ func (s *Server) overlayOrphanScan(ctx context.Context, execute bool) (OverlayGC
 			}
 			result.DeletedEntries++
 			continue
+		}
+		if err != nil {
+			return result, fmt.Errorf("overlay gc: read entry %s: %w", nzbID, err)
 		}
 
 		if refs == nil {
