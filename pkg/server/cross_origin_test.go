@@ -129,3 +129,83 @@ func TestCrossOriginStateChangesRefusedWithLoginOff(t *testing.T) {
 		})
 	}
 }
+
+// installAwaitingLogin sets up an instance as installWithoutLogin does, but
+// with the login on and none stored yet, so /register is open.
+func installAwaitingLogin(t *testing.T, urlBase string) {
+	t.Helper()
+	installWithoutLogin(t, urlBase)
+	if _, err := config.Update(func(c *config.Config) error {
+		c.UseAuth = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !config.Get().NeedsAuth() {
+		t.Fatal("test setup: registration is not open")
+	}
+	if err := config.Get().SetupComplete(); err != nil {
+		t.Fatalf("test setup: install not complete: %v", err)
+	}
+}
+
+// /register, /login and /skip-auth are outside /api and read a body another
+// site can post without a preflight. Before the first login is stored, such a
+// post to /register would set it to the other site's.
+func TestCrossOriginFormPostsToSignInPagesRefused(t *testing.T) {
+	form := "username=other&password=x&confirmPassword=x"
+	crossSite := map[string]string{"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"}
+	foreignOriginOnly := map[string]string{"Origin": "https://evil.example"}
+	sameOrigin := map[string]string{"Sec-Fetch-Site": "same-origin", "Origin": "http://decypharr.lan:8282"}
+	ownOriginOnly := map[string]string{"Origin": "http://decypharr.lan:8282"}
+	behindProxy := map[string]string{"Origin": "https://d.example.com", "X-Forwarded-Host": "d.example.com"}
+
+	for _, tc := range []struct {
+		name    string
+		urlBase string
+		target  string
+		headers map[string]string
+		refused bool
+	}{
+		{name: "register, cross-site", urlBase: "/", target: "/register", headers: crossSite, refused: true},
+		{name: "register, foreign Origin", urlBase: "/", target: "/register", headers: foreignOriginOnly, refused: true},
+		{name: "register with a trailing slash, cross-site", urlBase: "/", target: "/register/", headers: crossSite, refused: true},
+		{name: "register under a URL base, cross-site", urlBase: "/decypharr/", target: "/decypharr/register", headers: crossSite, refused: true},
+		{name: "login, cross-site", urlBase: "/", target: "/login", headers: crossSite, refused: true},
+		{name: "skip-auth, cross-site", urlBase: "/", target: "/skip-auth", headers: crossSite, refused: true},
+		{name: "register, our page", urlBase: "/", target: "/register", headers: sameOrigin},
+		{name: "register, our page over plain HTTP", urlBase: "/", target: "/register", headers: ownOriginOnly},
+		{name: "register, our page behind a proxy", urlBase: "/", target: "/register", headers: behindProxy},
+		{name: "register under a URL base, our page", urlBase: "/decypharr/", target: "/decypharr/register", headers: sameOrigin},
+		{name: "register, no headers (curl)", urlBase: "/", target: "/register"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			installAwaitingLogin(t, tc.urlBase)
+			s := New(newTestManager(t))
+			headers := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+			for k, v := range tc.headers {
+				headers[k] = v
+			}
+			rec := serveWithHeaders(s.router, http.MethodPost, tc.target, form, headers)
+			username := ""
+			if auth := config.Get().GetAuth(); auth != nil {
+				username = auth.Username
+			}
+			if tc.refused {
+				if !refusedCrossOrigin(rec) {
+					t.Errorf("status %d %q, want 403 %q", rec.Code, strings.TrimSpace(rec.Body.String()), crossOriginRefused)
+				}
+				if username != "" {
+					t.Errorf("the refused request still stored the login %q", username)
+				}
+				if !config.Get().UseAuth {
+					t.Errorf("the refused request turned the login off")
+				}
+				return
+			}
+			if rec.Code != http.StatusSeeOther || username != "other" {
+				t.Errorf("status %d %q, stored user %q: want 303 and the login stored", rec.Code, strings.TrimSpace(rec.Body.String()), username)
+			}
+		})
+	}
+}
