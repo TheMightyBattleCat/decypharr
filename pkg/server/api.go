@@ -501,6 +501,10 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			invalid = true
 			return err
 		}
+		if err := validateSettings(&newConfig); err != nil {
+			invalid = true
+			return err
+		}
 
 		keepUnsentArrWantedSearch(body, current.Arrs, newConfig.Arrs)
 		if err := validateArrWantedSearch(newConfig.Arrs); err != nil {

@@ -59,10 +59,39 @@ func (m *Manager) refreshDownloadLinks(ctx context.Context) {
 	})
 }
 
+// defaultQueueProcessorInterval is the refresh_interval default (config.go).
+const defaultQueueProcessorInterval = "30s"
+
+// queueProcessorInterval returns the interval the queue-processing job runs
+// on: the configured one when the scheduler can use it (a duration above
+// zero, a clock time or a cron expression), otherwise the default with ok
+// false. Without the fallback a value such as "30" or "0s" left queued
+// downloads with no job to retry them.
+func queueProcessorInterval(configured string) (interval string, ok bool) {
+	if strings.TrimSpace(configured) == "" {
+		return defaultQueueProcessorInterval, true
+	}
+	if d, err := utils.ParseDuration(configured); err == nil {
+		if d > 0 {
+			return configured, true
+		}
+		return defaultQueueProcessorInterval, false
+	}
+	if _, err := utils.ConvertToJobDef(configured); err == nil {
+		return configured, true
+	}
+	return defaultQueueProcessorInterval, false
+}
+
 func (m *Manager) addQueueProcessorJob(ctx context.Context) error {
 	// This function is responsible for starting queue processing scheduled tasks
 
-	if jd, err := utils.ConvertToJobDef(m.config.RefreshInterval); err != nil {
+	interval, ok := queueProcessorInterval(m.config.RefreshInterval)
+	if !ok {
+		m.logger.Warn().Str("refresh_interval", m.config.RefreshInterval).Str("using", interval).
+			Msg("refresh_interval is not a duration above zero, a time or a cron expression; using the default")
+	}
+	if jd, err := utils.ConvertToJobDef(interval); err != nil {
 		m.logger.Error().Err(err).Msg("Failed to convert queue processing interval to job definition")
 	} else {
 		// Schedule the job
@@ -71,7 +100,7 @@ func (m *Manager) addQueueProcessorJob(ctx context.Context) error {
 		}), gocron.WithContext(ctx)); err != nil {
 			m.logger.Error().Err(err).Msg("Failed to create slots tracking job")
 		} else {
-			m.logger.Debug().Msgf("Queue processing job scheduled for every %s", m.config.RefreshInterval)
+			m.logger.Debug().Msgf("Queue processing job scheduled for every %s", interval)
 		}
 	}
 
