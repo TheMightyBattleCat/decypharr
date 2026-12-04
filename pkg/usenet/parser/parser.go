@@ -882,7 +882,8 @@ func (p *NZBParser) groupFiles(ctx context.Context, files nzbparser.NzbFiles) (g
 			continue
 		}
 
-		if fileType == storage.NZBFileTypeUnknown {
+		// ".bin" counts as media but names no container, so look inside.
+		if fileType == storage.NZBFileTypeUnknown || isBinName(file.Filename) {
 			unknownFiles = append(unknownFiles, file)
 		} else {
 			allFiles = append(allFiles, contentResult{
@@ -1973,10 +1974,15 @@ func (p *NZBParser) detectFileTypeByContent(ctx context.Context, file nzbparser.
 		return e
 	})
 	if err != nil {
-		return storage.NZBFileTypeUnknown, "", fmt.Errorf("failed to fetch segment header for file %s: %w", file.Filename, err)
+		err = fmt.Errorf("failed to fetch segment header for file %s: %w", file.Filename, err)
+		if isBinName(file.Filename) {
+			// Already media by name: keep it as posted.
+			return storage.NZBFileTypeMedia, file.Filename, err
+		}
+		return storage.NZBFileTypeUnknown, "", err
 	}
 
-	if data.Name != "" {
+	if data.Name != "" && !isBinName(file.Filename) && !isBinName(data.Name) {
 		fileType := p.detectFileType(data.Name)
 		if fileType != storage.NZBFileTypeUnknown {
 			return fileType, data.Name, nil
@@ -1992,7 +1998,15 @@ func (p *NZBParser) detectFileTypeByContent(ctx context.Context, file nzbparser.
 // bytes are recognisable media gets the matching extension added to its yEnc
 // name (or, without one, its posted name), so the file is listed and streamed
 // as media rather than as an extensionless file.
+//
+// A ".bin" name is media whatever its bytes are; see nameForBin.
 func (p *NZBParser) typeAndNameFromContent(data *nntp.YencMetadata, postedName string) (storage.NZBFileType, string) {
+	if isBinName(postedName) {
+		return storage.NZBFileTypeMedia, p.nameForBin(postedName, data.Snippet)
+	}
+	if isBinName(data.Name) {
+		return storage.NZBFileTypeMedia, p.nameForBin(data.Name, data.Snippet)
+	}
 	fileType, inferredExtension := p.detectFileTypeAndExtensionFromContent(data.Snippet)
 	name := data.Name
 	if fileType == storage.NZBFileTypeMedia && inferredExtension != "" &&
@@ -2007,6 +2021,23 @@ func (p *NZBParser) typeAndNameFromContent(data *nntp.YencMetadata, postedName s
 		}
 	}
 	return fileType, name
+}
+
+// isBinName reports a ".bin" name: Arrs do not import one, and obfuscated
+// posts use it for video.
+func isBinName(name string) bool {
+	return strings.EqualFold(filepath.Ext(name), ".bin")
+}
+
+// nameForBin gives a ".bin" name the extension of the video container its
+// leading bytes show. Only Matroska and MP4 replace it; anything else, such
+// as a disc image, keeps its name.
+func (p *NZBParser) nameForBin(name string, data []byte) string {
+	_, ext := p.detectFileTypeAndExtensionFromContent(data)
+	if ext != ".mkv" && ext != ".mp4" {
+		return name
+	}
+	return name[:len(name)-len(".bin")] + ext
 }
 
 // detectFileTypeAndExtensionFromContent classifies a post from its leading
