@@ -2394,8 +2394,9 @@ func (c *Client) SpeedTest(ctx context.Context, providerHost string, messageID s
 	}
 
 	if targetProvider == nil {
+		// Not stored: the name is whatever the caller sent, and nothing
+		// prunes the map.
 		result.Error = "provider not found"
-		c.speedTestResults.Store(providerHost, result)
 		return result
 	}
 
