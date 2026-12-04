@@ -481,7 +481,7 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 		s.handleTorrentDownload(w, r, entry, file)
 		return
 	case config.ProtocolNZB:
-		s.handleUsenetDownload(w, r, torrentName, file)
+		s.handleUsenetDownload(w, r, entry, file)
 		return
 	default:
 		s.logger.Error().Msgf("Unsupported protocol: %s for %s/%s", entry.Protocol, entry.Name, fileName)
@@ -504,11 +504,20 @@ func (s *Server) handleTorrentDownload(w http.ResponseWriter, r *http.Request, e
 	http.Redirect(w, r, link.DownloadLink, http.StatusFound)
 }
 
-func (s *Server) handleUsenetDownload(w http.ResponseWriter, r *http.Request, entryName string, file *storage.File) {
+func (s *Server) handleUsenetDownload(w http.ResponseWriter, r *http.Request, entry *storage.Entry, file *storage.File) {
 	w.Header().Set("Content-Type", utils.GetContentType(file.Name))
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", file.Name))
-	w.Header().Set("Content-Length", strconv.FormatInt(file.Size, 10))
+	w.Header().Set("Accept-Ranges", "bytes")
 
+	// A range (a resume or a seek) is read the way WebDAV reads it. If-Range
+	// naming another version of the file asks for the whole file instead.
+	validator := r.Header.Get("If-Range")
+	current := validator == "" || validator == w.Header().Get("ETag") || validator == w.Header().Get("Last-Modified")
+	if current && s.webdav.ServeRange(entry, file.Name, file.Size, w, r) {
+		return
+	}
+
+	w.Header().Set("Content-Length", strconv.FormatInt(file.Size, 10))
 	err := s.manager.Usenet().Download(r.Context(), file.InfoHash, file.Name, w, nil)
 	if err != nil && !customerror.IsSilentError(err) {
 		s.logger.Error().Err(err).Msg("Download failed")

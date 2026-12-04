@@ -18,6 +18,21 @@ func (h *Handler) StreamResponse(entry *storage.Entry, info *manager.FileInfo, w
 	return h.streamResponse(entry, info.Name(), info.Size(), w, r, true)
 }
 
+// ServeRange answers a request whose Range the server takes, with the 206 or
+// 416 and the body WebDAV would give, errors included. It reports false,
+// having written nothing, when the request is for the whole file (no Range,
+// or one that is ignored): the caller serves that itself.
+func (h *Handler) ServeRange(entry *storage.Entry, name string, size int64, w http.ResponseWriter, r *http.Request) bool {
+	switch _, _, kind := resolveRange(r.Header.Get("Range"), size); kind {
+	case rangeNone, rangeIgnored:
+		return false
+	}
+	if err := h.streamResponse(entry, name, size, w, r, true); err != nil {
+		h.writeStreamError(entry.Name, name, err, w)
+	}
+	return true
+}
+
 // streamResponse serves one file of an entry by name. Offsets are inside the
 // file; where the file is a slice of its backing download, Manager.Stream
 // moves them.

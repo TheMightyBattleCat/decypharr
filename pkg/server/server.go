@@ -65,6 +65,7 @@ type Server struct {
 	router      *chi.Mux
 	logger      zerolog.Logger
 	manager     *manager.Manager
+	webdav      *webdav.Handler
 	stats       *stats.Collector
 	cookie      *sessions.CookieStore
 	templates   *template.Template
@@ -134,6 +135,7 @@ func New(mgr *manager.Manager) *Server {
 	qb := qbit.New(mgr)
 	sb := sabnzbd.New(mgr)
 	wd := webdav.NewHandler(mgr)
+	s.webdav = wd
 
 	routes := make(map[string]http.Handler)
 	routes["/api/v2"] = qb.Routes()
