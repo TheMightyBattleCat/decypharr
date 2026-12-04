@@ -491,10 +491,17 @@ func (s *SABnzbd) handleVersion(w http.ResponseWriter, r *http.Request) {
 	utils.JSONResponse(w, response, http.StatusOK)
 }
 
-// handleGetCategories returns available categories
+// handleGetCategories returns the category names, in SABnzbd's shape:
+// {"categories": ["*", ...]}, "*" being its default category.
 func (s *SABnzbd) handleGetCategories(w http.ResponseWriter, r *http.Request) {
-	categories := s.getCategories()
-	utils.JSONResponse(w, categories, http.StatusOK)
+	names := []string{"*"}
+	for _, c := range s.getCategories() {
+		// An Arr named like a configured category is listed twice.
+		if !slices.Contains(names, c.Name) {
+			names = append(names, c.Name)
+		}
+	}
+	utils.JSONResponse(w, map[string][]string{"categories": names}, http.StatusOK)
 }
 
 // handleGetScripts returns available scripts
@@ -528,12 +535,15 @@ func (s *SABnzbd) handleGetFiles(w http.ResponseWriter, r *http.Request) {
 
 func (s *SABnzbd) handleStatus(w http.ResponseWriter, r *http.Request) {
 	type status struct {
+		// SABnzbd's name, which Sonarr reads, and the one sent before it.
+		CompleteDir  string `json:"completedir"`
 		CompletedDir string `json:"completed_dir"`
 	}
 	response := struct {
 		Status status `json:"status"`
 	}{
 		Status: status{
+			CompleteDir:  s.config.Misc.DownloadDir,
 			CompletedDir: s.config.Misc.DownloadDir,
 		},
 	}
