@@ -1561,6 +1561,10 @@ func (item *CacheItem) ReadAt(p []byte, off int64) (int, error) {
 	return item.ReadAtContext(context.Background(), p, off)
 }
 
+// downloadForRead is the download step of ReadAtContext. Tests swap it for
+// a fake, since a real download needs the manager.
+var downloadForRead = (*Downloaders).DownloadWithRetry
+
 // ReadAtContext reads from the sparse file, downloading if needed.
 // Respects ctx cancellation so callers (e.g. FUSE handles with a read timeout)
 // are not left blocked indefinitely when the client disconnects.
@@ -1594,48 +1598,59 @@ func (item *CacheItem) ReadAtContext(ctx context.Context, p []byte, off int64) (
 		return 0, errors.New("downloaders closed")
 	}
 
-	// Publish the read position BEFORE downloading and reading, not just after.
-	// The pool's disk backstop punches everything behind readHead-BackWindow; if
-	// readHead still pointed at the previous (forward) position during a seek-back,
-	// the backstop could punch the very range we re-download here right back out
-	// from under the read — and the buffer's lock-free fast read path would hand
-	// the resulting hole back as zeros with no error. Setting readHead to off
-	// first pulls the protected frontier over [off, ...) for the whole
-	// download-then-read sequence; we advance it to off+n afterward for forward
-	// progress. (SetReadHead is a cheap atomic store and non-monotonic by design,
-	// so pulling it back on a seek-back is exactly the intended behavior.)
-	if item.buf != nil {
-		item.buf.SetReadHead(off)
-	}
-
 	// Prioritize media-probe-style near-EOF reads so they don't queue behind
 	// bulk prefetch, and retry transient failures a few times before surfacing
 	// EIO — ffprobe treats a single read error as fatal.
 	priority := isProbeRead(off, readSize, item.info.Size)
-	waitStart := time.Now()
-	if err := dls.DownloadWithRetry(ctx, r, priority); err != nil {
-		return 0, fmt.Errorf("download failed: %w", err)
-	}
-	// A read that found its bytes missing waited here for the downloaders:
-	// that is the client waiting on the network, the signal that pauses other
-	// files' read-ahead bursts (the downloaders' own reads run ahead of the
-	// client and don't count). A read the client abandoned says nothing.
-	if !alreadyCached && ctx.Err() == nil && dls.manager != nil {
-		dls.manager.NotePlaybackWait(item.entry, item.filename, time.Since(waitStart))
-	}
+	var n int
+	var err error
+	// A range can be evicted between its download and the copy below: another
+	// read's download needed the room under the disk budget. The eviction
+	// drops it from the tracked ranges, so a second download fetches it again.
+	// One retry only, so a tracker that disagrees with the buffer still
+	// surfaces as an error instead of spinning.
+	for attempt := 0; attempt < 2; attempt++ {
+		// Publish the read position BEFORE downloading and reading, not just after.
+		// The pool's disk backstop punches everything behind readHead-BackWindow; if
+		// readHead still pointed at the previous (forward) position during a seek-back,
+		// the backstop could punch the very range we re-download here right back out
+		// from under the read — and the buffer's lock-free fast read path would hand
+		// the resulting hole back as zeros with no error. Setting readHead to off
+		// first pulls the protected frontier over [off, ...) for the whole
+		// download-then-read sequence; we advance it to off+n afterward for forward
+		// progress. (SetReadHead is a cheap atomic store and non-monotonic by design,
+		// so pulling it back on a seek-back is exactly the intended behavior.)
+		if item.buf != nil {
+			item.buf.SetReadHead(off)
+		}
+		waitStart := time.Now()
+		if err := downloadForRead(dls, ctx, r, priority); err != nil {
+			return 0, fmt.Errorf("download failed: %w", err)
+		}
+		// A read that found its bytes missing waited here for the downloaders:
+		// that is the client waiting on the network, the signal that pauses other
+		// files' read-ahead bursts (the downloaders' own reads run ahead of the
+		// client and don't count). A read the client abandoned says nothing.
+		if !alreadyCached && ctx.Err() == nil && dls.manager != nil {
+			dls.manager.NotePlaybackWait(item.entry, item.filename, time.Since(waitStart))
+		}
 
-	// Read via the buffer. It serves from its in-RAM block cache when hot
-	// and from its sparse disk file otherwise.
-	//
-	// We do NOT fadvise(DONTNEED) the range just read — that defeats kernel
-	// readahead and hurts prefetch. Instead, when DropBehindMargin is set, we
-	// drop the cache for data well behind the read head (see DropBehind): the
-	// margin keeps readahead and short seek-backs intact, and the bytes stay on
-	// disk so a longer seek-back re-reads locally instead of re-downloading.
-	if item.buf == nil {
-		return 0, errors.New("cache file closed")
+		// Read via the buffer. It serves from its in-RAM block cache when hot
+		// and from its sparse disk file otherwise.
+		//
+		// We do NOT fadvise(DONTNEED) the range just read — that defeats kernel
+		// readahead and hurts prefetch. Instead, when DropBehindMargin is set, we
+		// drop the cache for data well behind the read head (see DropBehind): the
+		// margin keeps readahead and short seek-backs intact, and the bytes stay on
+		// disk so a longer seek-back re-reads locally instead of re-downloading.
+		if item.buf == nil {
+			return 0, errors.New("cache file closed")
+		}
+		n, err = item.buf.ReadAt(p, off)
+		if !errors.Is(err, buffer.ErrNotPresent) {
+			break
+		}
 	}
-	n, err := item.buf.ReadAt(p, off)
 	if err == nil || errors.Is(err, io.EOF) {
 		// Advance the read position to the end of what we just served. The region
 		// we read was already protected by the SetReadHead(off) above; this moves
@@ -1647,10 +1662,9 @@ func (item *CacheItem) ReadAtContext(ctx context.Context, p []byte, off int64) (
 		}
 	}
 	if errors.Is(err, buffer.ErrNotPresent) {
-		// We checked info.Rs before downloading, so an ErrNotPresent here
-		// would mean the metadata is out of sync with the buffer. Surface
-		// as EIO-equivalent rather than confusing the caller with the
-		// internal sentinel.
+		// Still missing after a second download: the tracked ranges are out
+		// of sync with the buffer. Surface as EIO-equivalent rather than
+		// confusing the caller with the internal sentinel.
 		return n, fmt.Errorf("buffer reported missing range at %d+%d: %w", off, len(p), err)
 	}
 	return n, err
