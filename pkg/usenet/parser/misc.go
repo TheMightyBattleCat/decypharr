@@ -311,11 +311,23 @@ func getNZBSegments(index int, file nzbparser.NzbFile, group *FileGroup) (int64,
 			}
 
 			if isSizeMismatch {
-				// Fallback: estimate from encoded bytes
-				segSize = int64(float64(segment.Bytes) * 0.97)
+				// Fallback: estimate from encoded bytes. A bytes attribute of
+				// zero or less is unknown, which leaves nothing to size the
+				// article by.
+				segSize = 0
+				if segment.Bytes > 0 {
+					segSize = int64(float64(segment.Bytes) * 0.97)
+				}
 			} else {
 				segSize = fileSize - fullSegsSize
 			}
+		}
+		// An article of no length or less (a negative bytes attribute, or an
+		// NZB listing more articles than the yEnc size holds) would store an
+		// end before its start and a wrong file size. Reject the file rather
+		// than floor it into a layout that does not match the posting.
+		if segSize < 1 {
+			return 0, nil
 		}
 		seg := storage.NZBSegment{
 			Number:      segment.Number,

@@ -51,6 +51,9 @@ func (c *Config) isSizeAllowed(size int64) bool {
 	if size == 0 {
 		return true // Maybe the debrid hasn't reported the size yet
 	}
+	if size < 0 {
+		return false // No real file has a negative size
+	}
 	if c.GetMinFileSize() > 0 && size < c.GetMinFileSize() {
 		return false
 	}

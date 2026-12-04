@@ -280,6 +280,11 @@ func (sc *SegmentCache) Get(segIdx int) ([]byte, bool) {
 
 	off := sc.segOffsets[segIdx]
 	size := sc.SegmentDataSize(segIdx)
+	if size <= 0 {
+		// A stored layout with an end before its start; nothing to read.
+		sc.stats.CacheMisses.Add(1)
+		return nil, false
+	}
 	data := make([]byte, size)
 	if _, err := sc.buf.ReadAt(data, off); err != nil {
 		if !errors.Is(err, buffer.ErrNotPresent) {

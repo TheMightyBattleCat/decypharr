@@ -1900,12 +1900,13 @@ func (p *NZBParser) processMediaFile(group *FileGroup, password string) *storage
 		totalSize, segments := getNZBSegments(index, nzbFile, group)
 		if len(segments) == 0 && len(nzbFile.Segments) > 0 {
 			// getNZBSegments rejected the sub-file (missing/duplicate segment
-			// numbers). Silently dropping it would splice a hole into the
-			// middle of the merged stream; fail the whole file instead.
+			// numbers, or an article that sizes to nothing or less). Silently
+			// dropping it would splice a hole into the middle of the merged
+			// stream; fail the whole file instead.
 			p.logger.Warn().
 				Str("group", group.BaseName).
 				Str("file", nzbFile.Filename).
-				Msg("Incomplete or inconsistent segment numbering; rejecting media file")
+				Msg("Incomplete segment numbering or inconsistent article sizes; rejecting media file")
 			return nil
 		}
 		// getNZBSegments lays each posted file out from 0; the parts of
