@@ -34,9 +34,15 @@ func (q *QBit) handleLogin(w http.ResponseWriter, r *http.Request) {
 	cookie := &http.Cookie{
 		Name:     "SID",
 		Value:    sid,
-		Path:     "/",
+		Path:     utils.CookiePath(config.Get().URLBase),
 		HttpOnly: true,
+		Secure:   utils.RequestIsHTTPS(r),
 		SameSite: http.SameSiteStrictMode,
+	}
+	// Under a URL base, expire the SID an earlier version set on "/". It goes
+	// first: a client that keeps one value per name must end with the new one.
+	if _, err := r.Cookie("SID"); err == nil && cookie.Path != "/" {
+		http.SetCookie(w, &http.Cookie{Name: "SID", Path: "/", MaxAge: -1})
 	}
 	http.SetCookie(w, cookie)
 	_, _ = w.Write([]byte("Ok."))

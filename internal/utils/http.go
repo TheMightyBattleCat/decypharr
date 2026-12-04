@@ -388,3 +388,24 @@ func UserAgentOption(ua string) DownloadOptions {
 		}
 	}
 }
+
+// CookiePath is the Path of this server's cookies: the URL base with a
+// leading and a trailing slash, escaped as a browser sends it, so that other
+// apps on the same host never receive them.
+func CookiePath(urlBase string) string {
+	base := strings.Trim(urlBase, "/")
+	if base == "" {
+		return "/"
+	}
+	return (&url.URL{Path: "/" + base + "/"}).EscapedPath()
+}
+
+// RequestIsHTTPS reports whether the client reached us over TLS, either
+// directly or through a proxy that says so in X-Forwarded-Proto.
+func RequestIsHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	proto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	return strings.EqualFold(strings.TrimSpace(proto), "https")
+}

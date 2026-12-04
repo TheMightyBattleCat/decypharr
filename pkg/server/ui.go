@@ -5,8 +5,10 @@ import (
 	"net/http"
 
 	json "github.com/bytedance/sonic"
+	"github.com/gorilla/sessions"
 
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/utils"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -44,7 +46,7 @@ func (s *Server) LoginHandler(w http.ResponseWriter, r *http.Request) {
 		session.Values["authenticated"] = true
 		session.Values["username"] = credentials.Username
 		session.Values["auth_version"] = sessionVersion(cfg)
-		if err := session.Save(r, w); err != nil {
+		if err := s.saveSession(w, r, session); err != nil {
 			http.Error(w, "Error saving session", http.StatusInternalServerError)
 			return
 		}
@@ -59,7 +61,7 @@ func (s *Server) LogoutHandler(w http.ResponseWriter, r *http.Request) {
 	session, _ := s.cookie.Get(r, "auth-session")
 	session.Values["authenticated"] = false
 	session.Options.MaxAge = -1
-	err := session.Save(r, w)
+	err := s.saveSession(w, r, session)
 	if err != nil {
 		return
 	}
@@ -141,12 +143,25 @@ func (s *Server) RegisterHandler(w http.ResponseWriter, r *http.Request) {
 	session.Values["authenticated"] = true
 	session.Values["username"] = username
 	session.Values["auth_version"] = sessionVersion(updated)
-	if err := session.Save(r, w); err != nil {
+	if err := s.saveSession(w, r, session); err != nil {
 		http.Error(w, "Error saving session", http.StatusInternalServerError)
 		return
 	}
 
 	s.redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// saveSession writes the session cookie for the URL base, Secure when the
+// client came over HTTPS. Under a base it also expires the cookie an earlier
+// version set on "/": the browser would otherwise keep that one, still signed
+// in, after a sign-out.
+func (s *Server) saveSession(w http.ResponseWriter, r *http.Request, session *sessions.Session) error {
+	session.Options.Path = utils.CookiePath(s.urlBase)
+	session.Options.Secure = utils.RequestIsHTTPS(r)
+	if _, err := r.Cookie(session.Name()); err == nil && session.Options.Path != "/" {
+		http.SetCookie(w, &http.Cookie{Name: session.Name(), Path: "/", MaxAge: -1})
+	}
+	return session.Save(r, w)
 }
 
 // sessionVersion is the version of the stored credentials that a new browser
