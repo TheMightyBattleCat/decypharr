@@ -163,11 +163,12 @@ func TestStatBatchExtraLineClosesConnection(t *testing.T) {
 	}
 }
 
-// A reply that is neither found nor not-found (here 502) is not a verdict
-// the window can carry: the whole window fails and the connection closes.
+// A reply that is neither found nor not-found (here 500) is not a verdict
+// the window can carry: the whole window fails as out of step and the
+// connection closes.
 func TestStatBatchUnexpectedReplyFailsWindow(t *testing.T) {
 	srv := startFakeNNTP(t, 0, "gone@test")
-	srv.denied = map[string]bool{"b@test": true}
+	srv.refuse = map[string]string{"b@test": "500 what?"}
 	c, p := pipelineTestClient(t, srv)
 
 	res, err := c.batchStatOnProvider(context.Background(), p, []string{"a@test", "gone@test", "b@test"})

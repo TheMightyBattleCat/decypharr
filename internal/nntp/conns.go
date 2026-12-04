@@ -1042,6 +1042,21 @@ func parseStatResponse(resp Response) (articleNumber int, echoedID string, err e
 // commands. Every result in that window is untrusted.
 var errStatDesync = errors.New("STAT pipeline replies out of step with commands")
 
+// statRefusal is a provider's refusal (480, 481, 482, 502, 400, 503 and
+// the like) read in a STAT slot of a pipelined window: the provider is
+// turning the session away, not answering out of step. Reply is the
+// refusal as classifyNNTPError made it, for noteRefusal.
+type statRefusal struct {
+	Reply  *Error
+	At, Of int // the slot that held it (1-based) and the window's size
+}
+
+func (r *statRefusal) Error() string {
+	return fmt.Sprintf("provider refused: %d %s (STAT reply %d/%d)", r.Reply.Code, r.Reply.Message, r.At, r.Of)
+}
+
+func (r *statRefusal) Unwrap() error { return r.Reply }
+
 // StatBatch sends every STAT in one write, followed by a DATE, and reads the
 // replies in order. It returns the time charged to found articles: each hit
 // is charged the time since the previous reply (the first since the write),
@@ -1054,7 +1069,10 @@ var errStatDesync = errors.New("STAT pipeline replies out of step with commands"
 // last one, bytes left over after it, a reply that is neither 223 nor
 // not-found, a 223 echoing a message ID other than asked, or a transport
 // error fails the whole window as a connection error. The connection is
-// then unusable and the caller must release it. A message ID badCommandArg
+// then unusable and the caller must release it. A 4xx/5xx refusal in a
+// STAT slot (any but 430/423 and 500) fails it the same way, wrapping a
+// *statRefusal instead of errStatDesync: the provider turned the session
+// away, the replies did not slip. A message ID badCommandArg
 // refuses fails the window with errBadCommandArg before anything is
 // written; the connection is still usable.
 func (c *Connection) StatBatch(messageIDs []string) ([]StatResult, time.Duration, error) {
@@ -1127,6 +1145,12 @@ func (c *Connection) StatBatch(messageIDs []string) ([]StatResult, time.Duration
 			hitTime += now.Sub(prev)
 		case IsArticleNotFoundError(statErr):
 			results[i].Error = statErr
+		case resp.Code >= 400 && resp.Code <= 599 && resp.Code != 500:
+			// 500 (unknown command) to a STAT means the line was not
+			// read as sent: out of step, as for a single STAT.
+			var refused *Error
+			errors.As(statErr, &refused)
+			return fail(&statRefusal{Reply: refused, At: i + 1, Of: len(results)})
 		default:
 			return fail(fmt.Errorf("%w: reply %d/%d was %d %q", errStatDesync, i+1, len(results), resp.Code, resp.Message))
 		}

@@ -38,6 +38,7 @@ type fakeNNTP struct {
 	noReply   map[string]bool   // message IDs whose STAT gets no reply at all (a dropped line)
 	extraLine map[string]bool   // message IDs whose STAT reply is followed by a stray line
 	denied    map[string]bool   // message IDs whose STAT is answered 502
+	refuse    map[string]string // message ID -> raw status line its STAT gets, e.g. "480 auth required"
 	noDate    bool              // DATE gets no reply (a server gone silent)
 	stats     atomic.Int64
 	maxQueued atomic.Int64 // most command bytes already waiting when a STAT was answered
@@ -125,6 +126,8 @@ func (s *fakeNNTP) serve(conn net.Conn) {
 				continue
 			case s.denied[id]:
 				_, _ = w.WriteString("502 access denied\r\n")
+			case s.refuse[id] != "":
+				_, _ = w.WriteString(s.refuse[id] + "\r\n")
 			case s.missing[id]:
 				time.Sleep(s.missDelay)
 				_, _ = w.WriteString("430 no such article\r\n")

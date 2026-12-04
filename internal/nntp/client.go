@@ -957,6 +957,8 @@ func outcomeKind(err error) string {
 // lost login), so they are closed, and the provider is routed around like
 // one whose dial failed until a dial to it succeeds again. A refusal made
 // up on this side (Code below 400, e.g. a malformed reply) leaves the pool.
+// A busy reply (400, 503) inside a pipelined STAT window is passed in too
+// (batchStatOnProvider): it fails the whole window, not one article.
 func (c *Client) noteRefusal(provider config.UsenetProvider, err error) {
 	var nntpErr *Error
 	if !errors.As(err, &nntpErr) || nntpErr.Code < 400 {
@@ -1693,6 +1695,7 @@ func (c *Client) Stats() map[string]any {
 			"stat_err_eof":      pp.stat.errEOF.Load(),
 			"stat_err_closed":   pp.stat.errClosed.Load(),
 			"stat_err_other":    pp.stat.errOther.Load(),
+			"stat_err_refused":  pp.stat.errRefused.Load(),
 			"stat_cancelled":    pp.stat.cancelled.Load(),
 			// Checks (one file's articles each) that moved this provider
 			// to the back because it had none of them (statHint).
@@ -2312,9 +2315,19 @@ func (c *Client) batchStatOnProvider(ctx context.Context, provider config.Usenet
 				return append(results, window...), ctxErr
 			}
 			cause := statFailureCause(statErr)
-			if cause == statCauseDesync {
+			switch cause {
+			case statCauseDesync:
 				c.logger.Warn().Err(statErr).Str("provider", provider.Host).Int("window", end-start).
 					Msg("STAT pipeline replies did not line up; discarded the window and closed the connection")
+			case statCauseRefused:
+				// The provider turned the session away (a lost login,
+				// a block run out): its other sessions likely refuse
+				// too, so route around it as the failover path does.
+				var refused *statRefusal
+				errors.As(statErr, &refused)
+				c.logger.Warn().Str("provider", provider.Host).Int("code", refused.Reply.Code).Int("window", end-start).
+					Msgf("%s; discarded the window and closed the connection", refused.Error())
+				c.noteRefusal(provider, refused.Reply)
 			}
 			c.notePenalty(provider, cause, statErr, end-start, start, len(messageIDs), took)
 			return append(results, window...), statErr
