@@ -10,31 +10,6 @@ import (
 	"github.com/sirrobot01/decypharr/internal/config"
 )
 
-func (s *Server) skipAuthHandler(w http.ResponseWriter, r *http.Request) {
-	cfg := config.Get()
-	// Only allow skipping auth during initial setup (before setup is complete)
-	if err := cfg.SetupComplete(); err == nil {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
-	if refuseWhileRestoreWaits(w) {
-		return
-	}
-	_, err := config.Update(func(next *config.Config) error {
-		if err := next.SetupComplete(); err == nil {
-			return fmt.Errorf("setup is already complete")
-		}
-		next.UseAuth = false
-		return nil
-	})
-	if err != nil {
-		s.logger.Error().Err(err).Msg("failed to save config")
-		http.Error(w, "failed to save config", http.StatusInternalServerError)
-		return
-	}
-	s.redirect(w, r, "/", http.StatusSeeOther)
-}
-
 // isValidAPIToken checks if the request contains a valid API token
 func (s *Server) isValidAPIToken(r *http.Request) bool {
 	// Check Authorization header for Bearer token

@@ -392,7 +392,6 @@ func TestSetupRoutesRefuseBetweenARestoreAndTheRestart(t *testing.T) {
 
 			wizard := `{"auth":{"skip_auth":true},"usenet":{"host":"news.other.example","port":119,"username":"x","password":"y"},"download":{"download_folder":"` + t.TempDir() + `"}}`
 			routes := map[string]func() *httptest.ResponseRecorder{
-				"skip-auth":      func() *httptest.ResponseRecorder { return postJSON(s.skipAuthHandler, "") },
 				"setup/complete": func() *httptest.ResponseRecorder { return postJSON(s.setupCompleteHandler, wizard) },
 				"snapshot list": func() *httptest.ResponseRecorder {
 					return postJSON(s.setupRestoreListHandler, `{"dir":"`+configSnapshot(t)+`"}`)
@@ -419,10 +418,8 @@ func TestSetupRoutesRefuseBetweenARestoreAndTheRestart(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(data, "setup.restore-waiting")); !os.IsNotExist(err) {
 				t.Fatalf("the marker is still there after the start: %v", err)
 			}
-			for _, route := range []string{"skip-auth", "setup/complete"} {
-				if rec := routes[route](); rec.Code != http.StatusForbidden {
-					t.Errorf("%s after the restart: %d %s, want 403", route, rec.Code, strings.TrimSpace(rec.Body.String()))
-				}
+			if rec := routes["setup/complete"](); rec.Code != http.StatusForbidden {
+				t.Errorf("setup/complete after the restart: %d %s, want 403", rec.Code, strings.TrimSpace(rec.Body.String()))
 			}
 		})
 	}

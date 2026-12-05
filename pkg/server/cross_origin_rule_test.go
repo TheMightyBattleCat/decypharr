@@ -84,7 +84,6 @@ func TestChangesStateRule(t *testing.T) {
 		{http.MethodGet, "/login", false},
 		{http.MethodPost, "/register", true},
 		{http.MethodGet, "/register", false},
-		{http.MethodPost, "/skip-auth", true},
 		{http.MethodPost, "/registerx", false},
 		{http.MethodPost, "/apix", false},
 		{http.MethodGet, "/sabnzbdx", false},

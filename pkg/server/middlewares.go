@@ -184,7 +184,7 @@ func changesState(method, path string) bool {
 		return !readOnly
 	case under("/webdav"):
 		return !readOnly && method != "PROPFIND"
-	case under("/register"), under("/login"), under("/skip-auth"):
+	case under("/register"), under("/login"):
 		// The sign-in and first-run pages: /register reads a form body,
 		// which another site can post without a preflight.
 		return !readOnly

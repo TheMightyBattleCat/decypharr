@@ -32,7 +32,6 @@ func (s *Server) WebRoutes() http.Handler {
 	r.Get("/setup", s.SetupHandler)
 	r.Group(func(r chi.Router) {
 		r.Use(s.setupAuthMiddleware)
-		r.Post("/skip-auth", s.skipAuthHandler)
 		r.Post("/api/setup/complete", s.setupCompleteHandler)
 		r.Post("/api/setup/restore/snapshots", s.setupRestoreListHandler)
 		r.Post("/api/setup/restore", s.setupRestoreHandler)

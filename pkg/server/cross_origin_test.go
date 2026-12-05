@@ -149,7 +149,7 @@ func installAwaitingLogin(t *testing.T, urlBase string) {
 	}
 }
 
-// /register, /login and /skip-auth are outside /api and read a body another
+// /register and /login are outside /api, and /register reads a body another
 // site can post without a preflight. Before the first login is stored, such a
 // post to /register would set it to the other site's.
 func TestCrossOriginFormPostsToSignInPagesRefused(t *testing.T) {
@@ -172,7 +172,6 @@ func TestCrossOriginFormPostsToSignInPagesRefused(t *testing.T) {
 		{name: "register with a trailing slash, cross-site", urlBase: "/", target: "/register/", headers: crossSite, refused: true},
 		{name: "register under a URL base, cross-site", urlBase: "/decypharr/", target: "/decypharr/register", headers: crossSite, refused: true},
 		{name: "login, cross-site", urlBase: "/", target: "/login", headers: crossSite, refused: true},
-		{name: "skip-auth, cross-site", urlBase: "/", target: "/skip-auth", headers: crossSite, refused: true},
 		{name: "register, our page", urlBase: "/", target: "/register", headers: sameOrigin},
 		{name: "register, our page over plain HTTP", urlBase: "/", target: "/register", headers: ownOriginOnly},
 		{name: "register, our page behind a proxy", urlBase: "/", target: "/register", headers: behindProxy},
