@@ -152,6 +152,11 @@ type BackupService struct {
 	offLoaded  bool
 	offTypes   map[string]string
 	rclone     rcloneRunner
+	// The remote check (offsite.go): the last one, and whether the
+	// local check asked for one after the next upload.
+	offCheck       *OffsiteCheck
+	offCheckLoaded bool
+	offCheckWanted bool
 }
 
 var _ Service = (*BackupService)(nil)

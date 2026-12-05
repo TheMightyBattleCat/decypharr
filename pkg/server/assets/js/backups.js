@@ -236,6 +236,7 @@
             `<div class="text-xs opacity-70">Reads every stored blob back and test-restores the newest database backup</div></div>` +
             button + '</div>' +
             `<div class="text-xs mt-2">${last}</div>` +
+            (check ? `<div class="text-xs mt-1">${check}</div>` : '') +
             `<div class="text-xs mt-1 opacity-70">${when}</div>` +
             (c.queued ? `<div class="text-xs mt-1"><span class="badge badge-info badge-sm mr-1">Waiting</span>${esc(QUEUED[c.queued] || c.queued)}</div>` : '') +
             (c.running ? progressHtml(st.running || {}, st.now) : '') +
@@ -261,6 +262,19 @@
         } else if (r) {
             last = `<span class="badge badge-error badge-sm mr-1">failed</span>${esc(fmtTime(r.at))}: <span class="break-all">${esc(r.error)}</span>`;
         }
+        let check = '';
+        const c = o.check;
+        if (c && c.ok) {
+            check = `<span class="badge badge-success badge-sm mr-1">checked</span>${esc(fmtTime(c.at))}: ` +
+                `${c.files} files by size, ${c.sampled} blobs downloaded` +
+                (c.damaged ? `, ${c.damaged} damaged and uploaded again` : ', none damaged') +
+                ` in ${esc(fmtDuration(c.duration_ms))}`;
+        } else if (c) {
+            check = `<span class="badge badge-error badge-sm mr-1">check failed</span>${esc(fmtTime(c.at))}: <span class="break-all">${esc(c.error)}</span>`;
+        }
+        if (c && (c.problems || []).length) {
+            check += `<div class="opacity-70 break-all">${c.problems.map(esc).join('<br>')}</div>`;
+        }
         const button = o.running
             ? '<button class="btn btn-sm btn-outline" disabled><span class="loading loading-spinner loading-xs mr-1"></span>Copying</button>'
             : `<button class="btn btn-sm btn-outline" data-offsite="1"><i class="bi bi-cloud-upload mr-1"></i>Copy now</button>`;
@@ -269,6 +283,7 @@
             `<div class="font-semibold">Off-box copy</div>` +
             `<div class="text-xs opacity-70 break-all">${esc(o.remote)}${type}</div></div>` + button + '</div>' +
             `<div class="text-xs mt-2">${last}</div>` +
+            (check ? `<div class="text-xs mt-1">${check}</div>` : '') +
             (o.running && o.phase ? `<div class="text-xs mt-1 opacity-70">${esc(o.phase)}</div>` : '') +
             '</div></div>';
     }

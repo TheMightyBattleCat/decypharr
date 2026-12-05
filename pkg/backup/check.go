@@ -130,6 +130,7 @@ func (s *BackupService) runCheck(ctx context.Context, trigger string, attempts i
 		return
 	}
 	s.saveCheck(res)
+	s.requestRemoteCheck()
 	if res.OK {
 		s.log.Info().Int("blobs", res.BlobsChecked).Int64("ms", res.DurationMS).Msg("Backup check passed")
 		return
