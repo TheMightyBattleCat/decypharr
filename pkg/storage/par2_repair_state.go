@@ -1,10 +1,12 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
 	json "github.com/bytedance/sonic"
+	"github.com/sirrobot01/appendstore"
 )
 
 // Par2RepairState is the per-nzbID backoff/terminal-failure state that gates
@@ -96,9 +98,14 @@ func (s *Storage) GetPar2RepairState(nzbID string) (*Par2RepairState, error) {
 	return &st, nil
 }
 
+// DeletePar2RepairState removes nzbID's persisted state. A state that was
+// never saved is already gone, not a failure.
 func (s *Storage) DeletePar2RepairState(nzbID string) error {
 	if nzbID == "" {
 		return nil
 	}
-	return s.par2RepairState.Delete(nzbID)
+	if err := s.par2RepairState.Delete(nzbID); err != nil && !errors.Is(err, appendstore.ErrKeyNotFound) {
+		return err
+	}
+	return nil
 }
