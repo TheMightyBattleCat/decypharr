@@ -289,13 +289,13 @@ class TorrentDashboard {
                     <td>
                         <label class="cursor-pointer">
                             <input type="checkbox" class="checkbox checkbox-sm checkbox-primary torrent-select"
-                                   data-hash="${torrent.info_hash}" ${isSelected ? 'checked' : ''}>
+                                   data-hash="${this.escapeAttr(torrent.info_hash)}" ${isSelected ? 'checked' : ''}>
                         </label>
                     </td>
                     <td>
                         <div class="flex flex-col">
                             <span class="font-medium">${this.escapeHtml(torrent.name)}</span>
-                            <span class="text-xs text-base-content/60 font-mono">${torrent.info_hash.substring(0, 8)}...</span>
+                            <span class="text-xs text-base-content/60 font-mono">${this.escapeHtml(torrent.info_hash.substring(0, 8))}...</span>
                         </div>
                     </td>
                     <td>
