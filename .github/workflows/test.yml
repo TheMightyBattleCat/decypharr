@@ -1,0 +1,78 @@
+name: Test
+
+# Runs the tests on Linux, where the hole punch, mmap, fadvise and FUSE code
+# is built and exercised. It only tests: nothing is built for release, pushed
+# or published (the push that starts it also starts the image build).
+
+on:
+  push:
+    branches:
+      - usenet-improvements
+  pull_request:
+    branches:
+      - usenet-improvements
+
+permissions:
+  contents: read
+
+env:
+  # rapidyenc needs cgo, and so does the race detector.
+  CGO_ENABLED: 1
+  # The tags the Dockerfile builds with, so the tests cover the shipped code.
+  GOFLAGS: -tags=disable_libutp
+
+jobs:
+  linux:
+    name: Linux-only code (race) and vet
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      # Headers for the cgofuse backend.
+      - name: Install libfuse-dev
+        run: sudo apt-get update && sudo apt-get install -y libfuse-dev
+
+      - name: Test the buffer, DFS and storage packages with the race detector
+        run: >-
+          go test -race -timeout 20m
+          ./internal/buffer/... ./pkg/mount/dfs/... ./pkg/storage/...
+
+      # A separate module, so ./... above and below does not reach it.
+      - name: Test appendstore with the race detector
+        if: ${{ !cancelled() }}
+        working-directory: third_party/appendstore
+        run: go test -race ./...
+
+      - name: Vet
+        if: ${{ !cancelled() }}
+        run: GOOS=linux go vet ./...
+
+  module:
+    name: Whole module
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      # libfuse-dev to compile; par2 and ffmpeg for the tests that run them.
+      - name: Install libfuse-dev, par2 and ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y libfuse-dev par2 ffmpeg
+
+      - name: Test every package except pkg/manager
+        run: |
+          packages=$(go list ./... | grep -v '/pkg/manager$')
+          go test -timeout 20m $packages
+
+      # On its own: it takes far longer than the rest.
+      - name: Test pkg/manager
+        if: ${{ !cancelled() }}
+        run: go test -timeout 40m ./pkg/manager/
