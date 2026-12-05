@@ -55,6 +55,50 @@ type ProviderPool struct {
 	// Ported from upstream 5b55a7d5.
 	dialFailStreak    atomic.Int32
 	dialCooldownUntil atomic.Int64 // nanotimeNow deadline; 0 = no cooldown
+
+	// connLimit caps dialing after the provider refused a login because its
+	// connection limit was reached: no dial while this many connections
+	// are open (0 = no cap). It is the open count at the refusal, so the
+	// next dial goes ahead once one of them closes, and a dial that then
+	// logs in clears it, which lets one more probe above it later.
+	connLimit atomic.Int32
+	// connLimitWarned is set once the refusal was logged with the
+	// configured max_connections.
+	connLimitWarned atomic.Bool
+}
+
+// errConnLimit is returned by a checkout that would have to dial a provider
+// already holding as many connections as it allowed at its last refusal.
+var errConnLimit = errors.New("provider's connection limit reached: waiting for an open connection to close")
+
+// liveConns counts the provider's open connections: idle ones in the pool
+// plus the checked-out ones.
+func (pp *ProviderPool) liveConns() int {
+	pp.mu.Lock()
+	n := len(pp.conns)
+	pp.mu.Unlock()
+	pp.activeConns.Range(func(_, _ any) bool {
+		n++
+		return true
+	})
+	return n
+}
+
+// atConnLimit reports whether a dial now would go over the open count at
+// which the provider last refused a login.
+func (pp *ProviderPool) atConnLimit() bool {
+	limit := pp.connLimit.Load()
+	return limit > 0 && pp.liveConns() >= int(limit)
+}
+
+// isConnLimitRefusal reports whether a failed greeting or login says the
+// provider's connection limit was reached.
+func isConnLimitRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection limit") || strings.Contains(msg, "too many connections")
 }
 
 // errForeignArticle marks a BODY reply the caller refused because its yEnc
@@ -1442,14 +1486,21 @@ func (c *Client) getOrCreateFromPool(ctx context.Context, pp *ProviderPool, prov
 	if !allowDial && pp.inDialCooldown() {
 		return nil, errDialCooldown
 	}
+	// A dial over the provider's connection limit is refused again, so it
+	// waits for an open connection to close, cooldown or not.
+	if pp.atConnLimit() {
+		return nil, errConnLimit
+	}
 	conn, err := c.createConnection(ctx, provider)
 	if err != nil {
 		if ctx.Err() == nil {
 			pp.noteDialFailure()
+			c.noteConnLimitRefusal(pp, provider, err)
 		}
 		return nil, err
 	}
 	pp.noteDialSuccess()
+	pp.connLimit.Store(0)
 	conn.checkedOutNS = nanotimeNow()
 	pp.activeConns.Store(conn, struct{}{}) // Register as active (checked-out)
 	return conn, nil
@@ -1519,6 +1570,26 @@ func (c *Client) warnCertFailure(provider config.UsenetProvider, err error) {
 	}
 	c.logger.Error().Err(err).Str("host", provider.Host).
 		Msg("Provider's TLS certificate did not verify for this host name: use the host name the certificate names, or tick \"Skip certificate check\" for this provider (tls_skip_verify) if you trust the network")
+}
+
+// noteConnLimitRefusal caps pp's dialing at its open connection count when
+// err is a greeting or login refused for the provider's connection limit,
+// and logs once per provider that max_connections is set above that limit.
+// With no connection open there is nothing to wait for, so no cap is set.
+func (c *Client) noteConnLimitRefusal(pp *ProviderPool, provider config.UsenetProvider, err error) {
+	if !isConnLimitRefusal(err) {
+		return
+	}
+	live := pp.liveConns()
+	if live > 0 {
+		pp.connLimit.Store(int32(live))
+	}
+	if !pp.connLimitWarned.CompareAndSwap(false, true) {
+		return
+	}
+	c.logger.Warn().Err(err).Str("provider", provider.Host).
+		Msgf("provider %s refused a login: connection limit reached with %d open; max_connections is %d, lower it to what the provider allows",
+			provider.Host, live, provider.MaxConnections)
 }
 
 // createConnection creates a new NNTP connection to a provider

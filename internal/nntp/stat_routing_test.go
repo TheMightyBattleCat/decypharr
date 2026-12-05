@@ -45,6 +45,13 @@ type fakeNNTP struct {
 	// after the command; spacedArgs counts them.
 	strictArgs bool
 	spacedArgs atomic.Int64
+
+	// loginLimit, when set, answers AUTHINFO PASS with loginRefusal while
+	// that many logged-in sessions are open (a provider's connection
+	// limit) and hangs up; sessions counts the open logged-in sessions.
+	loginLimit   int64
+	loginRefusal string
+	sessions     atomic.Int64
 }
 
 func startFakeNNTP(t *testing.T, delay time.Duration, missing ...string) *fakeNNTP {
@@ -100,6 +107,17 @@ func (s *fakeNNTP) serve(conn net.Conn) {
 			continue
 		}
 		switch {
+		case strings.HasPrefix(line, "AUTHINFO USER "):
+			_, _ = w.WriteString("381 password required\r\n")
+		case strings.HasPrefix(line, "AUTHINFO PASS "):
+			if s.loginLimit > 0 && s.sessions.Load() >= s.loginLimit {
+				_, _ = w.WriteString(s.loginRefusal + "\r\n")
+				_ = w.Flush()
+				return
+			}
+			s.sessions.Add(1)
+			defer s.sessions.Add(-1)
+			_, _ = w.WriteString("281 ok\r\n")
 		case strings.HasPrefix(line, "STAT "):
 			if s.dropAfter > 0 && served >= s.dropAfter {
 				return
