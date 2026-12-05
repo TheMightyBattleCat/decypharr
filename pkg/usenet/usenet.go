@@ -1480,7 +1480,7 @@ func (u *Usenet) FetchArticleChecked(ctx context.Context, messageID string, chec
 		if err != nil {
 			return err
 		}
-		return u.refuseForeign(messageID, meta, check)
+		return u.refuseForeign(conn.Host(), messageID, meta, check)
 	})
 	if err != nil {
 		return nil, err
@@ -1491,15 +1491,16 @@ func (u *Usenet) FetchArticleChecked(ctx context.Context, messageID string, chec
 }
 
 // refuseForeign applies check to an article's yEnc headers: nil to accept
-// it, or the error that makes failover ask the next provider.
-func (u *Usenet) refuseForeign(messageID string, meta *nntp.YencMetadata, check ArticleCheck) error {
+// it, or the error that makes failover ask the next provider. host is the
+// provider that served the article.
+func (u *Usenet) refuseForeign(host, messageID string, meta *nntp.YencMetadata, check ArticleCheck) error {
 	if check == nil {
 		return nil
 	}
 	if reason := check(meta); reason != "" {
-		u.logger.Debug().Str("message_id", messageID).Str("reason", reason).
+		u.logger.Debug().Str("provider", host).Str("message_id", messageID).Str("reason", reason).
 			Msg("Provider returned a different upload's article; trying the next provider")
-		return nntp.NewForeignArticleError(reason)
+		return nntp.NewForeignArticleError(host, reason)
 	}
 	return nil
 }
@@ -1541,7 +1542,7 @@ func (u *Usenet) fetchArticleExcept(ctx context.Context, messageID string, excep
 		if err != nil {
 			return err
 		}
-		return u.refuseForeign(messageID, meta, check)
+		return u.refuseForeign(conn.Host(), messageID, meta, check)
 	})
 	if err != nil {
 		return nil, "", err

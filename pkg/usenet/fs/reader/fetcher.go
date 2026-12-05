@@ -135,6 +135,24 @@ func (sf *SegmentFetcher) timedOutHosts(segIdx int) []string {
 	return nil
 }
 
+// noteForeignBody records that host served a different upload's article for
+// one of this file's segments; see foreignHosts.
+func (sf *SegmentFetcher) noteForeignBody(host string) {
+	sf.foreignHostsMu.Lock()
+	defer sf.foreignHostsMu.Unlock()
+	if !slices.Contains(sf.foreignHosts, host) {
+		sf.foreignHosts = append(sf.foreignHosts, host)
+	}
+}
+
+// foreignBodyHosts returns the providers that served a different upload's
+// article for this file, for the fetches to ask last.
+func (sf *SegmentFetcher) foreignBodyHosts() []string {
+	sf.foreignHostsMu.Lock()
+	defer sf.foreignHostsMu.Unlock()
+	return slices.Clone(sf.foreignHosts)
+}
+
 // unheardProviders returns the configured providers no timed-out fetch of
 // segIdx has had an outcome from (nil without a client).
 func (sf *SegmentFetcher) unheardProviders(segIdx int) []string {
@@ -296,6 +314,14 @@ type SegmentFetcher struct {
 	// The yEnc name, size and total each posted file's committed articles
 	// carry, learned once two agree - see identityLearner.
 	identity identityLearner
+
+	// foreignHosts are the providers that served a different upload's
+	// article for one of this file's segments. A provider holding reused
+	// Message-IDs for a file tends to hold them for its other segments
+	// too, so the later fetches ask it last (not never: it may be the
+	// only one with an article).
+	foreignHosts   []string
+	foreignHostsMu sync.Mutex
 
 	// Background prefetch
 	prefetchCh     chan int
@@ -662,6 +688,7 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 		// maxBrokenOffTries broken bodies.
 		brokenOff := brokenOffTriesFrom(ctx)
 		avoid := append(sf.timedOutHosts(segIdx), brokenOff.hosts()...)
+		avoid = append(avoid, sf.foreignBodyHosts()...)
 		execStart := time.Now()
 		err = sf.client.ExecuteWithFailoverAvoiding(downloadCtx, avoid, func(conn *nntp.Connection) error {
 			connStart := time.Now()
@@ -734,12 +761,14 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 			}
 			if reason != "" {
 				writer.Discard()
+				sf.noteForeignBody(host)
 				sf.logger.Debug().
 					Str("component", "fetcher").
+					Str("provider", host).
 					Int("segment", segIdx).
 					Str("reason", reason).
 					Msg("Provider returned a different upload's article; trying the next provider")
-				return nntp.NewForeignArticleError(reason)
+				return nntp.NewForeignArticleError(host, reason)
 			}
 
 			// Commit (updates cache state to StateOnDisk). A body no longer

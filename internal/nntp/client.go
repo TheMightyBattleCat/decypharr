@@ -66,11 +66,12 @@ var errForeignArticle = errors.New("foreign article")
 // for a decoded body whose yEnc headers show it is not the requested article
 // (a different upload under a reused Message-ID). It is a 430 from that
 // provider, so failover and exclusions treat it exactly as one; failover also
-// counts it against the provider (the body_foreign stat).
-func NewForeignArticleError(reason string) *Error {
+// counts it against the provider (the body_foreign stat). host is the
+// provider that served the body; the message names it.
+func NewForeignArticleError(host, reason string) *Error {
 	return &Error{
 		Type:    ErrorTypeArticleNotFound,
-		Message: "article belongs to a different upload: " + reason,
+		Message: "article from " + host + " belongs to a different upload: " + reason,
 		Err:     errForeignArticle,
 	}
 }
