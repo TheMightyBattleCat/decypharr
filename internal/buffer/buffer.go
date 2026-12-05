@@ -282,6 +282,7 @@ func newBuffer(p *Pool, cfg Config) (*Buffer, error) {
 		n := int((cfg.TotalSize + blockSize - 1) / blockSize)
 		b.states = make([]atomic.Uint32, n)
 	}
+	b.alloc.pool = p // free-list blocks count against the pool's budget
 	// Size the reuse free list to the working set, capped — a Buffer never
 	// needs to retain more idle blocks than it can hold resident.
 	b.alloc.maxFree = min(int(b.maxBytes/blockSize), maxReuseBlocks)
@@ -366,7 +367,7 @@ func (b *Buffer) writeRegion(blockOff int64, lo, hi int, src []byte) error {
 	// Cache a new block only if there's room under both the per-stream ceiling
 	// and the pool budget; otherwise take the write-through path (to disk, no
 	// RAM growth).
-	canCache := b.bytesInRAM+blockSize <= b.maxBytes && !b.pool.wouldExceedMemory()
+	canCache := b.bytesInRAM+blockSize <= b.maxBytes && b.pool.roomFor(b)
 	b.mu.RUnlock()
 
 	// Resident block, or room to cache one → cached path. Needs the
@@ -982,7 +983,7 @@ func (b *Buffer) acquireBlockLocked(blockOff int64) (*block, error) {
 	// error) is load-bearing: evictOneLocked with an empty LRU evicts nothing
 	// and returns no error, and retrying it while the pool stays over budget
 	// would spin forever under the exclusive lock.
-	for b.bytesInRAM+blockSize > b.maxBytes || b.pool.wouldExceedMemory() {
+	for b.bytesInRAM+blockSize > b.maxBytes || !b.pool.roomFor(b) {
 		evicted, err := b.evictOneLocked()
 		if evicted {
 			continue
@@ -1015,7 +1016,6 @@ func (b *Buffer) acquireBlockLocked(blockOff int64) (*block, error) {
 	blk.initDirty()
 	b.blocks[blockOff] = blk
 	b.bytesInRAM += int64(blockSize)
-	b.pool.addBlock()
 	b.pushFrontLocked(blk)
 	// A RAM block now exists for this offset — readers must take the
 	// locked path to see the RAM data, not pread stale disk bytes.
@@ -1032,8 +1032,7 @@ func (b *Buffer) dropBlockLocked(blk *block) {
 	delete(b.blocks, blk.off)
 	b.unlinkLocked(blk)
 	b.bytesInRAM -= int64(blockSize)
-	b.pool.dropBytes(int64(blockSize))
-	b.alloc.put(blk.bufPtr)
+	b.alloc.put(blk.bufPtr) // stays counted against the pool if kept for reuse
 	// No more RAM block at this offset. If the block is fully on disk,
 	// future reads can take the fast pread path; otherwise keep them on
 	// the locked path so they handle the partial coverage correctly.

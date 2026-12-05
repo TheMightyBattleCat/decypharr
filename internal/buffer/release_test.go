@@ -94,8 +94,10 @@ func TestWriteReadDiscardWithinCeilingNeverTouchesDisk(t *testing.T) {
 	if n := allocated(t, path); n != 0 {
 		t.Fatalf("scratch file has %d bytes allocated, want 0", n)
 	}
-	if ps.MemoryInUse != 0 || ps.DiskInUse != 0 {
-		t.Fatalf("pool still accounts %d bytes of RAM and %d of disk", ps.MemoryInUse, ps.DiskInUse)
+	// With every block released, what the pool still accounts is only the
+	// buffer's free list of idle blocks kept for reuse.
+	if ps.MemoryInUse != ps.FreeListBytes || ps.FreeListBlocks > maxReuseBlocks || ps.DiskInUse != 0 {
+		t.Fatalf("pool still accounts %d bytes of RAM (%d on the free list) and %d of disk", ps.MemoryInUse, ps.FreeListBytes, ps.DiskInUse)
 	}
 }
 
