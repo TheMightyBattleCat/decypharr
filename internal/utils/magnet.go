@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -126,8 +127,13 @@ func ReadMagnetFile(file io.Reader) string {
 	return ""
 }
 
+// ErrTorrentFetch marks a .torrent fetch that timed out or failed in
+// transport, as opposed to a link or body that is not a torrent.
+var ErrTorrentFetch = errors.New("torrent fetch failed")
+
 // OpenMagnetHttpURL fetches a .torrent from link. It ends when ctx is
-// cancelled or after two minutes, and refuses a body over 32 MiB.
+// cancelled or after two minutes, and refuses a body over 32 MiB. A timeout
+// or transport failure matches ErrTorrentFetch.
 func OpenMagnetHttpURL(ctx context.Context, link string, rmTrackerUrls bool) (*Magnet, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -147,11 +153,20 @@ func OpenMagnetHttpURL(ctx context.Context, link string, rmTrackerUrls bool) (*M
 		if errors.As(err, &uerr) {
 			err = uerr.Err
 		}
+		// A link the client cannot follow (an unknown scheme, a redirect to
+		// a magnet link) fails here too, and asking again will not help.
+		var netErr net.Error
+		if errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			err = fmt.Errorf("%w: %w", ErrTorrentFetch, err)
+		}
 		return nil, fmt.Errorf("error making GET request for %s: %w", RedactURL(link), err)
 	}
 	defer resp.Body.Close()
 	torrentData, err := readCapped(resp.Body, maxTorrentBytes, "torrent file")
 	if err != nil {
+		if !errors.Is(err, ErrDownloadTooLarge) {
+			err = fmt.Errorf("%w: %w", ErrTorrentFetch, err)
+		}
 		return nil, fmt.Errorf("error reading response body: %w", err)
 	}
 	return GetMagnetFromBytes(torrentData, rmTrackerUrls)
