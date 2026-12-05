@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"crypto/rand"
 	"encoding/hex"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -691,6 +692,9 @@ func (c *Config) loadConfig() error {
 	object := bytes.HasPrefix(bytes.TrimLeft(data, " \t\r\n"), []byte("{"))
 	if !object || json.Unmarshal(data, c) != nil {
 		// The parser's error quotes the file text (secrets); leave it out.
+		if wrong := wrongType(data, new(Config)); object && wrong != "" {
+			return fmt.Errorf("config.json: %s (%s): fix it or restore it from a backup", wrong, configFile)
+		}
 		return fmt.Errorf("config.json is not valid JSON (%s): fix it or restore it from a backup", configFile)
 	}
 	// An auth.json that exists but cannot be read is not "no login yet":
@@ -824,9 +828,55 @@ func loadAuthFile(path string) (*Auth, bool, error) {
 	auth := &Auth{}
 	if err := json.Unmarshal(data, auth); err != nil {
 		// The parser's error quotes the file text (secrets); leave it out.
+		if wrong := wrongType(data, new(Auth)); wrong != "" {
+			return &Auth{}, true, fmt.Errorf("auth.json: %s (%s): fix it or remove it to set a new login", wrong, path)
+		}
 		return &Auth{}, true, fmt.Errorf("auth.json is unreadable (%s is not valid JSON): fix it or remove it to set a new login", path)
 	}
 	return auth, true, nil
+}
+
+// wrongType says which key of a valid JSON document holds a value that does
+// not fit v, or "" when that is not what is wrong with data. It names the key
+// and the types only, never the value. The standard library is used because
+// its type error carries them as fields.
+func wrongType(data []byte, v any) string {
+	var mismatch *stdjson.UnmarshalTypeError
+	if !errors.As(stdjson.Unmarshal(data, v), &mismatch) || mismatch.Field == "" {
+		return ""
+	}
+	var want string
+	switch mismatch.Type.Kind() {
+	case reflect.Bool:
+		want = "true or false"
+	case reflect.String:
+		want = "a string"
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		want = "a whole number"
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		want = "a whole number, zero or more"
+	case reflect.Float32, reflect.Float64:
+		want = "a number"
+	case reflect.Slice, reflect.Array:
+		want = "a list"
+	case reflect.Struct, reflect.Map:
+		want = "an object"
+	default:
+		want = mismatch.Type.String()
+	}
+	// Value is the JSON type, followed by the literal for some numbers.
+	kind, _, _ := strings.Cut(mismatch.Value, " ")
+	found := map[string]string{
+		"string": "a string",
+		"number": "a number",
+		"bool":   "true or false",
+		"array":  "a list",
+		"object": "an object",
+	}[kind]
+	if found == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s must be %s, found %s", mismatch.Field, want, found)
 }
 
 // heldAuth has an entry for each copy Update is editing: the auth.json bytes
