@@ -358,6 +358,7 @@ func (r *Repair) probeAndHealCandidates(ctx context.Context, run *storage.Repair
 	// run.Stats has plain int fields, so a single mutex guards every mutation
 	// and the saveRun that follows it.
 	var runMu sync.Mutex
+	arrCtx := &sweepArrContext{r: r, arrs: r.cfg().Arrs}
 
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(max(1, r.workers()))
@@ -386,6 +387,11 @@ func (r *Repair) probeAndHealCandidates(ctx context.Context, run *storage.Repair
 			// regrab claim routeAutoRepair took while probing.
 			if h.Status == storage.HealthBroken {
 				healNow := r.autoRepairStillOn(gctx, autoRepair)
+				if healNow {
+					// A managed-source sweep records broken files without
+					// their Arr; the heal needs it to delete and re-search.
+					arrCtx.fill(gctx, name, h, c.item)
+				}
 				r.finalizeBrokenEntry(gctx, run, &runMu, name, h, healNow)
 				if healNow {
 					run.MarkHealed(name)
@@ -2538,6 +2544,71 @@ func (r *Repair) resolveBrokenArrContext(ctx context.Context, healths *xsync.Map
 			if !slices.ContainsFunc(h.BrokenFiles, missingArrFile) {
 				delete(pending, name)
 			}
+		}
+	}
+}
+
+// sweepArrContext resolves, for a sweep that may heal, the Arr identifiers of
+// broken files probed without them (a managed-source sweep enumerates
+// storage, not the Arrs). Each eligible Arr's library is listed once per run,
+// on the first broken entry that needs it, and only its file map is kept: the
+// entry bodies stay with the probe, which releases them. An Arr whose listing
+// fails, an incomplete answer included, fills nothing for the whole run.
+type sweepArrContext struct {
+	r        *Repair
+	arrs     []string
+	once     sync.Once
+	listings []sweepArrListing
+}
+
+type sweepArrListing struct {
+	name    string
+	kind    storage.ArrKind
+	entries map[string]map[string]arr.ContentFile // entry name -> file name -> Arr file
+}
+
+func (s *sweepArrContext) list(ctx context.Context) {
+	if s.r.manager == nil || s.r.manager.arr == nil {
+		return
+	}
+	for _, a := range s.r.eligibleArrs(s.arrs) {
+		if ctx.Err() != nil {
+			return
+		}
+		cands, err := s.r.collectArrMediaCandidates(ctx, a, "")
+		if err != nil {
+			s.r.logger.Warn().Err(err).Str("arr", a.Name).
+				Msg("Sweep: could not list the Arr's media; its broken files are left for a manual Fix")
+			continue
+		}
+		l := sweepArrListing{name: a.Name, kind: arrKindFromType(a.Type), entries: make(map[string]map[string]arr.ContentFile, len(cands))}
+		for name, c := range cands {
+			l.entries[name] = c.contentMap
+		}
+		s.listings = append(s.listings, l)
+	}
+}
+
+// fill copies the Arr identifiers onto h's broken files that have none, for
+// the upload item serves now (see fillBrokenArrContext).
+func (s *sweepArrContext) fill(ctx context.Context, name string, h *storage.EntryHealth, item *storage.EntryItem) {
+	missingArrFile := func(bf storage.BrokenFile) bool { return !hasArrFile(bf) }
+	if h == nil || item == nil || !slices.ContainsFunc(h.BrokenFiles, missingArrFile) {
+		return
+	}
+	s.once.Do(func() { s.list(ctx) })
+	for _, l := range s.listings {
+		files := l.entries[name]
+		if files == nil {
+			continue
+		}
+		c := &candidate{name: name, item: item, arrName: l.name, arrKind: l.kind, contentMap: files}
+		if n := fillBrokenArrContext(h, c); n > 0 {
+			s.r.logger.Info().Str("entry", name).Str("arr", l.name).Int("files", n).
+				Msg("Sweep: found the Arr for broken files recorded without one")
+		}
+		if !slices.ContainsFunc(h.BrokenFiles, missingArrFile) {
+			return
 		}
 	}
 }
