@@ -1492,6 +1492,10 @@ func (c *Config) RequiresRestart(n *Config) bool {
 	a, b := *c, *n
 	clearHotFields(&a)
 	clearHotFields(&b)
+	// An unset bind address listens on every interface, as 0.0.0.0 does; a
+	// settings save writes the second over the first.
+	a.BindAddress = cmp.Or(a.BindAddress, "0.0.0.0")
+	b.BindAddress = cmp.Or(b.BindAddress, "0.0.0.0")
 	return !reflect.DeepEqual(a, b)
 }
 
