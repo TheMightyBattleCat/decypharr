@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -322,6 +323,7 @@ func (s *SABnzbd) handleAddURL(w http.ResponseWriter, r *http.Request) {
 
 	urls := r.FormValue("name")
 	password := addPassword(r)
+	jobName := addJobName(r)
 
 	cfg := config.Get()
 	action := cfg.DefaultDownloadAction
@@ -335,7 +337,11 @@ func (s *SABnzbd) handleAddURL(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Split URLs by newline to support multiple URLs
-	urlList := strings.Split(urls, "\n")
+	urlList := slices.DeleteFunc(strings.Split(urls, "\n"), func(u string) bool { return strings.TrimSpace(u) == "" })
+	if len(urlList) > 1 {
+		// One name for several jobs would give them one folder.
+		jobName = ""
+	}
 	var nzoIDs []string
 	var errors []string
 
@@ -345,7 +351,7 @@ func (s *SABnzbd) handleAddURL(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		nzoID, err := s.addNZBURL(ctx, url, _arr, action, password)
+		nzoID, err := s.addNZBURL(ctx, url, jobName, _arr, action, password)
 		if err != nil {
 			s.logger.Error().Err(err).Str("url", utils.RedactURL(url)).Msg("Failed to add NZB from URL")
 			errors = append(errors, fmt.Sprintf("Failed to add %s: %v", utils.RedactURL(url), err))
@@ -413,6 +419,7 @@ func (s *SABnzbd) handleAddFile(w http.ResponseWriter, r *http.Request) {
 	var nzoIDs []string
 	var errors []string
 	password := addPassword(r)
+	jobName := addJobName(r)
 
 	// Try to get multiple files from "name" field
 	if r.MultipartForm != nil && r.MultipartForm.File != nil {
@@ -421,6 +428,10 @@ func (s *SABnzbd) handleAddFile(w http.ResponseWriter, r *http.Request) {
 		if len(files) == 0 {
 			s.writeError(w, "No files uploaded", http.StatusBadRequest)
 			return
+		}
+		if len(files) > 1 {
+			// One name for several jobs would give them one folder.
+			jobName = ""
 		}
 
 		for _, fileHeader := range files {
@@ -441,7 +452,7 @@ func (s *SABnzbd) handleAddFile(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// Parse NZB file
-			nzbID, err := s.addNZBFile(ctx, content, fileHeader.Filename, _arr, action, password)
+			nzbID, err := s.addNZBFile(ctx, content, fileHeader.Filename, jobName, _arr, action, password)
 			if err != nil {
 				shown, _ := parser.SplitNamePassword(fileHeader.Filename)
 				s.logger.Error().Err(err).Str("filename", shown).Msg("Failed to add NZB file")
@@ -469,7 +480,7 @@ func (s *SABnzbd) handleAddFile(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Parse NZB file
-		nzbID, err := s.addNZBFile(ctx, content, header.Filename, _arr, action, password)
+		nzbID, err := s.addNZBFile(ctx, content, header.Filename, jobName, _arr, action, password)
 		if err != nil {
 			s.writeError(w, fmt.Sprintf("Failed to add NZB file: %s", err.Error()), http.StatusInternalServerError)
 			return
@@ -646,7 +657,27 @@ func addPassword(r *http.Request) string {
 	return password
 }
 
-func (s *SABnzbd) addNZBURL(ctx context.Context, url string, arr *arr.Arr, action config.DownloadAction, password string) (string, error) {
+// addJobName returns the job name an add call gives in SABnzbd's "nzbname"
+// field, as the NZB filename the release is named after: without any
+// "{{password}}", through the name rule every release name follows, and
+// with ".nzb" added so only that is cut off ("Show.S01E01" must not lose
+// ".S01E01"). It returns "" when the field is empty or nothing is left, and
+// the add then keeps the file's own name.
+func addJobName(r *http.Request) string {
+	name, _ := parser.SplitNamePassword(r.FormValue("nzbname"))
+	name = utils.PathElementName(name, "")
+	if name == "" {
+		return ""
+	}
+	if !strings.EqualFold(filepath.Ext(name), ".nzb") {
+		name += ".nzb"
+	}
+	return name
+}
+
+// addNZBURL fetches an NZB and queues it, named jobName when that is set,
+// else after the indexer's filename.
+func (s *SABnzbd) addNZBURL(ctx context.Context, url, jobName string, arr *arr.Arr, action config.DownloadAction, password string) (string, error) {
 	if url == "" {
 		return "", fmt.Errorf("URL is required")
 	}
@@ -661,14 +692,21 @@ func (s *SABnzbd) addNZBURL(ctx context.Context, url string, arr *arr.Arr, actio
 		s.logger.Warn().Str("url", utils.RedactURL(url)).Msg("Downloaded content is empty")
 		return "", fmt.Errorf("downloaded content is empty")
 	}
-	return s.addNZBFile(ctx, content, filename, arr, action, password)
+	return s.addNZBFile(ctx, content, filename, jobName, arr, action, password)
 }
 
-func (s *SABnzbd) addNZBFile(ctx context.Context, content []byte, filename string, arr *arr.Arr, action config.DownloadAction, password string) (string, error) {
+// addNZBFile queues an NZB, named jobName when that is set, else after
+// filename. A "{{password}}" in filename is kept either way.
+func (s *SABnzbd) addNZBFile(ctx context.Context, content []byte, filename, jobName string, arr *arr.Arr, action config.DownloadAction, password string) (string, error) {
 	if len(content) == 0 {
 		return "", fmt.Errorf("NZB content is empty")
 	}
 	content = parser.WithPasswordMeta(content, password)
+	if jobName != "" {
+		_, filePassword := parser.SplitNamePassword(filename)
+		content = parser.WithPasswordMeta(content, filePassword)
+		filename = jobName
+	}
 
 	cfg := config.Get()
 
