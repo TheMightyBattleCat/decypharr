@@ -79,7 +79,10 @@ func TestTautulliAsksOnlyTheArrItsIDBelongsTo(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	mgr := manager.New()
+	mgr, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = mgr.Stop() })
 	if mgr.Repair() == nil {
 		t.Fatal("setup: no repair service")

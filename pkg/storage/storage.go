@@ -76,7 +76,7 @@ func createItemStores(baseDir string, baseOptions appendstore.Options, log zerol
 			}
 			if errors.Is(err, appendstore.ErrCorruptedData) {
 				return nil, fmt.Errorf("the %s database (%s) is damaged and cannot be opened. "+
-					"Stop Decypharr and restore the db folder from a backup: %w", name, path, err)
+					"Restore the db folder from a backup, then start Decypharr again: %w", name, path, err)
 			}
 			return nil, fmt.Errorf("failed to create %s store: %w", name, err)
 		}

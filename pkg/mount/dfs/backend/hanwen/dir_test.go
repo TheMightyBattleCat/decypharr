@@ -159,7 +159,10 @@ func testRemoteFileInfo(t *testing.T, size int64, addedOn time.Time) *manager.Fi
 	t.Helper()
 	internalconfig.SetConfigPath(t.TempDir())
 	internalconfig.Reset()
-	managerInstance := manager.New()
+	managerInstance, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		if err := managerInstance.Stop(); err != nil {
 			t.Errorf("stop manager: %v", err)

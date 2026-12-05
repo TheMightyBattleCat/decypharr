@@ -149,7 +149,10 @@ func newDownloadRangeServer(t *testing.T) (string, []byte) {
 	}
 	t.Cleanup(func() { cfg.Usenet = oldUsenet })
 
-	m := manager.New()
+	m, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = m.Stop() })
 	if m.Usenet() == nil {
 		t.Fatal("test setup: no usenet client")

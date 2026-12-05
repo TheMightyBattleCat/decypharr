@@ -22,7 +22,10 @@ func TestSetCategoryChangesOnlyTheNamedTorrents(t *testing.T) {
 	cfg := config.Get()
 	cfg.UseAuth = false
 	cfg.DownloadFolder = t.TempDir()
-	mgr := manager.New()
+	mgr, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		if err := mgr.Stop(); err != nil {
 			t.Error(err)

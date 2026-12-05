@@ -29,7 +29,10 @@ func TestGetConfigHidesProviderLogins(t *testing.T) {
 			cfg.UseAuth = tc.useAuth
 			cfg.Auth = &config.Auth{Username: "admin", Password: "not-a-bcrypt-hash", APIToken: "test-token"}
 			cfg.DownloadFolder = t.TempDir()
-			mgr := manager.New()
+			mgr, err := manager.New()
+			if err != nil {
+				t.Fatal(err)
+			}
 			t.Cleanup(func() {
 				if err := mgr.Stop(); err != nil {
 					t.Error(err)

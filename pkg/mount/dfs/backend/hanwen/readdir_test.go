@@ -58,7 +58,10 @@ func newReaddirEnv(t *testing.T, entries []*storage.Entry) *readdirEnv {
 	internalconfig.Reset()
 	internalconfig.SetConfigPath(t.TempDir())
 	t.Cleanup(internalconfig.Reset)
-	m := manager.New()
+	m, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = m.Storage().Close() })
 	for _, e := range entries {
 		if err := m.AddOrUpdate(e, nil); err != nil {

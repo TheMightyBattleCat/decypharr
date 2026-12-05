@@ -22,7 +22,10 @@ func newStreamServer(t *testing.T) (*httptest.Server, *storage.Entry) {
 	config.SetConfigPath(t.TempDir())
 	t.Cleanup(config.Reset)
 
-	m := manager.New()
+	m, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = m.Storage().Close() })
 
 	entry := &storage.Entry{

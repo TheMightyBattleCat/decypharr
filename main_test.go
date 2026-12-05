@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -14,6 +16,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
 // runMainEnv makes the test binary run main() with its arguments, so the
@@ -184,5 +189,76 @@ func TestPprofOnLoopbackDoesNotWarn(t *testing.T) {
 	_, out := startApp(t, "127.0.0.1:"+freePort(t))
 	if strings.Contains(out.String(), "with no authentication") {
 		t.Errorf("loopback pprof address warned\n%s", out.String())
+	}
+}
+
+// A store that cannot be opened stops the start with exit code 1 and a single
+// line naming the failure, not a recovered panic with a goroutine stack.
+func TestDamagedStoreStopsTheStartWithOneLine(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := json.Marshal(map[string]any{
+		"bind_address":    "127.0.0.1",
+		"port":            freePort(t),
+		"use_auth":        false,
+		"download_folder": filepath.Join(dir, "downloads"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), cfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Storage logs through the config of this process.
+	config.SetConfigPath(dir)
+	dbDir := filepath.Join(dir, "db")
+	strg, err := storage.NewStorage(dbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := strg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	damaged := filepath.Join(dbDir, "entries.db")
+	f, err := os.OpenFile(damaged, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A zero tail alone is dropped as an unfinished write; the byte after it
+	// makes the file damaged.
+	_, werr := f.Write(append(make([]byte, 64), 1))
+	if err := errors.Join(werr, f.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := mainCommand(nil, "--config", dir)
+	var stdout, stderr lockedBuffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = cmd.Process.Kill() })
+	defer stop()
+	err = cmd.Wait()
+
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("exit = %v, want code 1\nstdout: %s\nstderr: %s", err, stdout.String(), stderr.String())
+	}
+	msg := stderr.String()
+	if !strings.HasPrefix(msg, "decypharr could not start: ") || strings.Count(msg, "\n") != 1 {
+		t.Errorf("stderr = %q, want one line starting %q", msg, "decypharr could not start: ")
+	}
+	for _, want := range []string{damaged, "Restore the db folder from a backup, then start Decypharr again"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("stderr = %q, want it to contain %q", msg, want)
+		}
+	}
+	all := stdout.String() + msg
+	for _, unwanted := range []string{"panic", "goroutine ", ".go:", "Stop Decypharr"} {
+		if strings.Contains(all, unwanted) {
+			t.Errorf("output contains %q\nstdout: %s\nstderr: %s", unwanted, stdout.String(), msg)
+		}
 	}
 }

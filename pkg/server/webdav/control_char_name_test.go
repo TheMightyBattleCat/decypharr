@@ -31,7 +31,10 @@ func TestPropfindListsAFileWithAControlCharacterInItsName(t *testing.T) {
 	config.Reset()
 	config.SetConfigPath(t.TempDir())
 	t.Cleanup(config.Reset)
-	m := manager.New()
+	m, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = m.Storage().Close() })
 	h := NewHandler(m)
 	r := chi.NewRouter()

@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -104,6 +106,11 @@ func main() {
 	defer stop()
 
 	if err := decypharr.Start(ctx); err != nil {
+		if errors.Is(err, decypharr.ErrNotStarted) {
+			// The whole report: one line, with nothing added to it.
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 		log.Fatal(err)
 	}
 }

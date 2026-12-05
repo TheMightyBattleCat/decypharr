@@ -19,7 +19,10 @@ import (
 // the next test's manager cannot open them while an earlier one holds them.
 func newTestManager(t *testing.T) *manager.Manager {
 	t.Helper()
-	m := manager.New()
+	m, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = m.Stop() })
 	return m
 }

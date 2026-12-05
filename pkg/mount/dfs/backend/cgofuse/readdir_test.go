@@ -22,7 +22,10 @@ func TestReaddirLeavesOutUnlistableNames(t *testing.T) {
 	internalconfig.Reset()
 	internalconfig.SetConfigPath(t.TempDir())
 	t.Cleanup(internalconfig.Reset)
-	m := manager.New()
+	m, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = m.Storage().Close() })
 
 	long := strings.Repeat("y", 300)

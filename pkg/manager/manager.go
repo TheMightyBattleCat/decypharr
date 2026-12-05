@@ -206,19 +206,20 @@ func newStreamClient() *http.Client {
 	}
 }
 
-// New creates a new Manager instance
-func New() *Manager {
+// New creates a new Manager instance. An error means the database could not
+// be restored or opened, and nothing is left running.
+func New() (*Manager, error) {
 	cfg := config.Get()
 	_logger := logger.New("manager")
 
 	if err := backup.ApplyPendingRestore(config.GetMainPath()); err != nil {
 		_logger.Error().Err(err).Msg("Failed to apply the pending database restore")
-		panic(fmt.Errorf("failed to apply pending database restore: %w", err))
+		return nil, fmt.Errorf("failed to apply pending database restore: %w", err)
 	}
 
 	strg, err := storage.NewStorage(filepath.Join(config.GetMainPath(), "db"))
 	if err != nil {
-		panic(fmt.Errorf("failed to create manager storage: %w", err))
+		return nil, fmt.Errorf("failed to create manager storage: %w", err)
 	}
 
 	// Initialize debrid registry
@@ -264,7 +265,7 @@ func New() *Manager {
 	instance.init()
 
 	// Create migrator
-	return instance
+	return instance, nil
 }
 
 func (m *Manager) init() {

@@ -27,7 +27,10 @@ func TestAddRefusesACategoryThatIsNotOneFolderName(t *testing.T) {
 	cfg.UseAuth = false
 	root := t.TempDir()
 	cfg.DownloadFolder = filepath.Join(root, "downloads")
-	mgr := manager.New()
+	mgr, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		if err := mgr.Stop(); err != nil {
 			t.Error(err)

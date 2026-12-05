@@ -21,7 +21,10 @@ func TestOverlayListCurrentCopyFromStore(t *testing.T) {
 	config.Reset()
 	config.SetConfigPath(t.TempDir())
 	t.Cleanup(config.Reset)
-	mgr := manager.New()
+	mgr, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = mgr.Stop() })
 
 	folder, file := "Twin.Movie.2021.1080p", "Twin.Movie.2021.1080p.mkv"
@@ -90,7 +93,10 @@ func TestOverlayListHidesReplacedCopyRow(t *testing.T) {
 		Providers:      []config.UsenetProvider{{Host: "127.0.0.1", Port: 1, MaxConnections: 1, Priority: 1}},
 		MaxConnections: 1,
 	}
-	mgr := manager.New()
+	mgr, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = mgr.Stop() })
 	u := mgr.Usenet()
 	if u == nil {

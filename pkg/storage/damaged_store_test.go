@@ -161,7 +161,7 @@ func TestDamagedLibraryStoreStopsStartAndNamesTheFile(t *testing.T) {
 			if !errors.Is(err, appendstore.ErrCorruptedData) {
 				t.Errorf("error %v does not wrap ErrCorruptedData", err)
 			}
-			if !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "restore the db folder from a backup") {
+			if !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "Restore the db folder from a backup, then start Decypharr again") {
 				t.Errorf("error %q does not name %s and say to restore the db folder from a backup", err, path)
 			}
 			if after, rerr := os.ReadFile(path); rerr != nil || !bytes.Equal(after, damaged) {

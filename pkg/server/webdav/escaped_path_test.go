@@ -40,7 +40,10 @@ func hostileServer(t *testing.T) (*httptest.Server, *manager.Manager, map[string
 	config.Reset()
 	config.SetConfigPath(t.TempDir())
 	t.Cleanup(config.Reset)
-	m := manager.New()
+	m, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = m.Storage().Close() })
 	entries := map[string]*storage.Entry{}
 	for i, n := range hostileNames {

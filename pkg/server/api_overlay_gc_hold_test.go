@@ -26,7 +26,10 @@ func TestOverlayGCOrphansWaitsForPostRestoreHold(t *testing.T) {
 		Providers:      []config.UsenetProvider{{Host: "127.0.0.1", Port: 1, MaxConnections: 1, Priority: 1}},
 		MaxConnections: 1,
 	}
-	mgr := manager.New()
+	mgr, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = mgr.Stop() })
 	u := mgr.Usenet()
 	if u == nil {

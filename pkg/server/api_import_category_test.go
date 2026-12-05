@@ -20,7 +20,10 @@ func TestImportRefusesACategoryThatIsNotOneFolderName(t *testing.T) {
 	config.Reset()
 	config.SetConfigPath(t.TempDir())
 	t.Cleanup(config.Reset)
-	mgr := manager.New()
+	mgr, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = mgr.Stop() })
 	add := func(arr string) *httptest.ResponseRecorder {
 		var body bytes.Buffer
@@ -57,7 +60,10 @@ func TestImportKeepsDownloadsInsideTheDownloadFolder(t *testing.T) {
 	t.Cleanup(config.Reset)
 	configured := filepath.Join(t.TempDir(), "downloads")
 	config.Get().DownloadFolder = configured
-	mgr := manager.New()
+	mgr, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = mgr.Stop() })
 	outside := t.TempDir()
 	add := func(folder string, tokenOnly bool) *httptest.ResponseRecorder {

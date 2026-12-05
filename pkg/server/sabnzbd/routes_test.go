@@ -26,7 +26,10 @@ func TestRouterQueueContracts(t *testing.T) {
 	cfg.UseAuth = true
 	cfg.Auth = &config.Auth{Username: "admin", Password: "not-a-bcrypt-hash", APIToken: "test-token"}
 	cfg.DownloadFolder = t.TempDir()
-	mgr := manager.New()
+	mgr, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		if err := mgr.Stop(); err != nil {
 			t.Error(err)
@@ -281,7 +284,10 @@ func newDeleteRouter(t *testing.T) (http.Handler, *manager.Manager) {
 	cfg.UseAuth = true
 	cfg.Auth = &config.Auth{Username: "admin", Password: "not-a-bcrypt-hash", APIToken: "test-token"}
 	cfg.DownloadFolder = t.TempDir()
-	mgr := manager.New()
+	mgr, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		if err := mgr.Stop(); err != nil {
 			t.Error(err)
