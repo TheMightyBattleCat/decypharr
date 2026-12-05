@@ -47,7 +47,8 @@ func TestSpeedTestTimesWithTheRealClock(t *testing.T) {
 	c.speedTestResults = xsync.NewMap[string, SpeedTestResult]()
 
 	// Start while the cached clock is well behind, so a reading taken from
-	// it cannot pass by luck.
+	// it cannot pass by luck. It only lags while its updater runs.
+	utils.StartGlobalCachedTime()
 	for time.Since(utils.Now()) < 200*time.Millisecond {
 		time.Sleep(time.Millisecond)
 	}
