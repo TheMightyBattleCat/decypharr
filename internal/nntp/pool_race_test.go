@@ -88,9 +88,9 @@ func TestRaceWinnerSlotNotLeakedWhenCallerGivesUp(t *testing.T) {
 	}()
 
 	time.Sleep(100 * time.Millisecond)
-	<-poolA.slots // A's racer takes it and sits in the stale entry's ping
+	poolA.releaseSlot() // A's racer takes it and sits in the stale entry's ping
 	time.Sleep(100 * time.Millisecond)
-	<-poolB.slots // B's racer takes it and wins at once
+	poolB.releaseSlot() // B's racer takes it and wins at once
 	time.Sleep(200 * time.Millisecond)
 	giveUp() // the caller's deadline ends while A's racer is still pinging
 
@@ -173,9 +173,9 @@ func TestRaceWinnerNotHeldBySilentDial(t *testing.T) {
 		done <- res{conn, p, err, time.Since(start)}
 	}()
 	time.Sleep(100 * time.Millisecond)
-	<-poolA.slots // A's racer: no idle connection, dials the silent server
+	poolA.releaseSlot() // A's racer: no idle connection, dials the silent server
 	time.Sleep(100 * time.Millisecond)
-	<-poolB.slots // B's racer: a fresh idle connection, ready at once
+	poolB.releaseSlot() // B's racer: a fresh idle connection, ready at once
 	freedB := time.Since(start)
 
 	r := <-done
@@ -233,11 +233,11 @@ func TestRaceHandOffWhenCallerGivesUpLeavesNoSlot(t *testing.T) {
 
 	time.Sleep(20 * time.Millisecond) // both racers wait for a slot
 	if rand.IntN(2) == 0 {
-		<-poolB.slots // B's racer wins ...
-		giveUp()      // ... as the caller gives up
+		poolB.releaseSlot() // B's racer wins ...
+		giveUp()            // ... as the caller gives up
 	} else {
 		giveUp()
-		<-poolB.slots
+		poolB.releaseSlot()
 	}
 
 	r := <-done
@@ -247,7 +247,7 @@ func TestRaceHandOffWhenCallerGivesUpLeavesNoSlot(t *testing.T) {
 	if r.conn != nil {
 		c.returnOrReleaseConn(r.conn, r.provider)
 	}
-	<-poolA.slots // the test's own hold on A
+	poolA.releaseSlot() // the test's own hold on A
 
 	waitSlotsFree(t, poolA, "A", 2*time.Second)
 	waitSlotsFree(t, poolB, "B", 2*time.Second)

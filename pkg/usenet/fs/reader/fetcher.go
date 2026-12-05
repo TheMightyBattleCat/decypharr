@@ -667,6 +667,7 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 
 	downloadCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	downloadCtx = withPlaybackPriority(downloadCtx)
 	bodyIdle := timeout / bodyIdleDivisor
 
 	// Test hook (DECYPHARR_FORCE_MISSING_SEGMENTS): treat this article as

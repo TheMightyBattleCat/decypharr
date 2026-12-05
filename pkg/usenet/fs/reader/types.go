@@ -15,6 +15,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/sirrobot01/decypharr/internal/nntp"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 	"github.com/sirrobot01/decypharr/pkg/usenet/overlay"
 )
@@ -532,4 +533,14 @@ type PrefetchableReaderAt interface {
 	// Prefetch triggers segment downloads for the given byte range without blocking.
 	// This is a hint to the reader to start downloading segments that will be needed soon.
 	Prefetch(ctx context.Context, off, length int64)
+}
+
+// withPlaybackPriority marks a client's playback read so it waits for an
+// NNTP connection slot ahead of background work (sweep, PAR2, precache,
+// read-ahead bursts). A priority the caller already set is kept.
+func withPlaybackPriority(ctx context.Context) context.Context {
+	if !isPlaybackRead(ctx) || burstNoFill(ctx) || nntp.PriorityFrom(ctx) != nntp.PriorityNormal {
+		return ctx
+	}
+	return nntp.WithPriority(ctx, nntp.PriorityHigh)
 }

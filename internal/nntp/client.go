@@ -31,7 +31,7 @@ import (
 type ProviderPool struct {
 	conns       []*connectionEntry // Stack: Push/Pop from end
 	mu          sync.Mutex         // Protects conns slice only
-	slots       chan struct{}      // Semaphore: capacity = max connections
+	slots       chan struct{}      // Semaphore: capacity = max connections; see acquireSlot/releaseSlot
 	max         int
 	config      config.UsenetProvider
 	activeConns sync.Map       // *Connection → struct{}; tracks checked-out connections for force-close on shutdown
@@ -65,6 +65,12 @@ type ProviderPool struct {
 	// connLimitWarned is set once the refusal was logged with the
 	// configured max_connections.
 	connLimitWarned atomic.Bool
+
+	// slotMu and slotWaiters order the wait for a slot by priority
+	// (priority.go): every blocking acquire and every release goes
+	// through acquireSlot and releaseSlot.
+	slotMu      sync.Mutex
+	slotWaiters []*slotWaiter
 }
 
 // errConnLimit is returned by a checkout that would have to dial a provider
@@ -405,13 +411,13 @@ func (c *Client) put(conn *Connection, provider config.UsenetProvider) {
 	// Don't return closed connections to pool
 	if conn.IsClosed() {
 		_ = conn.Close()
-		<-pp.slots // Release slot
+		pp.releaseSlot() // Release slot
 		return
 	}
 
 	if c.closed.Load() {
 		_ = conn.Close()
-		<-pp.slots // Release slot
+		pp.releaseSlot() // Release slot
 		return
 	}
 
@@ -426,13 +432,13 @@ func (c *Client) put(conn *Connection, provider config.UsenetProvider) {
 	if len(pp.conns) >= pp.max {
 		pp.mu.Unlock()
 		_ = conn.Close()
-		<-pp.slots // Release slot
+		pp.releaseSlot() // Release slot
 		return
 	}
 	pp.conns = append(pp.conns, entry) // Push to stack
 	pp.mu.Unlock()
 
-	<-pp.slots // Release slot - connection is now available for reuse
+	pp.releaseSlot() // Release slot - connection is now available for reuse
 }
 
 // release closes a connection without returning it (for error cases)
@@ -442,7 +448,7 @@ func (c *Client) release(conn *Connection) {
 		c.endExploreTurn(conn)
 		if pp, ok := c.pools[conn.address]; ok {
 			pp.activeConns.Delete(conn) // Deregister from active tracking
-			<-pp.slots                  // Release slot
+			pp.releaseSlot()            // Release slot
 		}
 	}
 }
@@ -1123,19 +1129,17 @@ func (c *Client) getConnectionFromProvider(ctx context.Context, provider config.
 		return nil, provider, fmt.Errorf("provider pool not found: %s", provider.Host)
 	}
 
-	select {
-	case pp.slots <- struct{}{}:
-		// Targeted callers (BatchStat on one provider) need this provider's
-		// answer, so a cooldown doesn't stop the dial.
-		conn, err := c.getOrCreateFromPool(ctx, pp, provider, true)
-		if err != nil {
-			<-pp.slots
-			return nil, provider, err
-		}
-		return conn, provider, nil
-	case <-ctx.Done():
-		return nil, provider, ctx.Err()
+	if err := pp.acquireSlot(ctx, priorityFrom(ctx)); err != nil {
+		return nil, provider, err
 	}
+	// Targeted callers (BatchStat on one provider) need this provider's
+	// answer, so a cooldown doesn't stop the dial.
+	conn, err := c.getOrCreateFromPool(ctx, pp, provider, true)
+	if err != nil {
+		pp.releaseSlot()
+		return nil, provider, err
+	}
+	return conn, provider, nil
 }
 
 // safeExecute wraps fn execution with panic recovery
@@ -1264,23 +1268,20 @@ func (c *Client) getAnyAvailableConnection(ctx context.Context, exclusions provi
 			continue // cooling down after failed dials; route around it
 		}
 
-		select {
-		case pp.slots <- struct{}{}:
-			// Got a slot - try to get or create connection
-			conn, err := c.getOrCreateFromPool(ctx, pp, provider, ignoreCooldowns)
-			if err != nil {
-				<-pp.slots // Release slot on error
-				scanErr = err
-				continue // Try next provider
-			}
-			if turn != nil && turn.host == provider.Host {
-				conn.explore, turn = turn, nil
-			}
-			return conn, provider, nil
-		default:
-			// Pool at capacity, try next provider
-			continue
+		if !pp.tryAcquireSlot() {
+			continue // Pool at capacity, try next provider
 		}
+		// Got a slot - try to get or create connection
+		conn, err := c.getOrCreateFromPool(ctx, pp, provider, ignoreCooldowns)
+		if err != nil {
+			pp.releaseSlot() // Release slot on error
+			scanErr = err
+			continue // Try next provider
+		}
+		if turn != nil && turn.host == provider.Host {
+			conn.explore, turn = turn, nil
+		}
+		return conn, provider, nil
 	}
 
 	if eligibleCount == 0 {
@@ -1333,6 +1334,7 @@ func (c *Client) raceForConnection(ctx context.Context, eligible []config.Usenet
 	}
 
 	innerCtx, cancel := context.WithCancel(ctx)
+	prio := priorityFrom(ctx)
 
 	// Buffer for all possible results — goroutines that win the slot race send here.
 	resultCh := make(chan result, len(eligible))
@@ -1344,24 +1346,21 @@ func (c *Client) raceForConnection(ctx context.Context, eligible []config.Usenet
 			defer wg.Done()
 			pp := c.pools[p.Host]
 
-			// Block waiting for slot (respects context)
-			select {
-			case pp.slots <- struct{}{}:
-				// Got slot
-			case <-innerCtx.Done():
+			// Wait for a slot, served by priority (respects context)
+			if pp.acquireSlot(innerCtx, prio) != nil {
 				return // Context cancelled before we got a slot — no send needed
 			}
 
 			// Check if context was cancelled while we were waiting
 			if innerCtx.Err() != nil {
-				<-pp.slots // Release slot
+				pp.releaseSlot() // Release slot
 				return
 			}
 
 			// Try to get or create connection
 			conn, err := c.getOrCreateFromPool(innerCtx, pp, p, allowDial)
 			if err != nil {
-				<-pp.slots // Release slot on error
+				pp.releaseSlot() // Release slot on error
 				select {
 				case resultCh <- result{nil, p, err}:
 				case <-innerCtx.Done():
@@ -1430,7 +1429,7 @@ func (c *Client) raceForConnection(ctx context.Context, eligible []config.Usenet
 }
 
 // getOrCreateFromPool tries to get an existing connection from pool, or creates a new one.
-// Caller must have already acquired a slot from pp.slots. With allowDial
+// Caller must have already acquired a slot (acquireSlot). With allowDial
 // false it refuses to dial a provider inside its dial cooldown.
 func (c *Client) getOrCreateFromPool(ctx context.Context, pp *ProviderPool, provider config.UsenetProvider, allowDial bool) (*Connection, error) {
 	// Try to get existing connection from pool (quick lock)
