@@ -72,7 +72,18 @@ func (s *Server) handleTautulli(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	run, err := svc.RecheckMedia(s.manager.Context(), arrName, mediaID, kind, payload.Fix, payload.ForceDecode)
+	// A webhook is an automatic trigger, so check-only mode (Auto-repair
+	// off) covers it too: fix=true only repairs while the setting is on.
+	// The UI's Recheck goes through its own handler and keeps its flag.
+	fix := payload.Fix
+	if fix && !config.Get().Repair.AutoRepair {
+		fix = false
+		if tautulliWarnedCheckOnly.CompareAndSwap(false, true) {
+			s.logger.Warn().Msg("Tautulli webhook asks for fix=true but Auto-repair is off: rechecking only, nothing is deleted or re-searched")
+		}
+	}
+
+	run, err := svc.RecheckMedia(s.manager.Context(), arrName, mediaID, kind, fix, payload.ForceDecode)
 	if err != nil {
 		status := http.StatusBadRequest
 		if strings.Contains(err.Error(), "already running") {
@@ -87,7 +98,7 @@ func (s *Server) handleTautulli(w http.ResponseWriter, r *http.Request) {
 			Str("run_id", run.ID).
 			Str("arr", payload.Arr).
 			Str("media_id", mediaID).
-			Bool("fix", payload.Fix).
+			Bool("fix", fix).
 			Msg("Tautulli webhook: media recheck triggered")
 	}
 	w.WriteHeader(http.StatusOK)
@@ -231,6 +242,10 @@ func (s *Server) tautulliAuth(next http.Handler) http.Handler {
 // concurrently.
 var arrWebhookWarnedUnauthenticated atomic.Bool
 var arrWebhookWarnedDeleteNoToken atomic.Bool
+
+// tautulliWarnedCheckOnly keeps the "fix=true downgraded to check-only"
+// warning to once per process.
+var tautulliWarnedCheckOnly atomic.Bool
 
 // handleRefreshWebhookToken generates a new Arr webhook token and saves it,
 // for the settings page's Generate/Refresh Token action.

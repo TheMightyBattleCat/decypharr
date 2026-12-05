@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -9,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/pkg/manager"
 )
@@ -128,4 +131,88 @@ func TestTautulliAsksOnlyTheArrItsIDBelongsTo(t *testing.T) {
 			}
 		}
 	}
+}
+
+// With Auto-repair off (check-only mode) a Tautulli fix=true only rechecks:
+// the run is started with fix off and one warning says so, once. With
+// Auto-repair on, fix=true is passed on as sent.
+func TestTautulliFixFollowsAutoRepair(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	tautulliWarnedCheckOnly.Store(false)
+	t.Cleanup(func() { tautulliWarnedCheckOnly.Store(false) })
+
+	radarr := &lookupArr{app: "Radarr"}
+	radarrSrv := httptest.NewServer(radarr)
+	t.Cleanup(radarrSrv.Close)
+	if _, err := config.Update(func(c *config.Config) error {
+		c.Arrs = []config.Arr{{Name: "films", Host: radarrSrv.URL, Token: "token"}}
+		c.Repair.AutoRepair = false
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mgr.Stop() })
+	if mgr.Repair() == nil {
+		t.Fatal("setup: no repair service")
+	}
+	var logs bytes.Buffer
+	s := &Server{manager: mgr, logger: zerolog.New(zerolog.SyncWriter(&logs))}
+
+	post := func() []map[string]any {
+		t.Helper()
+		logs.Reset()
+		rec := httptest.NewRecorder()
+		s.handleTautulli(rec, httptest.NewRequest(http.MethodPost, "/webhooks/tautulli",
+			strings.NewReader(`{"topic":"tautulli","tmdb_id":"550","fix":true}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status %d (%q), want 200", rec.Code, strings.TrimSpace(rec.Body.String()))
+		}
+		deadline := time.Now().Add(30 * time.Second)
+		for mgr.Repair().Status().ActiveRun != nil {
+			if time.Now().After(deadline) {
+				t.Fatal("repair run still active")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		var lines []map[string]any
+		for _, l := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+			var m map[string]any
+			if json.Unmarshal([]byte(l), &m) == nil {
+				lines = append(lines, m)
+			}
+		}
+		return lines
+	}
+	check := func(name string, wantFix bool, wantWarns int) {
+		t.Helper()
+		lines := post()
+		warns, fix, triggered := 0, false, false
+		for _, m := range lines {
+			msg, _ := m["message"].(string)
+			if m["level"] == "warn" && strings.Contains(msg, "Auto-repair is off") {
+				warns++
+			}
+			if msg == "Tautulli webhook: media recheck triggered" {
+				triggered = true
+				fix, _ = m["fix"].(bool)
+			}
+		}
+		if !triggered || fix != wantFix || warns != wantWarns {
+			t.Errorf("%s: triggered %v, fix %v, %d check-only warnings; want true, %v, %d",
+				name, triggered, fix, warns, wantFix, wantWarns)
+		}
+	}
+
+	check("auto_repair off, first call", false, 1)
+	check("auto_repair off, second call", false, 0)
+	if _, err := config.Update(func(c *config.Config) error { c.Repair.AutoRepair = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	check("auto_repair on", true, 0)
 }
