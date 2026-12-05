@@ -59,9 +59,9 @@ type ArrWebhookEvent struct {
 // completely untouched ("torrent-skipped"), checked before any deletion
 // begins - never mid-teardown.
 //
-// action is one of: "no-match", "already-gone", "torrent-skipped",
-// "file-removed", "entry-deleted", "cache-kept-twin". matchedBy is
-// "downloadId", "filename", "symlink_path", "symlink_basename",
+// action is one of: "held", "no-match", "already-gone", "torrent-skipped",
+// "file-removed", "entry-deleted", "cache-kept-twin", "store-unavailable".
+// matchedBy is "downloadId", "filename", "symlink_path", "symlink_basename",
 // "scene_name", or "" (when action is "no-match").
 //
 // Known gaps this does not fix (pre-existing, shared with every other
@@ -109,19 +109,30 @@ func (m *Manager) HandleArrWebhookCleanup(ev ArrWebhookEvent) (action string, en
 		}
 	}
 
-	// RemoveEntryFile only fully deletes the entry once every file in it
-	// is gone (a season pack with other live episodes survives with just
-	// the one file marked deleted) - check which happened before touching
-	// the stored NZB or cache dir, both keyed to the whole download rather
-	// than the one file.
-	if exists, _ := m.storage.Exists(infoHash); exists {
-		return "file-removed", entryName, matchedBy
-	}
+	return m.webhookTeardownAfterRemoval(infoHash, entryName), entryName, matchedBy
+}
 
-	if m.finishUsenetTeardown(infoHash, entryName) {
-		return "entry-deleted", entryName, matchedBy
+// webhookTeardownAfterRemoval finishes a webhook delete once the file or
+// entry is removed. RemoveEntryFile only fully deletes the entry once every
+// file in it is gone (a season pack with other live episodes survives with
+// just the one file marked deleted) - check which happened before touching
+// the stored NZB or cache dir, both keyed to the whole download rather than
+// the one file. A store that cannot answer (closed for a restart or a
+// database swap) is not "gone": nothing more is torn down.
+func (m *Manager) webhookTeardownAfterRemoval(infoHash, entryName string) string {
+	exists, err := m.storage.Exists(infoHash)
+	if err != nil {
+		m.logger.Warn().Err(err).Str("entry", entryName).Str("infohash", infoHash).
+			Msg("Arr webhook: cannot tell whether the entry is gone; stored NZB and cache kept")
+		return "store-unavailable"
 	}
-	return "cache-kept-twin", entryName, matchedBy
+	if exists {
+		return "file-removed"
+	}
+	if m.finishUsenetTeardown(infoHash, entryName) {
+		return "entry-deleted"
+	}
+	return "cache-kept-twin"
 }
 
 // arrWebhookMatch is the outcome of one matching tier: no candidate found at

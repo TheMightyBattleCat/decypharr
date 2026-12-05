@@ -86,9 +86,17 @@ func NewFileID() string {
 	return hex.EncodeToString(b)
 }
 
-// Exists checks if an entry exists
+// Exists reports whether an entry is stored. A missing key is a plain no; a
+// store that cannot answer (closed for a restart or a database swap) returns
+// its error, so a caller never reads "cannot tell" as "gone".
 func (s *Storage) Exists(infohash string) (bool, error) {
-	return s.entries.Exists(infohash), nil
+	if _, err := s.entries.GetMetadata(infohash); err != nil {
+		if errors.Is(err, appendstore.ErrKeyNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // Get retrieves an entry by InfoHash
