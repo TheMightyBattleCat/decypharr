@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -636,8 +637,9 @@ func (c *Config) TorrentsFile() string {
 	return filepath.Join(GetMainPath(), "torrents.json")
 }
 
-// fileModeLog reports what tightenFileMode did. The logger package imports
-// this one, so it prints like the other messages from loading.
+// fileModeLog reports what loading did to the files (tightenFileMode,
+// removeTempCopies). The logger package imports this one, so it prints like
+// the other messages from loading.
 var fileModeLog = func(level, msg string) {
 	fmt.Printf("%s: %s\n", level, msg)
 }
@@ -660,10 +662,47 @@ func tightenFileMode(path string) {
 	fileModeLog("INFO", fmt.Sprintf("made %s owner-only (mode was %o, now 600)", path, info.Mode().Perm()))
 }
 
+// processStart is when this process started, near enough.
+var processStart = time.Now()
+
+// tempCopyMargin is how much older than processStart a temp copy must be to
+// be removed. The healthcheck loads the same folder while the server runs:
+// a save's temp file from just before it started may still be in use.
+const tempCopyMargin = time.Minute
+
+// removeTempCopies removes the temp files that a save killed mid-write left
+// in the config folder. Each can be a full copy of the settings or the login.
+func (c *Config) removeTempCopies() {
+	entries, err := os.ReadDir(GetMainPath())
+	if err != nil {
+		return
+	}
+	prefixes := []string{filepath.Base(c.JsonFile()) + ".tmp-", filepath.Base(c.AuthFile()) + ".tmp-"}
+	cutoff := processStart.Add(-tempCopyMargin)
+	removed := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.Type().IsRegular() || !slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(name, p) }) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.ModTime().Before(cutoff) {
+			continue
+		}
+		if os.Remove(filepath.Join(GetMainPath(), name)) == nil {
+			removed++
+		}
+	}
+	if removed > 0 {
+		fileModeLog("INFO", fmt.Sprintf("removed %d temp file(s) left by interrupted saves in %s", removed, GetMainPath()))
+	}
+}
+
 func (c *Config) loadConfig() error {
 	// Both hold secrets.
 	tightenFileMode(c.JsonFile())
 	tightenFileMode(c.AuthFile())
+	c.removeTempCopies()
 
 	// Load the config file
 	// Read the JSON config file directly
