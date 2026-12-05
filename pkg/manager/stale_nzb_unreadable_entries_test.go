@@ -119,7 +119,9 @@ func TestResetReturnsTheStorageReopenError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.Write(make([]byte, 64)); err != nil {
+	// A zero tail alone is dropped as an unfinished write; the byte after it
+	// makes the file damaged.
+	if _, err := f.Write(append(make([]byte, 64), 1)); err != nil {
 		t.Fatal(err)
 	}
 	_ = f.Close()
