@@ -170,3 +170,58 @@ func TestTryPasswords(t *testing.T) {
 		t.Fatalf("calls=%d err=%v", calls, err)
 	}
 }
+
+// The meta goes into the document's real head: markup quoted inside a
+// directive, processing instruction or comment is not a place for it.
+func TestWithPasswordMetaIgnoresQuotedMarkup(t *testing.T) {
+	const body = `<nzb><file><segments><segment>0</segment></segments></file></nzb>`
+	for _, test := range []struct{ name, doc string }{
+		{"directive holding <nzb>", `<!0<nzb>0>` + body},
+		{"processing instruction holding <nzb>", `<?A<nzb>?>` + body},
+		{"comment holding </head>", `<!-- </head> --><nzb><head><meta type="title">T</meta></head>` + body[len("<nzb>"):]},
+		{"processing instruction holding <head/>", `<?x <head/> ?><nzb><head/>` + body[len("<nzb>"):]},
+		{"latin-1 head", "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><nzb><head><meta type=\"title\">Am\xe9lie</meta></head>" + body[len("<nzb>"):]},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, out := MovePasswordIntoNZB("{{팴}}", []byte(test.doc))
+			_, _, _, passwords, err := parseNZBWithPasswords(strings.NewReader(string(out)))
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if !reflect.DeepEqual(passwords, []string{"팴"}) {
+				t.Fatalf("passwords = %q\n%s", passwords, out)
+			}
+			if again := WithPasswordMeta(out, "팴"); string(again) != string(out) {
+				t.Fatalf("a password already listed was added again:\n%s", again)
+			}
+		})
+	}
+}
+
+// Only the meta is added: every other byte of the document, past the first
+// 64 KiB too, is kept as it was.
+func TestWithPasswordMetaKeepsTheRestOfTheDocument(t *testing.T) {
+	var doc strings.Builder
+	doc.WriteString("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\r\n<!-- signed -->\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n <head>\n  <meta type=\"title\">Caf\xe9  </meta>\n")
+	for i := 0; doc.Len() < 80<<10; i++ {
+		fmt.Fprintf(&doc, "  <meta type=\"x%d\">%s</meta>\n", i, strings.Repeat("\xe9", 40))
+	}
+	doc.WriteString(" </head>\n" + passwordTestFiles + "\n")
+	in := doc.String()
+
+	out := string(WithPasswordMeta([]byte(in), "pw"))
+	const meta = `<meta type="password">pw</meta>`
+	if strings.Count(out, meta) != 1 {
+		t.Fatalf("meta added %d times", strings.Count(out, meta))
+	}
+	if strings.Replace(out, meta, "", 1) != in {
+		t.Fatal("bytes outside the inserted meta changed")
+	}
+	if !strings.Contains(out, "\n "+meta+"</head>") {
+		t.Fatal("meta is not last in the head")
+	}
+	_, _, _, passwords, err := parseNZBWithPasswords(strings.NewReader(out))
+	if err != nil || !reflect.DeepEqual(passwords, []string{"pw"}) {
+		t.Fatalf("passwords = %q, err = %v", passwords, err)
+	}
+}

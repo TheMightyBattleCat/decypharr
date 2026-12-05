@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -48,16 +49,11 @@ func MovePasswordIntoNZB(name string, content []byte, extra ...string) (string, 
 	return name, content
 }
 
-var (
-	headOpenPattern  = regexp.MustCompile(`<head\b[^>]*>`)
-	headEmptyPattern = regexp.MustCompile(`<head\b[^>]*/>`)
-	nzbOpenPattern   = regexp.MustCompile(`<nzb\b[^>]*>`)
-)
-
 // WithPasswordMeta returns content with password listed as a
 // <meta type="password"> in its <head>, adding the head when there is none.
-// Content that already lists the password, or that has no <nzb> element, is
-// returned unchanged.
+// Content that already lists the password, or whose root is not an <nzb>
+// element, is returned unchanged. Only the meta is added: every other byte
+// of the document stays as it was.
 func WithPasswordMeta(content []byte, password string) []byte {
 	password = strings.TrimSpace(password)
 	if password == "" || len(content) == 0 {
@@ -68,34 +64,109 @@ func WithPasswordMeta(content []byte, password string) []byte {
 			return content
 		}
 	}
+	at, drop, wrap, ok := passwordMetaPlace(content)
+	if !ok {
+		return content
+	}
 	meta := `<meta type="password">` + escapePassword(password) + `</meta>`
+	if wrap {
+		meta = "<head>" + meta + "</head>"
+	}
+	out := make([]byte, 0, len(content)+len(meta))
+	out = append(out, content[:at]...)
+	out = append(out, meta...)
+	return append(out, content[at+drop:]...)
+}
 
-	// Only the document's start is searched: a subject can quote "<head>".
-	limit := min(len(content), 64<<10)
-	if first := bytes.Index(content[:limit], []byte("<file")); first >= 0 {
-		limit = first
+// passwordMetaPlace finds where a password meta goes in an NZB: the offset
+// of the root's first <head>'s end tag (last in the head: the NZB's own
+// passwords are tried first); or, with wrap set, the offset of an empty
+// <head/> with its length in drop, or - when the root's first child is not
+// a head - the offset just after the root's start tag. It walks the
+// document's tokens, so markup quoted in a comment, directive or processing
+// instruction is never taken for the real thing, and it stops there: the
+// files are never read. ok is false when the root is not <nzb> or the
+// document breaks before the place is found.
+func passwordMetaPlace(content []byte) (at, drop int, wrap, ok bool) {
+	// The decoder's offsets must be offsets into content, so it reads the
+	// bytes without converting them: every byte outside ASCII is read as a
+	// letter, which in the ASCII-compatible encodings NZBs use leaves the
+	// markup where it is and keeps non-UTF-8 text from failing the read.
+	decoder := xml.NewDecoder(&asciiMaskReader{data: content})
+	decoder.CharsetReader = func(_ string, r io.Reader) (io.Reader, error) { return r, nil }
+	decoder.Strict = false
+	depth := 0
+	afterRoot := -1
+	inHead := false
+	for {
+		before := int(decoder.InputOffset())
+		tok, err := decoder.Token()
+		if err != nil {
+			return 0, 0, false, false
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			depth++
+			switch {
+			case depth == 1:
+				if t.Name.Local != "nzb" {
+					return 0, 0, false, false
+				}
+				afterRoot = int(decoder.InputOffset())
+				if bytes.HasSuffix(content[:afterRoot], []byte("/>")) {
+					return 0, 0, false, false // an empty <nzb/>: no files to open
+				}
+			case depth == 2 && t.Name.Local == "head":
+				end := int(decoder.InputOffset())
+				if bytes.HasSuffix(content[:end], []byte("/>")) {
+					return before, end - before, true, true
+				}
+				inHead = true
+			case depth == 2:
+				return afterRoot, 0, true, true
+			}
+		case xml.EndElement:
+			switch {
+			case inHead && depth == 2:
+				return before, 0, false, true
+			case depth == 1:
+				return afterRoot, 0, true, true
+			}
+			depth--
+		}
 	}
-	start := content[:limit]
-	splice := func(at int, insert string, drop int) []byte {
-		out := make([]byte, 0, len(content)+len(insert))
-		out = append(out, content[:at]...)
-		out = append(out, insert...)
-		return append(out, content[at+drop:]...)
+}
+
+// asciiMaskReader reads data with every byte outside ASCII replaced by 'x'.
+type asciiMaskReader struct {
+	data []byte
+	pos  int
+}
+
+func (r *asciiMaskReader) Read(p []byte) (int, error) {
+	if r.pos >= len(r.data) {
+		return 0, io.EOF
 	}
-	if loc := headEmptyPattern.FindIndex(start); loc != nil {
-		return splice(loc[0], "<head>"+meta+"</head>", loc[1]-loc[0])
+	n := copy(p, r.data[r.pos:])
+	for i := range p[:n] {
+		if p[i] >= utf8.RuneSelf {
+			p[i] = 'x'
+		}
 	}
-	// Last in the head: the NZB's own passwords are tried first.
-	if at := bytes.Index(start, []byte("</head>")); at >= 0 {
-		return splice(at, meta, 0)
+	r.pos += n
+	return n, nil
+}
+
+func (r *asciiMaskReader) ReadByte() (byte, error) {
+	if r.pos >= len(r.data) {
+		return 0, io.EOF
 	}
-	if loc := headOpenPattern.FindIndex(start); loc != nil {
-		return splice(loc[1], meta, 0)
+	b := r.data[r.pos]
+	r.pos++
+	if b >= utf8.RuneSelf {
+		b = 'x'
 	}
-	if loc := nzbOpenPattern.FindIndex(start); loc != nil {
-		return splice(loc[1], "<head>"+meta+"</head>", 0)
-	}
-	return content
+	return b, nil
 }
 
 // escapePassword returns password as XML character data holding ASCII only:
