@@ -51,16 +51,64 @@ func (p *clientPair) get(skipTLSVerify bool, build func(skipTLSVerify bool) *req
 	return p.clients[i]
 }
 
-var sharedClients clientPair
+var (
+	sharedClients clientPair // PUT and DELETE: idempotent, keep 5 retries
+	readClients   clientPair // GET: one retry
+	postClients   clientPair // POST: never retried
+)
+
+// Per-call deadlines for RequestCtx. A GET can be a whole-library list (a
+// large Radarr's movie list), so it gets longer than a single write. The
+// deadline covers every attempt and the body read; the transport's 30 s
+// wait for response headers still applies to each attempt. Variables so
+// tests can shorten them.
+var (
+	arrReadTimeout  = 3 * time.Minute
+	arrWriteTimeout = 60 * time.Second
+)
+
+func newArrClient(skip bool, retries int) *request.Client {
+	return request.New(
+		request.WithTimeout(0),
+		request.WithMaxRetries(retries),
+		request.WithSkipTLSVerify(skip),
+	)
+}
 
 func getSharedClient(skipTLSVerify bool) *request.Client {
 	return sharedClients.get(skipTLSVerify, func(skip bool) *request.Client {
-		return request.New(
-			request.WithTimeout(0),
-			request.WithMaxRetries(5),
-			request.WithSkipTLSVerify(skip),
-		)
+		return newArrClient(skip, 5)
 	})
+}
+
+// clientFor picks the client for a method: a GET is retried once, a POST
+// (an Arr command, not safe to send twice) never, PUT and DELETE as before.
+func clientFor(method string, skipTLSVerify bool) *request.Client {
+	switch method {
+	case http.MethodGet, http.MethodHead:
+		return readClients.get(skipTLSVerify, func(skip bool) *request.Client {
+			return newArrClient(skip, 1)
+		})
+	case http.MethodPost, http.MethodPatch:
+		return postClients.get(skipTLSVerify, func(skip bool) *request.Client {
+			return newArrClient(skip, 0)
+		})
+	default:
+		return getSharedClient(skipTLSVerify)
+	}
+}
+
+// cancelOnClose ends a call's deadline context when the caller closes the
+// body it was handed.
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnClose) Close() error {
+	err := c.ReadCloser.Close()
+	c.cancel()
+	return err
 }
 
 var importClients clientPair
@@ -192,8 +240,27 @@ func New(name, host, token string, skipRepair bool, downloadUncached *bool, sele
 // RequestCtx issues an HTTP request bound to ctx. Cancellation of ctx
 // cancels the in-flight HTTP call — this is what lets the repair pipeline
 // abort long Sonarr enumerations when a user presses Stop.
+//
+// The call is bounded by arrReadTimeout (GET) or arrWriteTimeout: an Arr
+// that accepts and never answers fails the call instead of holding it.
 func (a *Arr) RequestCtx(ctx context.Context, method, endpoint string, payload any, res any) (*http.Response, error) {
-	return a.requestWith(ctx, getSharedClient(a.TLSSkipVerify), method, endpoint, payload, res)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := arrWriteTimeout
+	if method == http.MethodGet || method == http.MethodHead {
+		timeout = arrReadTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	resp, err := a.requestWith(ctx, clientFor(method, a.TLSSkipVerify), method, endpoint, payload, res)
+	if err != nil || resp == nil || res != nil || resp.Body == nil {
+		// Failed, or the body was already decoded or drained.
+		cancel()
+		return resp, err
+	}
+	// The caller reads the body: the deadline ends when it closes it.
+	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+	return resp, nil
 }
 
 func (a *Arr) requestWith(ctx context.Context, client *request.Client, method, endpoint string, payload any, res any) (*http.Response, error) {
