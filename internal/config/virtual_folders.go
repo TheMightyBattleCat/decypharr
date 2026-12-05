@@ -203,14 +203,20 @@ func legacyTextOperator(value string) (string, string) {
 	return VirtualFolderOperatorMatchesRegex, "^" + quoted + "$"
 }
 
-func (c *Config) ValidateVirtualFolders() error {
+// VirtualFolderReservedNames lists the names no virtual folder may take: the
+// built-in folders and every configured debrid provider.
+func (c *Config) VirtualFolderReservedNames() []string {
 	reserved := append([]string(nil), virtualFolderReservedNames...)
 	for _, d := range c.Debrids {
 		if strings.TrimSpace(d.Name) != "" {
 			reserved = append(reserved, d.Name)
 		}
 	}
+	return reserved
+}
 
+func (c *Config) ValidateVirtualFolders() error {
+	reserved := c.VirtualFolderReservedNames()
 	seen := make(map[string]struct{}, len(c.VirtualFolders))
 	for i := range c.VirtualFolders {
 		folder := &c.VirtualFolders[i]
@@ -227,9 +233,9 @@ func (c *Config) ValidateVirtualFolders() error {
 	return nil
 }
 
-// ValidateVirtualFolder validates a single definition. reservedNames is used by
-// the config validator for built-in/provider collision checks and may be nil for
-// a standalone preview.
+// ValidateVirtualFolder validates a single definition. reservedNames are the
+// built-in and provider names it may not collide with; the config validator and
+// the preview both pass VirtualFolderReservedNames.
 func ValidateVirtualFolder(folder VirtualFolder, reservedNames []string) error {
 	NormalizeVirtualFolder(&folder)
 	name := strings.TrimSpace(folder.Name)

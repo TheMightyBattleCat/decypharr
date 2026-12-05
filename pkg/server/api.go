@@ -701,7 +701,7 @@ func (s *Server) handlePreviewVirtualFolder(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	config.NormalizeVirtualFolder(&req.Folder)
-	if err := config.ValidateVirtualFolder(req.Folder, nil); err != nil {
+	if err := config.ValidateVirtualFolder(req.Folder, config.Get().VirtualFolderReservedNames()); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
