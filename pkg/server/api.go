@@ -1486,6 +1486,9 @@ func (s *Server) handleFixBroken(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Repair service not available", http.StatusServiceUnavailable)
 		return
 	}
+	if s.preActionRefused(w, r, backup.ActionFixBroken) {
+		return
+	}
 	run, err := svc.FixBroken(s.manager.Context(), req.Names)
 	if err != nil {
 		status := http.StatusBadRequest
@@ -1538,6 +1541,9 @@ func (s *Server) handleFixDebridGone(w http.ResponseWriter, r *http.Request) {
 	opts := manager.DebridGoneFixOptions{Delete: q.Get("delete") == "1" || q.Get("delete") == "true"}
 	opts.Limit, _ = strconv.Atoi(q.Get("limit"))
 	opts.DeleteLimit, _ = strconv.Atoi(q.Get("delete_limit"))
+	if s.preActionRefused(w, r, backup.ActionFixDebridGone) {
+		return
+	}
 	res, err := svc.FixDebridGone(s.manager.Context(), opts)
 	if err != nil && res.Deleted > 0 {
 		// The deletes happened; report them with why the re-grab did not start.
@@ -1631,6 +1637,9 @@ func (s *Server) handleClearBroken(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Repair service not available", http.StatusServiceUnavailable)
 		return
 	}
+	if s.preActionRefused(w, r, backup.ActionClearBroken) {
+		return
+	}
 	run, err := svc.ClearBroken(s.manager.Context(), req.Names)
 	if err != nil {
 		status := http.StatusBadRequest
@@ -1653,6 +1662,9 @@ func (s *Server) handleClearSuperseded(w http.ResponseWriter, r *http.Request) {
 	svc := s.manager.Repair()
 	if svc == nil {
 		http.Error(w, "Repair service not available", http.StatusServiceUnavailable)
+		return
+	}
+	if s.preActionRefused(w, r, backup.ActionClearSuperseded) {
 		return
 	}
 	result, err := svc.ClearSuperseded(s.manager.Context())
