@@ -23,6 +23,9 @@ type Account struct {
 
 	// Account reactivation tracking
 	DisableCount atomic.Int32 `json:"disable_count"`
+	// restUntil is when a traffic-limited account may be asked again, in
+	// Unix nanoseconds; zero when it is not resting
+	restUntil atomic.Int64
 }
 
 func (a *Account) Equals(other *Account) bool {
@@ -114,7 +117,12 @@ func (a *Account) MarkDisabled() {
 	a.DisableCount.Add(1)
 }
 
+func (a *Account) resting(now time.Time) bool {
+	return now.UnixNano() < a.restUntil.Load()
+}
+
 func (a *Account) Reset() {
+	a.restUntil.Store(0)
 	a.DisableCount.Store(0)
 	a.Disabled.Store(false)
 }

@@ -818,6 +818,10 @@ func (r *RealDebrid) CheckFile(ctx context.Context, infohash, link string) error
 	return nil
 }
 
+// errRateLimited reads as traffic exceeded to callers but does not set the
+// download key aside.
+var errRateLimited = fmt.Errorf("%w: %w", account.ErrRateLimited, customerror.TrafficExceededError)
+
 func (r *RealDebrid) fetchDownloadLink(ctx context.Context, account *account.Account, id string, file *types.File) (types.DownloadLink, error) {
 	emptyLink := types.DownloadLink{}
 	link := file.Link
@@ -837,8 +841,10 @@ func (r *RealDebrid) fetchDownloadLink(ctx context.Context, account *account.Acc
 		switch errResp.ErrorCode {
 		case 19, 24, 35:
 			return emptyLink, customerror.HosterUnavailableError
-		case 23, 34, 36:
+		case 23, 36:
 			return emptyLink, customerror.TrafficExceededError
+		case 34: // too many requests, not a used-up allowance
+			return emptyLink, errRateLimited
 		default:
 			return emptyLink, fmt.Errorf("realdebrid API error: Status: %d || Code: %d", resp.StatusCode, errResp.ErrorCode)
 		}

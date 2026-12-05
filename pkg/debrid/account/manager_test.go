@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
+	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/pkg/debrid/types"
 )
 
@@ -24,6 +27,7 @@ func newTestManager(logOutput *bytes.Buffer) (*Manager, *Account) {
 		debrid:   acc.Debrid,
 		accounts: accounts,
 		logger:   zerolog.New(logOutput),
+		now:      time.Now,
 	}
 	m.current.Store(acc)
 	return m, acc
@@ -115,5 +119,86 @@ func TestDownloadLinkPropagatesFailuresAndCancellation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTrafficLimitedAccountIsSetAsideUntilReset(t *testing.T) {
+	var logs bytes.Buffer
+	m, first := newTestManager(&logs)
+	second := &Account{Token: "second", Index: 1, Debrid: first.Debrid, links: xsync.NewMap[string, types.DownloadLink]()}
+	m.accounts.Store(second.Token, second)
+	clock := time.Date(2026, 3, 4, 15, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return clock }
+
+	calls := map[string]int{}
+	exhausted := true
+	ask := func(file string) {
+		t.Helper()
+		_, err := m.GetDownloadLink(t.Context(), "id", &types.File{Link: file}, func(_ context.Context, acc *Account, _ string, f *types.File) (types.DownloadLink, error) {
+			calls[acc.Token]++
+			if acc == first && exhausted {
+				return types.DownloadLink{}, customerror.TrafficExceededError
+			}
+			return types.DownloadLink{Token: acc.Token, Link: f.Link, DownloadLink: "http://dl/" + f.Link, ExpiresAt: time.Now().Add(time.Hour)}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := func(when string, a, b int) {
+		t.Helper()
+		if calls[first.Token] != a || calls[second.Token] != b {
+			t.Fatalf("%s: calls first=%d second=%d, want %d and %d", when, calls[first.Token], calls[second.Token], a, b)
+		}
+	}
+
+	ask("one")
+	ask("two")
+	ask("three")
+	want("while limited", 1, 3)
+
+	m.Sync(func(*Account) error { return nil })
+	ask("four")
+	want("after a sync", 1, 4)
+
+	clock = time.Date(2026, 3, 4, 23, 59, 59, 0, time.UTC)
+	ask("five")
+	want("before the reset", 1, 5)
+
+	clock = time.Date(2026, 3, 5, 0, 0, 0, 0, time.UTC)
+	exhausted = false
+	ask("six")
+	want("after the reset", 2, 5)
+}
+
+func TestRateLimitedAccountIsNotSetAside(t *testing.T) {
+	var logs bytes.Buffer
+	m, acc := newTestManager(&logs)
+	_, err := m.GetDownloadLink(t.Context(), "id", &types.File{Link: "file"}, func(context.Context, *Account, string, *types.File) (types.DownloadLink, error) {
+		return types.DownloadLink{}, fmt.Errorf("%w: %w", ErrRateLimited, customerror.TrafficExceededError)
+	})
+	if !errors.Is(err, customerror.TrafficExceededError) {
+		t.Fatalf("error = %v, want traffic exceeded", err)
+	}
+	if acc.Disabled.Load() {
+		t.Fatal("a rate limit set the account aside")
+	}
+}
+
+func TestSoleTrafficLimitedAccountIsStillAsked(t *testing.T) {
+	var logs bytes.Buffer
+	m, _ := newTestManager(&logs)
+	calls := 0
+	for range 2 {
+		_, err := m.GetDownloadLink(t.Context(), "id", &types.File{Link: "file"}, func(context.Context, *Account, string, *types.File) (types.DownloadLink, error) {
+			calls++
+			return types.DownloadLink{}, customerror.TrafficExceededError
+		})
+		if !errors.Is(err, customerror.TrafficExceededError) {
+			t.Fatalf("error = %v, want traffic exceeded", err)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("calls = %d, want 2: with no other key the limited one is asked", calls)
 	}
 }
