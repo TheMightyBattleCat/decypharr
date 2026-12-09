@@ -539,6 +539,9 @@ type Config struct {
 	// LogColor is "auto" (empty), "always" or "never": ANSI colour on console
 	// lines. auto honours NO_COLOR and colours a terminal or journald.
 	LogColor string   `json:"log_color,omitempty"`
+	// MemoryLimit is the Go heap's soft limit in bytes (debug.SetMemoryLimit).
+	// 0 = automatic (see GoMemoryLimit). Ignored when GOMEMLIMIT is set.
+	MemoryLimit int64 `json:"memory_limit,omitempty"`
 	Debrids  []Debrid `json:"debrids,omitzero"`
 
 	Arrs        []Arr       `json:"arrs,omitzero"`

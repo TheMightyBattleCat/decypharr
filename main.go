@@ -81,7 +81,12 @@ func main() {
 	}
 
 	config.SetConfigPath(configPath)
-	config.Get()
+	cfg := config.Get()
+	if limit, ok := cfg.GoMemoryLimit(); ok {
+		debug.SetMemoryLimit(limit)
+		l := logger.Default()
+		l.Info().Msgf("Go heap soft limit set to %d MiB", limit>>20)
+	}
 
 	// Buffer pools are owned by their subsystems: the DFS cache (vfs.NewCache)
 	// and the usenet reader each create a buffer.Pool with their own configured
