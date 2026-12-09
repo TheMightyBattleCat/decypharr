@@ -1,0 +1,185 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/rs/zerolog"
+	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/pkg/backup"
+	"github.com/sirrobot01/decypharr/pkg/backup/backuptest"
+	"github.com/sirrobot01/decypharr/pkg/manager"
+	"github.com/sirrobot01/decypharr/pkg/storage"
+)
+
+// queueDeleteFixture is a manager with three queue rows, each with its
+// download folder on disk and a stored entry of the same hash.
+type queueDeleteFixture struct {
+	mgr    *manager.Manager
+	backup *backuptest.Service
+	server *Server
+	root   string
+}
+
+var queueDeleteRows = []struct{ hash, category, name string }{
+	{"aaaa000000000000000000000000000000000001", "sonarr", "Show.A.S01E01"},
+	{"bbbb000000000000000000000000000000000002", "sonarr", "Show.B.S01E01"},
+	{"cccc000000000000000000000000000000000003", "radarr", "Movie.C.2020"},
+}
+
+func newQueueDeleteFixture(t *testing.T, refused bool) *queueDeleteFixture {
+	t.Helper()
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	root := t.TempDir()
+	config.Get().DownloadFolder = root
+	mgr := newTestManager(t)
+	fake := backuptest.NewService()
+	if refused {
+		fake.PreActionFn = func(context.Context, string) (string, error) {
+			return "", fmt.Errorf("%w: disk full", backup.ErrPreActionRefused)
+		}
+	}
+	mgr.SetBackup(fake)
+	for _, row := range queueDeleteRows {
+		save := filepath.Join(root, row.category)
+		dir := filepath.Join(save, row.name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, row.name+".mkv"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.Queue().Add(&storage.Entry{
+			InfoHash: row.hash, Name: row.name, Category: row.category, SavePath: save,
+			Protocol: config.ProtocolTorrent, AddedOn: time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.Storage().AddOrUpdate(&storage.Entry{
+			InfoHash: row.hash, Name: row.name, Category: row.category, Protocol: config.ProtocolTorrent,
+			CreatedAt: time.Now(), Files: map[string]*storage.File{},
+			Providers: map[string]*storage.ProviderEntry{},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return &queueDeleteFixture{mgr: mgr, backup: fake, server: &Server{logger: zerolog.Nop(), manager: mgr}, root: root}
+}
+
+// state reports, for each fixture row in order, whether its queue row, its
+// download folder and its stored entry are still there, as "q f e" with a
+// dash for each that is gone.
+func (f *queueDeleteFixture) state(t *testing.T) []string {
+	t.Helper()
+	var out []string
+	for _, row := range queueDeleteRows {
+		s := []byte("q f e")
+		if _, err := f.mgr.Queue().GetTorrent(row.hash); err != nil {
+			s[0] = '-'
+		}
+		if _, err := os.Stat(filepath.Join(f.root, row.category, row.name)); err != nil {
+			s[2] = '-'
+		}
+		if ok, err := f.mgr.EntryExists(row.hash); err != nil || !ok {
+			s[4] = '-'
+		}
+		out = append(out, string(s))
+	}
+	return out
+}
+
+// Deleting one queue row from the Arr (DELETE /api/torrents/{category}/{hash})
+// removes that row and its download folder, and its stored entry only with
+// removeFromDebrid; the other rows, folders and entries stay. A refused
+// safety snapshot answers 409 and removes nothing; no hash is a 400.
+func TestDeleteQueueRow(t *testing.T) {
+	a := queueDeleteRows[0].hash
+	for name, tc := range map[string]struct {
+		hash, query string
+		refused     bool
+		code        int
+		actions     []string
+		want        []string
+	}{
+		"row only":              {hash: a, code: http.StatusOK, actions: []string{backup.ActionDeleteEntry}, want: []string{"- - e", "q f e", "q f e"}},
+		"upper-case hash":       {hash: strings.ToUpper(a), code: http.StatusOK, actions: []string{backup.ActionDeleteEntry}, want: []string{"- - e", "q f e", "q f e"}},
+		"with removeFromDebrid": {hash: a, query: "?removeFromDebrid=true", code: http.StatusOK, actions: []string{backup.ActionDeleteEntry}, want: []string{"- - -", "q f e", "q f e"}},
+		"refused":               {hash: a, query: "?removeFromDebrid=true", refused: true, code: http.StatusConflict, actions: []string{backup.ActionDeleteEntry}, want: []string{"q f e", "q f e", "q f e"}},
+		"no hash":               {hash: "", query: "?removeFromDebrid=true", code: http.StatusBadRequest, want: []string{"q f e", "q f e", "q f e"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newQueueDeleteFixture(t, tc.refused)
+			rctx := chi.NewRouteContext()
+			rctx.URLParams.Add("category", "sonarr")
+			rctx.URLParams.Add("hash", tc.hash)
+			req := httptest.NewRequest(http.MethodDelete, "/api/torrents/sonarr/"+tc.hash+tc.query, nil)
+			req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+			rec := httptest.NewRecorder()
+			f.server.handleDeleteTorrent(rec, req)
+
+			if rec.Code != tc.code {
+				t.Errorf("status %d (%s), want %d", rec.Code, rec.Body, tc.code)
+			}
+			if tc.refused && !strings.Contains(rec.Body.String(), "safety snapshot") {
+				t.Errorf("refused body %q does not name the safety snapshot", rec.Body)
+			}
+			if got := f.backup.PreActions(); !slices.Equal(got, tc.actions) {
+				t.Errorf("pre-actions = %v, want %v", got, tc.actions)
+			}
+			if got := f.state(t); !slices.Equal(got, tc.want) {
+				t.Errorf("rows after the delete = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// The bulk delete (DELETE /api/torrents?hashes=…) removes the listed rows
+// in any category and their folders, and their stored entries only with
+// removeFromDebrid; an unlisted row stays whole. A refused safety snapshot
+// answers 409 and removes nothing; no hashes is a 400.
+func TestDeleteQueueRows(t *testing.T) {
+	a, c := queueDeleteRows[0].hash, queueDeleteRows[2].hash
+	for name, tc := range map[string]struct {
+		query   string
+		refused bool
+		code    int
+		actions []string
+		want    []string
+	}{
+		"rows only":             {query: "?hashes=" + a + "," + strings.ToUpper(c), code: http.StatusOK, actions: []string{backup.ActionDeleteEntries}, want: []string{"- - e", "q f e", "- - e"}},
+		"with removeFromDebrid": {query: "?removeFromDebrid=true&hashes=" + a + "," + c, code: http.StatusOK, actions: []string{backup.ActionDeleteEntries}, want: []string{"- - -", "q f e", "- - -"}},
+		"unknown hash":          {query: "?hashes=dddd000000000000000000000000000000000004", code: http.StatusOK, actions: []string{backup.ActionDeleteEntries}, want: []string{"q f e", "q f e", "q f e"}},
+		"refused":               {query: "?removeFromDebrid=true&hashes=" + a + "," + c, refused: true, code: http.StatusConflict, actions: []string{backup.ActionDeleteEntries}, want: []string{"q f e", "q f e", "q f e"}},
+		"no hashes":             {query: "?removeFromDebrid=true", code: http.StatusBadRequest, want: []string{"q f e", "q f e", "q f e"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newQueueDeleteFixture(t, tc.refused)
+			rec := httptest.NewRecorder()
+			f.server.handleDeleteTorrents(rec, httptest.NewRequest(http.MethodDelete, "/api/torrents"+tc.query, nil))
+
+			if rec.Code != tc.code {
+				t.Errorf("status %d (%s), want %d", rec.Code, rec.Body, tc.code)
+			}
+			if tc.refused && !strings.Contains(rec.Body.String(), "safety snapshot") {
+				t.Errorf("refused body %q does not name the safety snapshot", rec.Body)
+			}
+			if got := f.backup.PreActions(); !slices.Equal(got, tc.actions) {
+				t.Errorf("pre-actions = %v, want %v", got, tc.actions)
+			}
+			if got := f.state(t); !slices.Equal(got, tc.want) {
+				t.Errorf("rows after the delete = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
