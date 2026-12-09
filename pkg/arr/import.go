@@ -8,6 +8,8 @@ import (
 	"net/http"
 	gourl "net/url"
 	"time"
+
+	"github.com/sirrobot01/decypharr/internal/request"
 )
 
 type ImportResponseSchema struct {
@@ -142,7 +144,7 @@ func (a *Arr) Import(downloadID string) (io.ReadCloser, error) {
 	var data []ImportResponseSchema
 	ctx, cancel := context.WithTimeout(context.Background(), manualImportScanTimeout)
 	defer cancel()
-	_, err := a.requestWith(ctx, getImportClient(a.TLSSkipVerify), http.MethodGet, url, nil, &data)
+	err := a.requestOK(ctx, getImportClient(a.TLSSkipVerify), http.MethodGet, url, nil, &data)
 	if err != nil {
 		return nil, fmt.Errorf("failed to import: %w", err)
 	}
@@ -181,15 +183,19 @@ func (a *Arr) Import(downloadID string) (io.ReadCloser, error) {
 		files = append(files, file)
 	}
 
-	request := ManualImportRequestSchema{
+	command := ManualImportRequestSchema{
 		Name:       "ManualImport",
 		Files:      files,
 		ImportMode: "copy",
 	}
 
 	url = "api/v3/command"
-	resp, err := a.Request(http.MethodPost, url, request, nil)
+	resp, err := a.Request(http.MethodPost, url, command, nil)
 	if err != nil {
+		return nil, fmt.Errorf("failed to import: %w", err)
+	}
+	if err := statusErrorFrom(resp); err != nil {
+		request.DrainAndClose(resp.Body)
 		return nil, fmt.Errorf("failed to import: %w", err)
 	}
 	return resp.Body, nil

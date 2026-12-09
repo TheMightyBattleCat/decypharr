@@ -314,6 +314,75 @@ func (a *Arr) requestWith(ctx context.Context, client *request.Client, method, e
 	return resp, nil
 }
 
+// StatusError is an Arr answer outside 2xx, for callers that must not read
+// a refusal as an empty result or a done action.
+type StatusError struct {
+	Code   int
+	Status string
+	Body   string // the start of the answer, at most statusErrorBodyLimit bytes
+}
+
+const statusErrorBodyLimit = 512
+
+func (e *StatusError) Error() string {
+	status := e.Status
+	if status == "" {
+		status = fmt.Sprintf("%d", e.Code)
+	}
+	if e.Body == "" {
+		return "arr answered " + status
+	}
+	return fmt.Sprintf("arr answered %s: %s", status, e.Body)
+}
+
+// statusErrorFrom returns a *StatusError for a non-2xx answer, or nil. It
+// reads only the start of the body and leaves closing it to the caller.
+func statusErrorFrom(resp *http.Response) error {
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
+	}
+	e := &StatusError{Code: resp.StatusCode, Status: resp.Status}
+	if resp.Body != nil {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, statusErrorBodyLimit))
+		e.Body = strings.TrimSpace(string(b))
+	}
+	return e
+}
+
+// requestOK is requestWith for callers that need the status: a non-2xx
+// answer is a *StatusError, a 2xx is decoded into res when res is not nil,
+// and the body is always closed.
+func (a *Arr) requestOK(ctx context.Context, client *request.Client, method, endpoint string, payload any, res any) error {
+	resp, err := a.requestWith(ctx, client, method, endpoint, payload, nil)
+	if err != nil {
+		return err
+	}
+	defer request.DrainAndClose(resp.Body)
+	if err := statusErrorFrom(resp); err != nil {
+		return err
+	}
+	if res != nil {
+		if err := request.DecodeJSON(resp, res); err != nil && !errors.Is(err, io.EOF) {
+			return fmt.Errorf("failed to decode response: %w", err)
+		}
+	}
+	return nil
+}
+
+// requestCtxOK is requestOK with RequestCtx's client and deadline.
+func (a *Arr) requestCtxOK(ctx context.Context, method, endpoint string, payload any, res any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := arrWriteTimeout
+	if method == http.MethodGet || method == http.MethodHead {
+		timeout = arrReadTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return a.requestOK(ctx, clientFor(method, a.TLSSkipVerify), method, endpoint, payload, res)
+}
+
 // Request is the no-context shim for legacy callers. Prefer RequestCtx for
 // any code path that should be cancellable (repair, etc.).
 func (a *Arr) Request(method, endpoint string, payload any, res any) (*http.Response, error) {

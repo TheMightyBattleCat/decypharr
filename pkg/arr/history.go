@@ -1,6 +1,7 @@
 package arr
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	gourl "net/url"
@@ -377,11 +378,7 @@ func (a *Arr) removeQueueItems(items map[int]bool, blocklist, skipRedownload boo
 	query.Add("changeCategory", "false")
 	url := "api/v3/queue/bulk" + "?" + query.Encode()
 
-	_, err := a.Request(http.MethodDelete, url, payload, nil)
-	if err != nil {
-		return err
-	}
-	return nil
+	return a.requestCtxOK(context.Background(), http.MethodDelete, url, payload, nil)
 }
 
 // manualImportCooldown is how long a download waits before decypharr asks

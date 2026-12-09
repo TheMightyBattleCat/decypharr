@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/sirrobot01/decypharr/internal/request"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -328,7 +329,7 @@ func (a *Arr) NextEpisode(ctx context.Context, seriesId, seasonNumber, episodeNu
 		return NextEpisodeInfo{}, false, fmt.Errorf("NextEpisode is only supported for Sonarr")
 	}
 	var episodes []episode
-	if _, err := a.RequestCtx(ctx, http.MethodGet, fmt.Sprintf("api/v3/episode?seriesId=%d", seriesId), nil, &episodes); err != nil {
+	if err := a.requestCtxOK(ctx, http.MethodGet, fmt.Sprintf("api/v3/episode?seriesId=%d", seriesId), nil, &episodes); err != nil {
 		return NextEpisodeInfo{}, false, err
 	}
 	for _, e := range episodes {
@@ -471,7 +472,7 @@ func (a *Arr) batchDeleteFiles(ctx context.Context, files []ContentFile) error {
 		payload = struct {
 			EpisodeFileIds []int `json:"episodeFileIds"`
 		}{EpisodeFileIds: ids}
-		if _, err := a.RequestCtx(ctx, http.MethodDelete, "api/v3/episodefile/bulk", payload, nil); err != nil {
+		if err := a.requestCtxOK(ctx, http.MethodDelete, "api/v3/episodefile/bulk", payload, nil); err != nil {
 			// The bulk endpoint fails the WHOLE batch if any single id no longer
 			// exists (Sonarr's strict row-count check 500s). A stale id is
 			// common after a prior repair cycle replaced the file. Fall back to
@@ -483,7 +484,7 @@ func (a *Arr) batchDeleteFiles(ctx context.Context, files []ContentFile) error {
 		payload = struct {
 			MovieFileIds []int `json:"movieFileIds"`
 		}{MovieFileIds: ids}
-		if _, err := a.RequestCtx(ctx, http.MethodDelete, "api/v3/moviefile/bulk", payload, nil); err != nil {
+		if err := a.requestCtxOK(ctx, http.MethodDelete, "api/v3/moviefile/bulk", payload, nil); err != nil {
 			return a.deleteFilesIndividually(ctx, "api/v3/moviefile", ids)
 		}
 	default:
@@ -505,6 +506,9 @@ func (a *Arr) deleteFilesIndividually(ctx context.Context, basePath string, ids 
 			return ctx.Err()
 		}
 		resp, err := a.RequestCtx(ctx, http.MethodDelete, fmt.Sprintf("%s/%d", basePath, id), nil, nil)
+		if resp != nil {
+			request.DrainAndClose(resp.Body)
+		}
 		if err != nil {
 			// Transport/retry give-up. If the resource is already gone that's
 			// success; otherwise remember the first real error but keep going so
