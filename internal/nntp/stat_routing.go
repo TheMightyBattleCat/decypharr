@@ -147,6 +147,7 @@ func (c *Client) notePenalty(provider config.UsenetProvider, cause string, err e
 		stage = "checkout"
 	}
 	if pp, ok := c.pools[provider.Host]; ok {
+		pp.health.statPenalties.add(nanotimeNow())
 		switch cause {
 		case statCauseCheckout:
 			pp.stat.errCheckout.Add(1)

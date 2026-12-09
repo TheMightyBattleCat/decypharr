@@ -45,6 +45,9 @@ type ProviderPool struct {
 	// article (NewForeignArticleError). Observability only: the refusal is a
 	// 430 like any other, and nothing routes by this count.
 	foreignBodies atomic.Int64
+	// health counts refusals, cooldowns and penalties since start and in
+	// the last hour, for the Stats page (health.go).
+	health providerHealth
 
 	// Dial cooldown: consecutive createConnection failures open a backoff
 	// window in which checkouts go to another provider instead of paying a
@@ -145,7 +148,16 @@ func (pp *ProviderPool) inDialCooldown() bool {
 	return until != 0 && nanotimeNow() < until
 }
 
+// cooldownLeft is the time left in pp's dial cooldown, 0 when none.
+func (pp *ProviderPool) cooldownLeft() time.Duration {
+	if left := pp.dialCooldownUntil.Load() - nanotimeNow(); left > 0 {
+		return time.Duration(left)
+	}
+	return 0
+}
+
 func (pp *ProviderPool) noteDialFailure() {
+	pp.health.cooldowns.add(nanotimeNow())
 	streak := pp.dialFailStreak.Add(1)
 	backoff := min(time.Second<<min(streak-1, 4), maxDialCooldown)
 	pp.dialCooldownUntil.Store(nanotimeNow() + int64(backoff))
@@ -754,6 +766,7 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 				if errors.Is(execErr, errForeignArticle) {
 					if pp := c.pools[currentProvider.Host]; pp != nil {
 						pp.foreignBodies.Add(1)
+						pp.health.foreignBodies.add(nanotimeNow())
 					}
 				}
 				noteOutcome(currentProvider, execErr)
@@ -1037,6 +1050,7 @@ func (c *Client) noteRefusal(provider config.UsenetProvider, err error) {
 		return
 	}
 	c.flushIdle(pp)
+	pp.health.sessionRefused.add(nanotimeNow())
 	pp.noteDialFailure()
 }
 
@@ -1494,6 +1508,7 @@ func (c *Client) getOrCreateFromPool(ctx context.Context, pp *ProviderPool, prov
 	if err != nil {
 		if ctx.Err() == nil {
 			pp.noteDialFailure()
+			pp.health.noteLoginRefusal(err, nanotimeNow())
 			c.noteConnLimitRefusal(pp, provider, err)
 		}
 		return nil, err
@@ -1828,6 +1843,15 @@ func (c *Client) Stats() map[string]any {
 			// The same, decided by the probe before the check's chunks
 			// started (statProbe).
 			"stat_probe_demotions": pp.stat.probeDemotions.Load(),
+			// Refused logins by kind, refused sessions, dial cooldowns,
+			// foreign bodies, STAT penalties and body deferrals, each
+			// since start and in the last hour (health.go).
+			"health": pp.health.snapshot(nanotimeNow()),
+			// Seconds left in the dial cooldown (0 = none), and the open
+			// count dialing is held at after a connection-limit refusal
+			// (0 = no cap).
+			"dial_cooldown_s": pp.cooldownLeft().Seconds(),
+			"conn_limit_cap":  pp.connLimit.Load(),
 		}
 
 		// Add speed test result if available

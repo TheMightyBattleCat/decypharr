@@ -267,6 +267,9 @@ func (c *Client) bodyVerdict(pp *ProviderPool, fastest int64, now time.Time) boo
 	}
 	if slow != wasSlow && b.slow.CompareAndSwap(wasSlow, slow) {
 		b.changedAt.Store(now.UnixNano())
+		if slow {
+			pp.health.bodyDeferrals.add(nanotimeNow())
+		}
 		msg := "Body routing: provider is fast enough again, back at its priority position"
 		if slow {
 			msg = "Body routing: provider is too slow, trying the other primaries first"
