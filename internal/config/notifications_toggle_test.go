@@ -75,3 +75,21 @@ func TestNotificationsEnabledWhenKeyMissing(t *testing.T) {
 		})
 	}
 }
+
+// repair_pending is no longer offered on the settings page, but a config that
+// saved it still loads and keeps the other events.
+func TestSavedRepairPendingEventStillLoads(t *testing.T) {
+	t.Setenv("DECYPHARR_SECRET_KEY", "")
+	Reset()
+	t.Cleanup(Reset)
+	dir := t.TempDir()
+	SetConfigPath(dir)
+	file := `{"notifications":{"enabled":true,"webhook_url":"http://127.0.0.1:9/hook","events":["download_failed","repair_pending"]}}`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(file), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := loadNotificationsConfig(t, dir)
+	if !c.Notifications.Enabled || !c.Notifications.IsEventEnabled(EventDownloadFailed) {
+		t.Errorf("config did not load with its events: %+v", c.Notifications)
+	}
+}

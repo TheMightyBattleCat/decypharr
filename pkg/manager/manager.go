@@ -53,7 +53,6 @@ type Manager struct {
 	streamClient *http.Client
 
 	// Migration jobs tracking
-	migrationJobs   *xsync.Map[string, *storage.SwitcherJob]
 	refreshInterval time.Duration
 
 	config *config.Config
@@ -236,7 +235,6 @@ func New() (*Manager, error) {
 		storage:                strg,
 		clients:                xsync.NewMap[string, debrid.Client](),
 		logger:                 _logger,
-		migrationJobs:          xsync.NewMap[string, *storage.SwitcherJob](),
 		config:                 cfg,
 		arr:                    arr.NewStorage(),
 		queue:                  newQueue(strg, cfg.RemoveStalledAfter),
@@ -755,37 +753,6 @@ func (m *Manager) Reset() error {
 	return nil
 }
 
-func (m *Manager) GetStats() (map[string]any, error) {
-	count, err := m.storage.Count()
-	if err != nil {
-		return nil, err
-	}
-
-	diskSize := m.storage.DiskSize()
-	activeJobs := 0
-	completedJobs := 0
-	failedJobs := 0
-	m.migrationJobs.Range(func(_ string, job *storage.SwitcherJob) bool {
-		switch job.Status {
-		case storage.SwitcherStatusPending, storage.SwitcherStatusInProgress:
-			activeJobs++
-		case storage.SwitcherStatusCompleted:
-			completedJobs++
-		case storage.SwitcherStatusFailed, storage.SwitcherStatusCancelled:
-			failedJobs++
-		}
-		return true
-	})
-
-	return map[string]any{
-		"total_torrents": count,
-		"storage_stats":  map[string]any{"total_size": diskSize},
-		"active_jobs":    activeJobs,
-		"completed_jobs": completedJobs,
-		"failed_jobs":    failedJobs,
-	}, nil
-}
-
 func (m *Manager) IsReady() chan struct{} {
 	return m.ready
 }
@@ -995,14 +962,6 @@ func (m *Manager) DeleteTorrents(infohashes []string, removeFromDebrid bool) err
 		}
 	}
 	return nil
-}
-
-func (m *Manager) GetMigrationJob(jobID string) (*storage.SwitcherJob, error) {
-	job, exists := m.migrationJobs.Load(jobID)
-	if !exists {
-		return nil, fmt.Errorf("migration job not found: %s", jobID)
-	}
-	return job, nil
 }
 
 // SubmitJob submits an import to the unified active-download queue.
