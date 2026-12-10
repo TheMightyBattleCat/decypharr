@@ -430,6 +430,15 @@ func (sf *SegmentFetcher) Fetch(ctx context.Context, segIdx int) error {
 	if sf.padsThisReadOnly(ctx, err) {
 		return err
 	}
+	if paddingDisabled(ctx) && err != nil && nntp.IsPartialNotFound(err) {
+		// A verification read that got no answer from some provider. The
+		// checker sees only a failed read (noAnswerReadError below), so
+		// tell it why: the import gate then admits the file at once
+		// instead of waiting a minute for a provider that may stay down.
+		// Here, not in fetch, so a read that shared another read's fetch
+		// or met a slot left Failed trips it too.
+		DeadSignalFromContext(ctx).TripPartial()
+	}
 	return noAnswerReadError(segIdx, err)
 }
 

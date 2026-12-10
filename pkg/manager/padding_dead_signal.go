@@ -38,7 +38,8 @@ func ContextWithDeadSignal(ctx context.Context, sig *DeadSegmentSignal) context.
 // pass a file whose dead segment it had read. So the reads get a per-file hub
 // signal that trips every probe registered for the file; a probe that
 // registers after the hub tripped starts tripped, since the dead segment is a
-// fact about the file.
+// fact about the file. A partial answer (TripPartial: some provider gave no
+// answer) is not, so a later probe does not start with it.
 var (
 	deadSignalMu       sync.Mutex
 	deadSignalRegistry = map[string]*deadSignalShare{}
@@ -70,6 +71,15 @@ func registerDeadSignal(infoHash, fileName string, sig *DeadSegmentSignal) {
 			defer deadSignalMu.Unlock()
 			for m := range share.members {
 				m.Trip()
+			}
+		})
+		// A partial answer goes to the probes registered when it happens,
+		// every time it happens.
+		share.hub.ForwardPartial(func() {
+			deadSignalMu.Lock()
+			defer deadSignalMu.Unlock()
+			for m := range share.members {
+				m.TripPartial()
 			}
 		})
 		deadSignalRegistry[key] = share

@@ -563,6 +563,8 @@ func (d *Downloader) verifyImportFile(ctx context.Context, checker *ffprobeCheck
 			return true, false, ""
 		}
 
+		// Each pass says why it ended unverified, not the one before.
+		*cause = unverifiedCause{}
 		sig := NewDeadSegmentSignal()
 		registerDeadSignal(infoHash, fileName, sig)
 		// Coverage is not used here: the import gate never stamps
@@ -596,16 +598,38 @@ func (d *Downloader) verifyImportFile(ctx context.Context, checker *ffprobeCheck
 		if cause.refused {
 			return true, false, ""
 		}
+		// A news server gave no answer for part of the file (down, busy,
+		// over its quota): the next minute is unlikely to change that.
+		if sig.PartialSeen() {
+			d.logger.Debug().Str("entry", entry.Name).Str("file", fileName).
+				Msg("Import: ffprobe verification read got no answer from a news server for part of the file; admitting unverified now")
+			return true, false, ""
+		}
 
 		backoff := ffprobeImportRetryBackoffs[min(attempt, len(ffprobeImportRetryBackoffs)-1)]
 		d.logger.Debug().Str("entry", entry.Name).Str("file", fileName).
-			Int("attempt", attempt+1).Dur("backoff", backoff).
-			Msg("Import: ffprobe verification inconclusive (cold-read timeout); retrying before admitting")
+			Int("attempt", attempt+1).Dur("backoff", backoff).Str("cause", cause.get()).
+			Msg("Import: ffprobe verification inconclusive (" + importInconclusiveLabel(cause.get()) + "); retrying before admitting")
 		select {
 		case <-ctx.Done():
 			return true, false, ""
 		case <-time.After(backoff):
 		}
+	}
+}
+
+// importInconclusiveLabel names, for the import gate's retry message, why a
+// pass ended without a verdict. A read that failed twice is noted as
+// unverifiedInconclusive (checkConfirmed); the binary that cannot run and
+// the refused probe, noted the same way, never reach the retry.
+func importInconclusiveLabel(reason string) string {
+	switch reason {
+	case unverifiedTimeout:
+		return "cold-read timeout"
+	case unverifiedInconclusive:
+		return "read failed"
+	default:
+		return reason
 	}
 }
 

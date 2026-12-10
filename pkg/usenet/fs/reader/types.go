@@ -473,9 +473,16 @@ func copyOut(ctx context.Context) bool {
 // after the fact that the assembly is genuinely damaged - even when ffprobe's
 // own sampling windows happened to miss the dead byte range and reported the
 // file healthy. Goroutine-safe; safe to call every method on a nil receiver.
+//
+// It also carries a second flag, set by TripPartial: the read got a 430 or a
+// corrupt copy while some provider gave no answer (down, busy, over its
+// quota). That says nothing lasting about the file, only that this read
+// could not be served now.
 type DeadSegmentSignal struct {
-	detected atomic.Bool
-	onTrip   func()
+	detected  atomic.Bool
+	partial   atomic.Bool
+	onTrip    func()
+	onPartial func()
 }
 
 // NewDeadSegmentSignal returns a fresh, untripped signal.
@@ -498,6 +505,34 @@ func (s *DeadSegmentSignal) Trip() {
 // Detected reports whether Trip was ever called. False on a nil receiver.
 func (s *DeadSegmentSignal) Detected() bool {
 	return s != nil && s.detected.Load()
+}
+
+// ForwardPartial makes every TripPartial on s also call fn, each time, not
+// only the first: a hub signal shared by several probes passes each partial
+// answer to the probes registered at that moment. Call it before s is
+// shared. No-op on a nil receiver.
+func (s *DeadSegmentSignal) ForwardPartial(fn func()) {
+	if s != nil {
+		s.onPartial = fn
+	}
+}
+
+// TripPartial records that the read got a partial answer (see the type's
+// comment). No-op on a nil receiver.
+func (s *DeadSegmentSignal) TripPartial() {
+	if s == nil {
+		return
+	}
+	s.partial.Store(true)
+	if s.onPartial != nil {
+		s.onPartial()
+	}
+}
+
+// PartialSeen reports whether TripPartial was ever called. False on a nil
+// receiver.
+func (s *DeadSegmentSignal) PartialSeen() bool {
+	return s != nil && s.partial.Load()
 }
 
 // deadSignalCtxKey marks a context as carrying a *DeadSegmentSignal.
