@@ -600,9 +600,8 @@ type Config struct {
 	VirtualFolders        []VirtualFolder          `json:"virtual_folders,omitempty"`
 	DefaultDownloadAction DownloadAction           `json:"default_download_action,omitempty"`
 
-	RefreshDirs  string `json:"refresh_dirs,omitempty"`
-	Retries      int    `json:"retries,omitempty"`
-	SkipAutoMove bool   `json:"skip_auto_move,omitempty"`
+	RefreshDirs string `json:"refresh_dirs,omitempty"`
+	Retries     int    `json:"retries,omitempty"`
 
 	Repair RepairConfig `json:"repair,omitzero"`
 
@@ -1448,7 +1447,6 @@ func clearHotFields(c *Config) {
 	c.VirtualFolders = nil
 	c.DefaultDownloadAction = ""
 	c.RefreshDirs = ""
-	c.SkipAutoMove = false
 	// Repair is read live, except three fields fixed when the services are
 	// built: the repair pool's share of NNTP connections, the prefetch width
 	// taken from VerificationConnections, and the urgent PAR2 lane's size.
