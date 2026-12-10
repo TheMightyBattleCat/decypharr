@@ -152,6 +152,7 @@ func TestP2EPar2UnwritablePatchWritesTheRest(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.Decide(h.nzbID, f1.name, 3, f1.ids[3], int64(len(f1.payloads[3]))+1, int64(len(f1.data)), len(f1.ids))
+	st.Close() // write the decision for the store h.u reads
 	h.dead = append(h.dead, p2eSeg{f1, 3})
 	for _, s := range h.dead {
 		h.srv.set(s.file.ids[s.idx], p2eNotFound)

@@ -168,6 +168,39 @@ type Store struct {
 	// from genSeq, so they only grow and keys are never deleted.
 	manifestGens sync.Map // map[string]uint64
 	genSeq       atomic.Uint64
+
+	// saveWindow is how long decide holds a pad decision in memory before
+	// writing it (see saveDecisionLocked). 0 writes every decision at once.
+	saveWindow time.Duration
+	// pend holds, per nzbID, the manifest decide has not written yet and
+	// when it was last written. Entries are read and changed under the
+	// nzbID's lock; pendMu guards only the map.
+	pendMu sync.Mutex
+	pend   map[string]*pendingManifest
+	// timerSeq numbers armed flush timers, so a timer that fired while it
+	// was being replaced leaves the new one alone.
+	timerSeq atomic.Uint64
+	// closed is set by Close: decisions after it are written at once.
+	closed atomic.Bool
+	// manifestWrites counts manifest files written, for tests.
+	manifestWrites atomic.Uint64
+}
+
+// manifestSaveWindow is NewStore's saveWindow. Each manifest write is
+// fsynced (a few ms, more on a busy disk) and decide runs inside a viewer's
+// read, so a run of newly dead segments is written once per window rather
+// than once per segment.
+const manifestSaveWindow = 250 * time.Millisecond
+
+// pendingManifest is one nzbID's entry in Store.pend.
+type pendingManifest struct {
+	// data is the encoded manifest decide recorded but has not written; nil
+	// when the file on disk is current. Kept encoded so every load decodes
+	// its own copy.
+	data     []byte
+	lastSave time.Time // last successful write of the manifest
+	timer    *time.Timer
+	timerSeq uint64 // the armed timer's number (Store.timerSeq)
 }
 
 // sweepEntry is the per-nzbID value in Store.sweepEntries. deadSeen is a
@@ -188,9 +221,11 @@ func NewStore(root string, logger zerolog.Logger) (*Store, error) {
 	}
 	removeStaleTempFiles(root, staleTempAge, time.Now(), logger)
 	return &Store{
-		root:   root,
-		logger: logger,
-		locks:  make(map[string]*sync.Mutex),
+		root:       root,
+		logger:     logger,
+		locks:      make(map[string]*sync.Mutex),
+		saveWindow: manifestSaveWindow,
+		pend:       make(map[string]*pendingManifest),
 	}, nil
 }
 
@@ -664,8 +699,11 @@ func (s *Store) loadManifestLocked(nzbID string) (*Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
+	var data []byte
+	if p := s.pendingLocked(nzbID, false); p != nil && p.data != nil {
+		// Decisions not written yet (see saveDecisionLocked).
+		data = p.data
+	} else if data, err = os.ReadFile(path); err != nil {
 		if os.IsNotExist(err) {
 			return &Manifest{Version: manifestVersion, Files: make(map[string]*FileEntry)}, nil
 		}
@@ -686,18 +724,34 @@ func (s *Store) loadManifestLocked(nzbID string) (*Manifest, error) {
 
 // saveManifestLocked writes the manifest atomically (tmp file + rename) so a
 // crash or concurrent read never observes a partially-written manifest.
-// Caller must hold lockFor(nzbID).
+// Decisions decide still held in memory are part of m (it was loaded with
+// them), so they are written too. Caller must hold lockFor(nzbID).
 func (s *Store) saveManifestLocked(nzbID string, m *Manifest) error {
+	data, err := encodeManifest(m)
+	if err != nil {
+		return err
+	}
+	return s.writeManifestLocked(nzbID, data)
+}
+
+func encodeManifest(m *Manifest) ([]byte, error) {
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("overlay: encode manifest: %w", err)
+	}
+	return data, nil
+}
+
+// writeManifestLocked writes an encoded manifest (see saveManifestLocked)
+// and marks nzbID's in-memory decisions written. Caller must hold
+// lockFor(nzbID).
+func (s *Store) writeManifestLocked(nzbID string, data []byte) error {
 	dir, err := s.entryDir(nzbID)
 	if err != nil {
 		return err
 	}
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("overlay: create entry dir: %w", err)
-	}
-	data, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return fmt.Errorf("overlay: encode manifest: %w", err)
 	}
 	tmp, err := os.CreateTemp(dir, "manifest-*.tmp")
 	if err != nil {
@@ -724,8 +778,143 @@ func (s *Store) saveManifestLocked(nzbID string, m *Manifest) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("overlay: rename tmp manifest: %w", err)
 	}
+	s.manifestWrites.Add(1)
+	p := s.pendingLocked(nzbID, true)
+	p.data = nil
+	p.lastSave = time.Now()
 	s.bumpManifestGen(nzbID)
 	return nil
+}
+
+// saveDecisionLocked persists m for decide. A viewer's read waits on it, so
+// the first decision after a quiet saveWindow is written at once and later
+// ones are held in memory (every load sees them) until a timer writes them
+// together at the end of the window. Any other manifest write, and Close,
+// writes them sooner. A crash loses at most one window of decisions; the
+// next read of those segments decides them again. Caller must hold
+// lockFor(nzbID).
+func (s *Store) saveDecisionLocked(nzbID string, m *Manifest) {
+	data, err := encodeManifest(m)
+	if err != nil {
+		return
+	}
+	p := s.pendingLocked(nzbID, true)
+	window := s.saveWindow
+	since := time.Since(p.lastSave)
+	if window <= 0 || s.closed.Load() || since >= window {
+		if s.writeManifestLocked(nzbID, data) == nil || window <= 0 {
+			return
+		}
+		// Not written: keep it in memory and try again when the timer fires.
+		since = 0
+	}
+	p.data = data
+	s.bumpManifestGen(nzbID)
+	if p.timer != nil || s.closed.Load() {
+		return
+	}
+	seq := s.timerSeq.Add(1)
+	p.timerSeq = seq
+	p.timer = time.AfterFunc(window-since, func() { s.flushTimerFired(nzbID, seq) })
+}
+
+// flushTimerFired writes nzbID's held decisions when the timer numbered seq
+// fires, unless that timer was stopped or replaced meanwhile.
+func (s *Store) flushTimerFired(nzbID string, seq uint64) {
+	mu := s.lockFor(nzbID)
+	mu.Lock()
+	defer mu.Unlock()
+	p := s.pendingLocked(nzbID, false)
+	if p == nil || p.timer == nil || p.timerSeq != seq {
+		return
+	}
+	p.timer = nil
+	s.flushLocked(nzbID, p)
+}
+
+// flush writes nzbID's held decisions now, if it has any.
+func (s *Store) flush(nzbID string) {
+	mu := s.lockFor(nzbID)
+	mu.Lock()
+	defer mu.Unlock()
+	p := s.pendingLocked(nzbID, false)
+	if p == nil {
+		return
+	}
+	if p.timer != nil {
+		p.timer.Stop()
+		p.timer = nil
+	}
+	s.flushLocked(nzbID, p)
+}
+
+// flushLocked writes p's held decisions. An entry rejected, or whose
+// directory was removed outside the store, is not written back: the held
+// decisions are dropped instead. Caller must hold lockFor(nzbID).
+func (s *Store) flushLocked(nzbID string, p *pendingManifest) {
+	if p.data == nil {
+		return
+	}
+	dir, err := s.entryDir(nzbID)
+	if err != nil {
+		return
+	}
+	if _, statErr := os.Stat(dir); s.isRejected(nzbID) || os.IsNotExist(statErr) {
+		p.data = nil
+		s.bumpManifestGen(nzbID)
+		return
+	}
+	if err := s.writeManifestLocked(nzbID, p.data); err != nil {
+		s.logger.Warn().Err(err).Str("nzb", nzbID).Msg("overlay: write held pad decisions")
+	}
+}
+
+// Close writes every decision decide still holds in memory and stops the
+// flush timers. Decisions after Close are written at once. Nil-Store safe.
+func (s *Store) Close() {
+	if s == nil {
+		return
+	}
+	s.closed.Store(true)
+	// Only the IDs here: an entry's fields are read under its own lock.
+	s.pendMu.Lock()
+	ids := make([]string, 0, len(s.pend))
+	for id := range s.pend {
+		ids = append(ids, id)
+	}
+	s.pendMu.Unlock()
+	for _, id := range ids {
+		s.flush(id)
+	}
+}
+
+// pendingLocked returns nzbID's pend entry, creating it when create is set
+// (nil otherwise). Caller must hold lockFor(nzbID).
+func (s *Store) pendingLocked(nzbID string, create bool) *pendingManifest {
+	s.pendMu.Lock()
+	defer s.pendMu.Unlock()
+	p := s.pend[nzbID]
+	if p == nil && create {
+		if s.pend == nil {
+			s.pend = make(map[string]*pendingManifest)
+		}
+		p = &pendingManifest{}
+		s.pend[nzbID] = p
+	}
+	return p
+}
+
+// dropPendingLocked forgets nzbID's held decisions and stops its timer, for
+// a path that removes the entry's directory. Caller must hold lockFor(nzbID).
+func (s *Store) dropPendingLocked(nzbID string) {
+	s.pendMu.Lock()
+	defer s.pendMu.Unlock()
+	if p := s.pend[nzbID]; p != nil {
+		if p.timer != nil {
+			p.timer.Stop()
+		}
+		delete(s.pend, nzbID)
+	}
 }
 
 // bumpManifestGen gives nzbID a new manifest generation. Called after every
@@ -1362,6 +1551,7 @@ func (s *Store) DeleteEntry(nzbID string) error {
 			}
 		}
 	}
+	s.dropPendingLocked(nzbID)
 	err = os.RemoveAll(dir)
 	s.bumpManifestGen(nzbID)
 	mu.Unlock()
@@ -1424,6 +1614,7 @@ func (s *Store) clearFileDamage(nzbID, file string, cleared *[]DeadSegment) (pat
 			if dirErr != nil {
 				return false, dirErr
 			}
+			s.dropPendingLocked(nzbID)
 			rmErr := os.RemoveAll(dir)
 			s.bumpManifestGen(nzbID)
 			if rmErr != nil && !os.IsNotExist(rmErr) {
@@ -1541,6 +1732,7 @@ func (s *Store) deleteFile(nzbID, file string, cleared *[]DeadSegment) (removed 
 		if err != nil {
 			return false, err
 		}
+		s.dropPendingLocked(nzbID)
 		err = os.RemoveAll(dir)
 		s.bumpManifestGen(nzbID)
 		if err != nil && !os.IsNotExist(err) {

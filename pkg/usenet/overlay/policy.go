@@ -190,14 +190,14 @@ func (s *Store) decide(nzbID, file string, segIndex int, msgID string, segBytes,
 		wasFailed := fe.Verdict == VerdictFailed
 		fe.Verdict = VerdictFailed
 		if !viewer || !viewerMayPad(fe, fileSize, policy, totalSegments) {
-			_ = s.saveManifestLocked(nzbID, m)
+			s.saveFailedLocked(nzbID, m, wasFailed)
 			if !wasFailed {
 				s.notifyFailed(nzbID, file)
 			}
 			return DecisionFail, VerdictFailed
 		}
 		markPaddedLocked(fe, segIndex)
-		_ = s.saveManifestLocked(nzbID, m)
+		s.saveFailedLocked(nzbID, m, wasFailed)
 		if !wasFailed {
 			s.notifyFailed(nzbID, file)
 		}
@@ -207,8 +207,19 @@ func (s *Store) decide(nzbID, file string, segIndex int, msgID string, segBytes,
 
 	markPaddedLocked(fe, segIndex)
 	fe.Verdict = VerdictDegraded
-	_ = s.saveManifestLocked(nzbID, m)
+	s.saveDecisionLocked(nzbID, m)
 	return DecisionPad, VerdictDegraded
+}
+
+// saveFailedLocked persists a decision on a failed file. The transition to
+// failed is written at once - it starts a repair or a re-grab - and a file
+// already failed is saved like any other pad decision.
+func (s *Store) saveFailedLocked(nzbID string, m *Manifest, wasFailed bool) {
+	if wasFailed {
+		s.saveDecisionLocked(nzbID, m)
+		return
+	}
+	_ = s.saveManifestLocked(nzbID, m)
 }
 
 func markPaddedLocked(fe *FileEntry, segIndex int) {

@@ -303,6 +303,7 @@ func runP2eMemCase(t *testing.T, par2Bin string, c p2eMemCase) {
 			}
 		}
 	}
+	st.Close() // write the decisions this store holds, for the store h.u reads
 	acc := int64(k) * p2eMemSlice
 	h.warmup()
 

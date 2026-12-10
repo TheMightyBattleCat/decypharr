@@ -218,6 +218,7 @@ func newPPEnvIDs(t *testing.T, retries int, id func(int) string) *ppEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(e.store.Close)
 	e.store.SetPolicy(overlay.Policy{MaxRunSegments: 4, MaxTotalSegments: 10, MaxByteRatio: 1})
 	e.store.SetRepairEnqueuer(func(string, int) { e.repairs.Add(1) })
 

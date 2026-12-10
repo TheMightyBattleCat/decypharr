@@ -142,6 +142,8 @@ func (h *p2eHarness) recordDead(segs ...p2eSeg) {
 		h.notes = append(h.notes, fmt.Sprintf("Decide(%s#%d)=decision %v verdict %v", short(s.file.name), s.idx, dec, verdict))
 		h.dead = append(h.dead, s)
 	}
+	// Write the decisions this store holds in memory, for the store h.u reads.
+	st.Close()
 }
 
 func short(name string) string { return strings.TrimPrefix(name, p2eRelease+".") }

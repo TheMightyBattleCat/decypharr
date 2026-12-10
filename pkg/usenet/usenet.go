@@ -1965,6 +1965,10 @@ func (u *Usenet) Close() error {
 	})
 	u.fs.Clear()
 
+	// After the readers are gone: write the pad decisions the overlay still
+	// holds in memory.
+	u.overlay.Close()
+
 	u.logger.Info().Msg("Usenet closed")
 	return nil
 }

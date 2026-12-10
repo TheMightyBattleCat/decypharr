@@ -48,6 +48,7 @@ func TestDoFetchPaddingIsSuppressedForVerificationReads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("overlay.NewStore: %v", err)
 	}
+	t.Cleanup(store.Close)
 	// Generous caps: the default policy's byte-ratio cap (2% of total file
 	// size) would fail this tiny two-segment fixture outright, which isn't
 	// what this test is about - it's about the no-pad context bypassing the
