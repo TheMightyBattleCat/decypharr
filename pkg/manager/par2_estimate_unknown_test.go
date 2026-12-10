@@ -393,7 +393,19 @@ func (a *censusArr) requests() []string {
 // and the fake Arr's requests.
 func censusRun(t *testing.T, srv *p2eServer, fx *p2eFixture, nzb *storage.NZB) (avail bool, reason string, capacity int, o p2eOutcome, early int, reqs []string) {
 	t.Helper()
-	h := newP2eHarnessNZB(t, srv, fx, nzb)
+	avail, reason, capacity, o, early, reqs, _ = censusRunHarness(t, srv, fx, nzb, nil)
+	return avail, reason, capacity, o, early, reqs
+}
+
+// censusRunHarness is censusRun, also returning the harness (for its logs).
+// setup, when set, runs after the harness has reset the server's behaviour
+// and before the pass.
+func censusRunHarness(t *testing.T, srv *p2eServer, fx *p2eFixture, nzb *storage.NZB, setup func()) (avail bool, reason string, capacity int, o p2eOutcome, early int, reqs []string, h *p2eHarness) {
+	t.Helper()
+	h = newP2eHarnessNZB(t, srv, fx, nzb)
+	if setup != nil {
+		setup()
+	}
 	a := &censusArr{}
 	arrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
@@ -436,7 +448,7 @@ func censusRun(t *testing.T, srv *p2eServer, fx *p2eFixture, nzb *storage.NZB) (
 	}
 	t.Logf("par2 sizes %s; Availability=%v %q capacity=%d; pass msg=%q class=%s err=%q patched=%d mismatch=%d",
 		strings.Join(sizes, " "), avail, reason, capacity, o.LogMsg, o.Class, o.Err, o.Patched, o.Mismatch)
-	return avail, reason, capacity, o, early, a.requests()
+	return avail, reason, capacity, o, early, a.requests(), h
 }
 
 // wantCensusRepaired fails unless the pass rebuilt all seven dead articles

@@ -5022,9 +5022,10 @@ func censusNumberedVolumes(vols []par2Volume, indexFiles []storage.Par2FileRef) 
 // A volume with only some articles gone is kept, behind the whole ones.
 //
 // Only the volumes that could actually be reached before the MaxRepairSlices
-// cap (smallest-first, plus one slack volume) are probed - fetchMoreVolumes
-// walks the same order and stops at the cap, so STAT-ing the long tail would
-// be wasted round trips. Volumes past that prefix keep their paper count, so
+// cap (smallest-first) are probed, plus one more so a gone volume inside the
+// cap still leaves a known one behind it - fetchMoreVolumes walks the same
+// order and stops at the cap, so STAT-ing the long tail would be wasted
+// round trips. Volumes past that prefix keep their paper count, so
 // the returned total stays a valid upper bound overall while being accurate
 // for the part a repair would actually use.
 //
@@ -5678,7 +5679,7 @@ func topUpSliceChecksums(
 			Msg("par2: fetched PAR2 files hold no slice checksums for some files, fetching another volume")
 		var added int
 		var err error
-		// A shortfall of one slice: the next volume, plus one slack volume.
+		// A shortfall of one slice: the next volume.
 		nextVolIdx, _, sources, added, err = fetchMoreVolumes(
 			ctx, logger, fetch, vols, nextVolIdx, 1, 0, sources, entryName, maxConc)
 		if err != nil {
@@ -5700,8 +5701,11 @@ func topUpSliceChecksums(
 }
 
 // computeRecoveryBatch selects the smallest prefix of vols whose cumulative
-// slice count >= shortfall, plus one slack volume when available.
-func computeRecoveryBatch(vols []par2Volume, shortfall uint32) []par2Volume {
+// slice count >= shortfall, plus up to spare more volumes. fetchVolumeBatch
+// asks for spares only once a volume has come back gone: a pass whose
+// volumes all answer pays for no volume it does not need (a whole volume
+// can be hundreds of MB on a remux).
+func computeRecoveryBatch(vols []par2Volume, shortfall uint32, spare int) []par2Volume {
 	if len(vols) == 0 || shortfall == 0 {
 		return nil
 	}
@@ -5711,28 +5715,42 @@ func computeRecoveryBatch(vols []par2Volume, shortfall uint32) []par2Volume {
 		cum += v.count
 		end = i + 1
 		if cum >= shortfall {
-			if i+1 < len(vols) {
-				end = i + 2
-			}
 			break
 		}
+	}
+	if spare > 0 {
+		end = min(end+spare, len(vols))
 	}
 	return vols[:end]
 }
 
+// recoverySpares is how many spare volumes the next batch takes when the
+// run of gone volumes so far is streak: none while the last volume answered,
+// otherwise enough that the wave which would bring the run to
+// par2RecoveryMaxConsecutiveNotFound also holds one volume past it, so three
+// gone volumes in a row do not end the search before a live one was asked.
+// That holds while the connection limit fits the whole batch in one wave.
+func recoverySpares(streak int) int {
+	if streak <= 0 {
+		return 0
+	}
+	return max(par2RecoveryMaxConsecutiveNotFound-streak, 0)
+}
+
 // fetchMoreVolumes fetches recovery volumes in waves of up to maxConc
 // parallel goroutines. Pre-computes the smallest target batch whose
-// cumulative slice count satisfies the shortfall plus one slack volume,
-// then processes it in maxConc-sized waves. Between waves, results are
-// walked in volume order to maintain a consecutive-not-found streak:
+// cumulative slice count satisfies the shortfall, then processes it in
+// maxConc-sized waves. Between waves, results are walked in volume order
+// to maintain a consecutive-not-found streak:
 // every volume a wave fetched is kept, and when the streak left at the end
 // of a wave reaches par2RecoveryMaxConsecutiveNotFound the remaining waves
 // are skipped. Successes and transport/transient errors reset the streak.
 // A batch that leaves the shortfall open is followed by the next batch,
-// sized on what is still short, with the streak carried over: two gone
-// volumes filling a batch do not end the search with live volumes after
-// them. The call returns once the shortfall is met, no volume is left, or
-// the streak reached par2RecoveryMaxConsecutiveNotFound.
+// sized on what is still short, with the streak carried over and spare
+// volumes added for it (recoverySpares): gone volumes at the start of the
+// list do not end the search with live volumes after them. The call
+// returns once the shortfall is met, no volume is left, or the streak
+// reached par2RecoveryMaxConsecutiveNotFound.
 //
 // Returns the updated position/count/sources so a later call - after
 // discovering MORE damage than originally estimated (see runRepair's retry
@@ -5777,7 +5795,7 @@ func fetchVolumeBatch(
 	if needed > fetchedSlices {
 		shortfall = needed - fetchedSlices
 	}
-	batch := computeRecoveryBatch(remaining, shortfall)
+	batch := computeRecoveryBatch(remaining, shortfall, 0)
 	if len(batch) == 0 {
 		return nextVolIdx, fetchedSlices, sources, 0, 0, nil
 	}
@@ -5858,7 +5876,7 @@ func fetchVolumeBatch(
 		// volumes left. Each batch moves nextVolIdx past at least one
 		// volume, so this is bounded by len(vols).
 		if waveStart == len(batch) && ctx.Err() == nil {
-			batch, waveStart = computeRecoveryBatch(vols[nextVolIdx:], needed-fetchedSlices), 0
+			batch, waveStart = computeRecoveryBatch(vols[nextVolIdx:], needed-fetchedSlices, recoverySpares(consecutiveNotFound)), 0
 		}
 	}
 

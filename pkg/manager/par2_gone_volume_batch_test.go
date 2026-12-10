@@ -12,17 +12,19 @@ import (
 	"github.com/sirrobot01/decypharr/pkg/usenet/par2"
 )
 
-// A batch of recovery volumes is the shortfall plus one slack volume, often
-// two volumes. When both are gone (STAT says present, BODY 430s, so the STAT
-// check keeps them in the list) the fetch added nothing, and the search
-// ended there: the first fetch went to the "no recovery" gate and a top-up
-// stopped, both terminal with live volumes never asked. The search must go
-// on to the next batch until the damage is covered, every volume was asked,
-// or three volumes in a row were gone.
+// A batch of recovery volumes is the smallest run that covers the
+// shortfall, often one volume. When it is gone (STAT says present, BODY
+// 430s, so the STAT check keeps it in the list) the fetch adds nothing, and
+// the search used to end there: the first fetch went to the "no recovery"
+// gate and a top-up stopped, both terminal with live volumes never asked.
+// The search must go on to the next batch until the damage is covered,
+// every volume was asked, or three volumes in a row were gone. Once a
+// volume is gone, the next batch takes spare volumes, so the wave that
+// would make the run three also asks one live candidate past it.
 
 func TestFetchMoreVolumes_GoneBatchGoesOnToTheNextBatch(t *testing.T) {
-	// Five volumes of 10 slices, 7 needed: the first batch is v0 plus the
-	// slack v1, both gone.
+	// Five volumes of 10 slices, 7 needed, v0 and v1 gone: the first batch
+	// is v0 alone; after it, the next is v1 plus two spares (v2, v3).
 	vols := []par2Volume{
 		makeTestVol("v0.par2", 10, "a@news"),
 		makeTestVol("v1.par2", 10, "b@news"),
@@ -40,7 +42,8 @@ func TestFetchMoreVolumes_GoneBatchGoesOnToTheNextBatch(t *testing.T) {
 		want     []string
 	}{
 		{1, 3, []string{"v2.par2"}},            // one per wave: v2 covers the 7
-		{2, 4, []string{"v2.par2", "v3.par2"}}, // the second batch's one wave
+		{2, 3, []string{"v2.par2"}},            // wave v1 v2: v2 covers the 7
+		{3, 4, []string{"v2.par2", "v3.par2"}}, // the second batch's one wave
 	} {
 		next, fetched, sources, added, run, err := fetchVolumeBatch(
 			context.Background(), parallelFetchNopLogger, fetch, vols, 0, 7, 0, nil, "test-entry", c.maxConc)
@@ -57,9 +60,9 @@ func TestFetchMoreVolumes_GoneBatchGoesOnToTheNextBatch(t *testing.T) {
 }
 
 func TestFetchMoreVolumes_ThreeGoneAcrossBatchesStops(t *testing.T) {
-	// The run of gone volumes is carried from one batch to the next: v0 v1
-	// (the first batch) and v2 make three in a row, so v3 and v4 are not
-	// asked when they come one per wave.
+	// The run of gone volumes is carried from one batch to the next: v0
+	// (the first batch), v1 and v2 make three in a row, so v3 and v4 are
+	// not asked when they come one per wave.
 	vols := []par2Volume{
 		makeTestVol("v0.par2", 10, "a@news"),
 		makeTestVol("v1.par2", 10, "b@news"),
@@ -81,14 +84,55 @@ func TestFetchMoreVolumes_ThreeGoneAcrossBatchesStops(t *testing.T) {
 	}
 }
 
+func TestFetchMoreVolumes_ThreeGoneAtTheStartReachesALiveVolume(t *testing.T) {
+	// v0 v1 v2 gone, 7 needed of five 10-slice volumes. The first batch is
+	// v0 alone; once it is gone the next batch is v1 plus two spares, so
+	// when those three land in one wave v3 is asked in the same wave that
+	// makes the run three, and covers the 7. With two per wave the run
+	// reaches three at the end of wave v1 v2 and the search stops.
+	vols := []par2Volume{
+		makeTestVol("v0.par2", 10, "a@news"),
+		makeTestVol("v1.par2", 10, "b@news"),
+		makeTestVol("v2.par2", 10, "c@news"),
+		makeTestVol("v3.par2", 10, "d@news"),
+		makeTestVol("v4.par2", 10, "e@news"),
+	}
+	fetch := mockVolumeFetch(
+		map[string][]byte{"d@news": []byte("d3"), "e@news": []byte("d4")},
+		map[string]bool{"a@news": true, "b@news": true, "c@news": true},
+	)
+	for _, c := range []struct {
+		maxConc  int
+		wantNext int
+		wantRun  int
+		want     []string
+	}{
+		{2, 3, par2RecoveryMaxConsecutiveNotFound, nil},
+		{3, 4, 0, []string{"v3.par2"}},
+		{8, 4, 0, []string{"v3.par2"}},
+	} {
+		next, fetched, sources, added, run, err := fetchVolumeBatch(
+			context.Background(), parallelFetchNopLogger, fetch, vols, 0, 7, 0, nil, "test-entry", c.maxConc)
+		if err != nil {
+			t.Fatalf("maxConc %d: %v", c.maxConc, err)
+		}
+		got := sourceNames(sources)
+		if added != len(c.want) || next != c.wantNext || fetched != uint32(10*len(c.want)) || run != c.wantRun ||
+			strings.Join(got, ",") != strings.Join(c.want, ",") {
+			t.Errorf("maxConc %d: next=%d fetched=%d added=%d run=%d sources=%v, want next=%d run=%d sources=%v",
+				c.maxConc, next, fetched, added, run, got, c.wantNext, c.wantRun, c.want)
+		}
+	}
+}
+
 func TestTopUpParsedRecoveryGoesPastAGoneBatch(t *testing.T) {
 	indexOnly := par2FixtureBytes(t, "fixture.par2")
 	idx, err := par2.ParseIndex(context.Background(), []par2.Source{{Name: "fixture.par2", Data: indexOnly}})
 	if err != nil {
 		t.Fatalf("seed ParseIndex: %v", err)
 	}
-	// 3 slices wanted: the first batch is gone0 plus the slack gone1, both
-	// gone; the three real volumes (1 + 2 + 2 slices) come after them.
+	// 3 slices wanted: the first batch is gone0, then gone1 plus two
+	// spares; the three real volumes (1 + 2 + 2 slices) come after them.
 	vols := []par2Volume{
 		makeTestVol("gone0.par2", 3, "gone0@news"),
 		makeTestVol("gone1.par2", 3, "gone1@news"),
