@@ -152,15 +152,25 @@ func (s *SABnzbd) handleDelete(w http.ResponseWriter, r *http.Request) {
 	utils.JSONResponse(w, response, http.StatusOK)
 }
 
-// deleteFailed removes the failed NZB rows of one category.
+// deleteFailed removes the failed NZB rows of one category. A multi-season
+// pack's seasons are hidden from the Arr, so a failed one is not deleted on its
+// own: it goes with its pack.
 func (s *SABnzbd) deleteFailed(category string, deleteFiles bool) error {
 	queue := s.manager.Queue()
+	failed := slices.DeleteFunc(queue.ListFilter(category, config.ProtocolNZB, storage.EntryStateError, nil, "", false), manager.IsSplitSeason)
 	if deleteFiles {
-		return queue.DeleteWhere(category, config.ProtocolNZB, storage.EntryStateError, nil, nil)
+		// DeleteWhere reads no hashes as every row.
+		if len(failed) == 0 {
+			return nil
+		}
+		hashes := make([]string, 0, len(failed))
+		for _, e := range failed {
+			hashes = append(hashes, e.InfoHash)
+		}
+		return queue.DeleteWhere(category, config.ProtocolNZB, storage.EntryStateError, hashes, nil)
 	}
 	// DeleteWhere always removes files, so rows that keep theirs go one by one.
-	for _, e := range queue.ListFilter(category, config.ProtocolNZB, storage.EntryStateError, nil, "", false) {
-		// A season row is already gone when its pack went first.
+	for _, e := range failed {
 		if err := queue.Delete(e.InfoHash, false, nil); err != nil && !stderrors.Is(err, appendstore.ErrKeyNotFound) {
 			return err
 		}

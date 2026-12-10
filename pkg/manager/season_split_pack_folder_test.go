@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
@@ -260,6 +261,9 @@ func TestDownload_SplitPackFailsOnlyWhenEverySeasonFails(t *testing.T) {
 		if parent.State != storage.EntryStateError || !strings.Contains(parent.LastError, "every season") {
 			t.Errorf("pack row %s %q, want Failed naming every season", parent.State, parent.LastError)
 		}
+		if parent.Progress != 1 {
+			t.Errorf("pack row progress = %v after every season finished, want 1", parent.Progress)
+		}
 	})
 }
 
@@ -344,5 +348,52 @@ func TestNestedSeasonFolders(t *testing.T) {
 	fake.InfoHash = "not-a-season"
 	if _, err := entryRemovablePath(&fake); err == nil {
 		t.Error("an entry that is not a season was allowed a folder two levels below the category")
+	}
+}
+
+// The Arr reads only the pack's row, so its progress must rise as the seasons
+// finish: they download under rows the Arr never sees.
+func TestDownload_SplitPackProgressRisesPerSeason(t *testing.T) {
+	f := newPackFixture(t)
+	f.parent.Progress = 1.0 // as processNZB leaves it
+
+	// Hold season 2 back: its import waits for the files to appear.
+	var held []string
+	for name := range f.eps {
+		if strings.Contains(name, "S02") {
+			held = append(held, name)
+			if err := os.Remove(filepath.Join(f.mount, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- f.d.download(f.parent) }()
+
+	var progress float64
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if progress = f.row(t, packID).Progress; progress == 0.5 {
+			break
+		}
+	}
+	if progress != 0.5 {
+		t.Errorf("pack progress = %v with one of two seasons done, want 0.5", progress)
+	}
+
+	for _, name := range held {
+		if err := os.WriteFile(filepath.Join(f.mount, name), f.eps[name], 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("download did not finish")
+	}
+	if got := f.row(t, packID); got.State != storage.EntryStatePausedUP || got.Progress != 1.0 {
+		t.Errorf("pack row ended %s at %v, want completed at 1", got.State, got.Progress)
 	}
 }

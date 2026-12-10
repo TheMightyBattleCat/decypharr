@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -132,7 +133,11 @@ func (d *Downloader) download(torrent *storage.Entry) error {
 		seasonResults := convertToMultiSeason(torrent, seasons)
 		passed := 0
 		var seasonErr error
-		for _, result := range seasonResults {
+		for done, result := range seasonResults {
+			// The Arr reads the pack's row only: move it as seasons finish.
+			// A season that fails counts as finished.
+			torrent.Progress = float64(done) / float64(len(seasonResults))
+			_ = d.manager.queue.Update(torrent)
 			if saved, err := d.manager.queue.GetTorrent(result.InfoHash); err == nil && saved.IsComplete {
 				passed++
 				continue
@@ -152,6 +157,7 @@ func (d *Downloader) download(torrent *storage.Entry) error {
 			}
 			passed++
 		}
+		torrent.Progress = 1
 		// The Arr sees only the pack's row. It fails only when every season
 		// failed (the Arr then blocklists it and searches again); with one
 		// season through, the pack completes so that season imports, and the
@@ -1280,6 +1286,9 @@ func (d *Downloader) detectMultiSeason(torrent *storage.Entry) (bool, []SeasonIn
 			Name:         seasonName,
 		})
 	}
+
+	// Season order, so the pack's progress follows it.
+	slices.SortFunc(seasons, func(a, b SeasonInfo) int { return cmp.Compare(a.SeasonNumber, b.SeasonNumber) })
 
 	// Only convert to multi-season if multiple season entries were actually created
 	if len(seasons) <= 1 {
