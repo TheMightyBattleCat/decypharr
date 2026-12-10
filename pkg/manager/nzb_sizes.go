@@ -31,41 +31,58 @@ func (m *Manager) fixNZBFileSizes(ctx context.Context) {
 			continue
 		}
 
-		changed, total := normalizeNZBFileSizes(nzb)
-		if !changed {
-			continue
+		changed, total, kept := normalizeNZBFileSizes(nzb)
+		for _, k := range kept {
+			m.logger.Info().Str("nzb_id", nzb.ID).Str("file", k.name).
+				Int64("declared", k.declared).Int64("posted_end", k.postedEnd).
+				Msg("NZB size correction left a file alone: its articles stop short of the declared size by an article or more")
 		}
 
-		if err := m.usenet.NZBStorage().AddNZB(nzb); err != nil {
-			m.logger.Warn().Err(err).Str("nzb_id", nzb.ID).Msg("Failed to update NZB metadata during size correction")
-			continue
+		wrote := false
+		if changed {
+			if err := m.usenet.NZBStorage().AddNZB(nzb); err != nil {
+				m.logger.Warn().Err(err).Str("nzb_id", nzb.ID).Msg("Failed to update NZB metadata during size correction")
+				continue
+			}
+			wrote = true
 		}
 
+		// Compare the entry with the record on every run, so an entry
+		// write that failed or was cut off in an earlier run is finished.
 		if entry, err := m.storage.Get(nzb.ID); err == nil && entry != nil && entry.Protocol == config.ProtocolNZB {
-			entryChanged := entry.Size != total || entry.Bytes != total
-			entry.Size = total
-			entry.Bytes = total
 			changedEntry := false
-
+			names := make(map[string]int, len(nzb.Files))
 			for _, nzbFile := range nzb.Files {
-				if file, ok := entry.Files[nzbFile.Name]; ok {
-					if file.Size != nzbFile.Size {
-						file.Size = nzbFile.Size
-						changedEntry = true
-					}
+				names[nzbFile.Name]++
+			}
+			for _, nzbFile := range nzb.Files {
+				// Same-name records: the entry holds one size for them
+				// all, so a comparison would rewrite it on every run.
+				if names[nzbFile.Name] > 1 {
+					continue
+				}
+				if file, ok := entry.Files[nzbFile.Name]; ok && file != nil && file.Size != nzbFile.Size {
+					file.Size = nzbFile.Size
+					changedEntry = true
 				}
 			}
 
-			if changedEntry || entryChanged {
+			if changedEntry || (changed && (entry.Size != total || entry.Bytes != total)) {
+				entry.Size = total
+				entry.Bytes = total
 				// Add usenet placement to update it
 				_ = entry.AddUsenetProvider(nzb)
 				if err := m.storage.AddOrUpdate(entry); err != nil {
 					m.logger.Warn().Err(err).Str("nzb_id", nzb.ID).Msg("Failed to update entry during NZB size correction")
+				} else {
+					wrote = true
 				}
 			}
 		}
 
-		updated++
+		if wrote {
+			updated++
+		}
 	}
 
 	if updated > 0 {
@@ -73,20 +90,43 @@ func (m *Manager) fixNZBFileSizes(ctx context.Context) {
 	}
 }
 
-func normalizeNZBFileSizes(nzb *storage.NZB) (bool, int64) {
+// nzbSizeKept is a file whose declared size normalizeNZBFileSizes left
+// alone because its articles end short of it by an article or more.
+type nzbSizeKept struct {
+	name      string
+	declared  int64
+	postedEnd int64
+}
+
+// normalizeNZBFileSizes corrects the legacy over-statement of a file's size
+// (a size taken from the encoded article bytes, a little larger than the
+// decoded end). The record has no encoded size, so the over-statement is
+// recognised by its shape: the declared size is past the last article's end
+// by less than that article's length. A file that ends short by an article
+// or more is a posting missing its last articles; its declared size is
+// kept and the file is returned in kept. An unknown size is always filled.
+func normalizeNZBFileSizes(nzb *storage.NZB) (bool, int64, []nzbSizeKept) {
 	if nzb == nil {
-		return false, 0
+		return false, 0, nil
 	}
 
 	changed := false
 	var total int64
+	var kept []nzbSizeKept
 
 	for i := range nzb.Files {
 		file := &nzb.Files[i]
-		streamSize := streamSizeFromSegments(file.Segments)
-		if streamSize > 0 && (file.Size <= 0 || file.Size > streamSize) {
+		streamSize, lastBytes := streamSizeFromSegments(file.Segments)
+		switch {
+		case streamSize <= 0:
+		case file.Size <= 0:
 			file.Size = streamSize
 			changed = true
+		case file.Size > streamSize && file.Size-streamSize < lastBytes:
+			file.Size = streamSize
+			changed = true
+		case file.Size > streamSize:
+			kept = append(kept, nzbSizeKept{name: file.Name, declared: file.Size, postedEnd: streamSize})
 		}
 		total += file.Size
 	}
@@ -96,15 +136,18 @@ func normalizeNZBFileSizes(nzb *storage.NZB) (bool, int64) {
 		changed = true
 	}
 
-	return changed, total
+	return changed, total, kept
 }
 
-func streamSizeFromSegments(segments []storage.NZBSegment) int64 {
+// streamSizeFromSegments returns the end of the last article (or the sum of
+// the article lengths when no offsets are laid out) and that last
+// article's length.
+func streamSizeFromSegments(segments []storage.NZBSegment) (int64, int64) {
 	if len(segments) == 0 {
-		return 0
+		return 0, 0
 	}
 
-	var maxEnd int64
+	var maxEnd, maxEndBytes int64
 	var sum int64
 	for _, seg := range segments {
 		if seg.Bytes > 0 {
@@ -112,11 +155,12 @@ func streamSizeFromSegments(segments []storage.NZBSegment) int64 {
 		}
 		if seg.EndOffset+1 > maxEnd {
 			maxEnd = seg.EndOffset + 1
+			maxEndBytes = seg.Bytes
 		}
 	}
 
 	if maxEnd > 0 {
-		return maxEnd
+		return maxEnd, maxEndBytes
 	}
-	return sum
+	return sum, segments[len(segments)-1].Bytes
 }
