@@ -886,8 +886,11 @@ func (m *Manager) deleteEntry(infohash string, removePlacements bool) error {
 		}
 	}
 
-	// Entry is gone for good - forget any library paths recorded for it.
-	m.arrLibraryMap.removeEntry(torr.Name)
+	// Entry is gone for good - forget the library paths it recorded, never
+	// a same-name twin's.
+	m.arrLibraryMap.removeEntry(torr.Name, torr.InfoHash, func() bool {
+		return m.entriesNamed(torr.GetFolder(), torr.InfoHash) > 0
+	})
 
 	if err := m.storage.Delete(infohash); err != nil {
 		return err

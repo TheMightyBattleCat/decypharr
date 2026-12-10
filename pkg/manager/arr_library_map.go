@@ -18,10 +18,13 @@ import (
 // it came from.
 const arrLibraryMapFileName = "arr_library_paths.json"
 
-// arrLibraryMapEntry is what a recorded path resolves back to.
+// arrLibraryMapEntry is what a recorded path resolves back to. InfoHash is
+// the stored entry that wrote the path; records made before it was kept
+// have none.
 type arrLibraryMapEntry struct {
 	EntryName string `json:"entry_name"`
 	FileName  string `json:"file_name"`
+	InfoHash  string `json:"info_hash,omitempty"`
 }
 
 // arrLibraryMap is a small persisted path -> entry/file index. It is
@@ -77,11 +80,11 @@ func (a *arrLibraryMap) saveLocked() {
 	_ = os.Rename(tmp, a.path)
 }
 
-// record stores every non-empty path in paths as pointing at (entryName,
-// fileName) - called once per file at symlink-creation time with both the
-// symlink path decypharr wrote and the mount path it targets.
-func (a *arrLibraryMap) record(entryName, fileName string, paths ...string) {
-	if a == nil || entryName == "" || fileName == "" {
+// record stores every non-empty path in paths as pointing at rec - called
+// once per file at symlink-creation time with both the symlink path
+// decypharr wrote and the mount path it targets.
+func (a *arrLibraryMap) record(rec arrLibraryMapEntry, paths ...string) {
+	if a == nil || rec.EntryName == "" || rec.FileName == "" {
 		return
 	}
 	a.mu.Lock()
@@ -91,7 +94,7 @@ func (a *arrLibraryMap) record(entryName, fileName string, paths ...string) {
 		if p == "" {
 			continue
 		}
-		a.byPath[filepath.Clean(p)] = arrLibraryMapEntry{EntryName: entryName, FileName: fileName}
+		a.byPath[filepath.Clean(p)] = rec
 		changed = true
 	}
 	if changed {
@@ -134,17 +137,31 @@ func (a *arrLibraryMap) lookupBasename(name string) []arrLibraryMapEntry {
 	return matches
 }
 
-// removeEntry drops every recorded path belonging to entryName - called when
-// the entry itself is deleted, so the map can't grow forever.
-func (a *arrLibraryMap) removeEntry(entryName string) {
-	if a == nil || entryName == "" {
+// removeEntry drops every recorded path the stored entry infoHash wrote -
+// called when the entry itself is deleted, so the map can't grow forever. A
+// record with no InfoHash goes by entryName, and only when twinLeft reports
+// no same-name entry left: it may be that entry's. twinLeft is called at
+// most once, and only when such a record exists.
+func (a *arrLibraryMap) removeEntry(entryName, infoHash string, twinLeft func() bool) {
+	if a == nil || (entryName == "" && infoHash == "") {
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	changed := false
+	byName := -1 // unknown until a nameless record needs it
 	for p, e := range a.byPath {
-		if e.EntryName == entryName {
+		owned := infoHash != "" && e.InfoHash == infoHash
+		if !owned && e.InfoHash == "" && entryName != "" && e.EntryName == entryName {
+			if byName < 0 {
+				byName = 1
+				if twinLeft != nil && twinLeft() {
+					byName = 0
+				}
+			}
+			owned = byName == 1
+		}
+		if owned {
 			delete(a.byPath, p)
 			changed = true
 		}

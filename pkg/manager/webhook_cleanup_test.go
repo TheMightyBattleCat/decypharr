@@ -212,7 +212,7 @@ func TestHandleArrWebhookCleanup_LibraryMatchTiers(t *testing.T) {
 			name: "movie: reported path exact-matches the recorded symlink path",
 			setup: func(t *testing.T, m *Manager) {
 				addTestEntry(t, m, twoFileEntry("wintercats-hash", wintercatsEntry, wintercatsFile, old, false, config.ProtocolNZB))
-				m.arrLibraryMap.record(wintercatsEntry, wintercatsFile,
+				m.arrLibraryMap.record(arrLibraryMapEntry{EntryName: wintercatsEntry, FileName: wintercatsFile},
 					"/downloads/nzb/"+wintercatsEntry+"/"+wintercatsFile,
 					"/mnt/rclone/__all__/"+wintercatsEntry+"/"+wintercatsFile,
 				)
@@ -230,7 +230,7 @@ func TestHandleArrWebhookCleanup_LibraryMatchTiers(t *testing.T) {
 			name: "movie: renamed reported path falls back to a recorded basename match",
 			setup: func(t *testing.T, m *Manager) {
 				addTestEntry(t, m, twoFileEntry("wintercats-hash-2", wintercatsEntry, wintercatsFile, old, false, config.ProtocolNZB))
-				m.arrLibraryMap.record(wintercatsEntry, wintercatsFile,
+				m.arrLibraryMap.record(arrLibraryMapEntry{EntryName: wintercatsEntry, FileName: wintercatsFile},
 					"/downloads/nzb/"+wintercatsEntry+"/"+wintercatsFile,
 				)
 			},

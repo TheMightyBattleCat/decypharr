@@ -576,10 +576,15 @@ func (m *Manager) RemoveEntryFile(infoHash, fileName string) error {
 
 // removeBrokenFile removes a file a repair verdict named: the copy the
 // verdict was made on (infoHash, the file's own InfoHash), resolved in the
-// folder the verdict listed it under. With no InfoHash recorded it falls back
-// to the copy the folder serves now.
+// folder the verdict listed it under. A verdict with no InfoHash recorded
+// (made before verdicts carried one) falls back to the copy the folder
+// serves now, but only while one stored entry has that folder: with a
+// same-name twin the copy it was made on is unknown, so it refuses.
 func (m *Manager) removeBrokenFile(folder, fileName, infoHash string) error {
 	if infoHash == "" {
+		if n := m.entriesNamed(folder, ""); n > 1 {
+			return fmt.Errorf("refusing to remove %s from %s: the verdict names no download and %d downloads share the name; re-check the entry", fileName, folder, n)
+		}
 		return m.RemoveTorrentFile(folder, fileName)
 	}
 	owner := m.resolveFileOwner(folder, fileName, infoHash)
@@ -587,6 +592,19 @@ func (m *Manager) removeBrokenFile(folder, fileName, infoHash string) error {
 		return fmt.Errorf("file %s not found in entry %s", fileName, folder)
 	}
 	return m.removeOwnedFile(owner, fileName)
+}
+
+// entriesNamed counts the stored entries whose folder is folder, leaving out
+// the entry except.
+func (m *Manager) entriesNamed(folder, except string) int {
+	n := 0
+	_ = m.storage.ForEachMeta(func(meta *storage.EntryMetaInfo) error {
+		if meta.Name == folder && meta.InfoHash != except {
+			n++
+		}
+		return nil
+	})
+	return n
 }
 
 // resolveFileOwner finds the stored entry that holds fileName in folder,
