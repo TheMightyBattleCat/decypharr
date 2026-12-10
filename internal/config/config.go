@@ -957,7 +957,9 @@ func (c *Config) NeedsAuth() bool {
 }
 
 // migrateQBitTorrentToManager migrates deprecated QBitTorrent config to Manager
-// This ensures backward compatibility with existing configs
+// This ensures backward compatibility with existing configs. The old block is
+// then dropped, so a value changed or emptied later is not copied back over by
+// the next save, and the save writes only the top-level fields.
 func (c *Config) migrateQBitTorrentToManager() {
 	// If Manager fields are not set but QBitTorrent fields are, migrate them
 	if c.DownloadFolder == "" && c.QBitTorrent.DownloadFolder != "" {
@@ -979,6 +981,8 @@ func (c *Config) migrateQBitTorrentToManager() {
 	if !c.AlwaysRmTrackerUrls && c.QBitTorrent.AlwaysRmTrackerUrls {
 		c.AlwaysRmTrackerUrls = c.QBitTorrent.AlwaysRmTrackerUrls
 	}
+
+	c.QBitTorrent = QBitTorrent{}
 
 	// Set default download folder if not set
 	if c.DownloadFolder == "" {
