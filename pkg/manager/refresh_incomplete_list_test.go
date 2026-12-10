@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
@@ -142,5 +143,43 @@ func TestRefreshOnACompleteListRemovesWhatIsGone(t *testing.T) {
 				t.Errorf("%s kept its rd placement", tr.Name)
 			}
 		}
+	}
+}
+
+// notReadyClient lists torrents that still have no files when read again.
+type notReadyClient struct{ listOnlyClient }
+
+func (notReadyClient) UpdateTorrent(*types.Torrent) error { return nil }
+
+func notReady(i int) *types.Torrent {
+	tr := refreshTestTorrent(i)
+	tr.Status, tr.Files = types.TorrentStatusDownloading, map[string]types.File{}
+	return tr
+}
+
+// A torrent the provider lists as downloading with no files yet keeps its
+// entry and placement, and does not hide a ready copy of the same release.
+func TestRefreshKeepsATorrentThatIsNotReady(t *testing.T) {
+	m, held := newRefreshTestManager(t)
+	ready := refreshTestTorrent(7) // on the provider, not yet in the library
+	newer := notReady(7)
+	newer.Id, newer.Added = "rd-newer", ready.Added.Add(time.Hour)
+	list := append([]*types.Torrent{notReady(0), ready, newer}, held[1:]...)
+	client := notReadyClient{listOnlyClient{list: list}}
+	m.clients.Store("rd", debrid.Client(client))
+
+	if err := m.doRefreshTorrents(t.Context(), "rd", client); err != nil {
+		t.Fatal(err)
+	}
+	e, err := m.storage.Get(held[0].InfoHash)
+	if err != nil {
+		t.Fatalf("the torrent that is not ready was deleted: %v", err)
+	}
+	p := e.Providers["rd"]
+	if p == nil || p.Status != types.TorrentStatusDownloaded || len(p.Files) != 1 {
+		t.Errorf("rd placement = %+v, want it unchanged", p)
+	}
+	if _, err := m.storage.Get(ready.InfoHash); err != nil {
+		t.Errorf("the ready copy was not added: %v", err)
 	}
 }

@@ -326,7 +326,9 @@ func (pm *Premiumize) GetTorrents() ([]*types.Torrent, error) {
 			skipped++
 			continue
 		}
-		if torrent.Status == types.TorrentStatusDownloaded {
+		// A finished transfer with no linked files yet reads as downloading; it
+		// is still on the account, so it stays on the list.
+		if mapStatus(tr.Status) == types.TorrentStatusDownloaded {
 			torrents = append(torrents, torrent)
 		}
 	}

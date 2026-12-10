@@ -97,7 +97,7 @@ func (m *Manager) doRefreshTorrents(_ context.Context, provider string, debridCl
 		if !exists {
 			remoteTorrentsByHash[t.InfoHash] = t
 		}
-		if exists && t.Added.After(old.Added) {
+		if exists && preferTorrent(t, old) {
 			remoteTorrentsByHash[t.InfoHash] = t
 		}
 	}
@@ -134,6 +134,16 @@ func (m *Manager) doRefreshTorrents(_ context.Context, provider string, debridCl
 	updateWg.Wait()
 
 	return listErr
+}
+
+// preferTorrent says whether t stands for its release over old: a ready copy
+// over one still downloading, otherwise the newer one.
+func preferTorrent(t, old *types.Torrent) bool {
+	ready := t.Status == types.TorrentStatusDownloaded
+	if ready != (old.Status == types.TorrentStatusDownloaded) {
+		return ready
+	}
+	return t.Added.After(old.Added)
 }
 
 // detectTorrentChanges streams through cached entries and detects what
