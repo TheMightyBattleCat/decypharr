@@ -795,8 +795,17 @@ func (m *Manager) GetEntryByName(torrentName, filename string) (*storage.Entry, 
 
 func (m *Manager) AddOrUpdate(entry *storage.Entry, callback func(t *storage.Entry)) error {
 	entry.UpdatedAt = time.Now()
+	// A rename moves the entry's export folder: read the stored record
+	// first so its old folder's .strm files can be removed.
+	var before *storage.Entry
+	if m.strm != nil && config.Get().Strm.Active() {
+		before, _ = m.storage.Get(entry.InfoHash)
+	}
 	if err := m.storage.AddOrUpdate(entry); err != nil {
 		return err
+	}
+	if before != nil && before.GetFolder() != entry.GetFolder() {
+		m.strm.RemoveEntryAsync(before)
 	}
 	// Keep .strm files derived state: any post-completion update (repair,
 	// refresh, provider switch) re-syncs them. Cheap and idempotent.

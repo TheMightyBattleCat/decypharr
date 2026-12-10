@@ -335,17 +335,18 @@ func (s *Reconciler) SweepAsync(reason string) {
 
 // RemoveEntryAsync deletes an entry's .strm files right after the entry is
 // deleted, so its folder doesn't linger until the next sweep. Only files
-// carrying the entry's infohash are removed.
+// carrying the entry's infohash are removed. It also clears the old folder
+// of an entry that was renamed: pass the record as it was before the rename.
 func (s *Reconciler) RemoveEntryAsync(entry *storage.Entry) {
 	cfg := config.Get()
 	if !cfg.Strm.Active() {
 		return
 	}
-	go removeEntry(cfg, entry)
+	go s.removeEntry(cfg, entry)
 }
 
 // removeEntry is the work RemoveEntryAsync runs in the background.
-func removeEntry(cfg *config.Config, entry *storage.Entry) {
+func (s *Reconciler) removeEntry(cfg *config.Config, entry *storage.Entry) {
 	dir := entryDir(cfg, entry)
 	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".strm") {
@@ -361,13 +362,47 @@ func removeEntry(cfg *config.Config, entry *storage.Entry) {
 		return nil
 	})
 	// Sidecars carry no signature; remove them by name while we still
-	// know the entry's file list.
+	// know the entry's file list, except a name another stored entry in
+	// the same folder still has (a re-grab under the same name).
+	var sidecars []string
 	for _, f := range entry.Files {
-		if IsSidecar(f.Name) {
-			_ = os.Remove(filepath.Join(dir, f.Name))
+		if f != nil && IsSidecar(f.Name) {
+			sidecars = append(sidecars, f.Name)
+		}
+	}
+	if len(sidecars) > 0 {
+		shared, err := s.folderTwinFiles(entry)
+		if err != nil {
+			s.logger.Warn().Err(err).Str("entry", entry.Name).Msg("strm: kept the sidecars, the store could not be read")
+			sidecars = nil
+		}
+		for _, name := range sidecars {
+			if _, ok := shared[name]; !ok {
+				_ = os.Remove(filepath.Join(dir, name))
+			}
 		}
 	}
 	pruneEmptyDirs(dir, cfg.Strm.Path)
+}
+
+// folderTwinFiles returns the file names, not deleted, that stored entries
+// other than entry have in entry's export folder. It reads every entry: the
+// name index keeps one row per file name, so it can miss a twin's file.
+func (s *Reconciler) folderTwinFiles(entry *storage.Entry) (map[string]struct{}, error) {
+	folder := entry.GetFolder()
+	names := make(map[string]struct{})
+	err := s.storage.ForEach(func(e *storage.Entry) error {
+		if e.InfoHash == entry.InfoHash || e.GetFolder() != folder {
+			return nil
+		}
+		for name, f := range e.Files {
+			if f != nil && !f.Deleted {
+				names[name] = struct{}{}
+			}
+		}
+		return nil
+	})
+	return names, err
 }
 
 // pruneEmptyDirs removes empty directories from dir up to (excluding) root.

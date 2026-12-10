@@ -204,7 +204,7 @@ func TestStrmRemoveEntry(t *testing.T) {
 
 	// The work RemoveEntryAsync starts, run here so it has finished before
 	// the test's clean-up resets the config it reads.
-	removeEntry(cfg, entry)
+	m.removeEntry(cfg, entry)
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatalf("entry folder %s not removed", dir)
 	}
@@ -320,5 +320,63 @@ func TestStrmFailedLookupIsNotStale(t *testing.T) {
 	}
 	if m.isStale(orphan) {
 		t.Error("a .strm was judged stale on a store that cannot be read")
+	}
+}
+
+// Two entries share a folder (a re-grab under the same name). Deleting
+// either one leaves the other's .strm and sidecar; deleting the last one
+// clears the folder.
+func TestStrmRemoveEntryKeepsTwinSidecar(t *testing.T) {
+	for _, deleteNewer := range []bool{false, true} {
+		t.Run(map[bool]string{false: "older deleted", true: "newer deleted"}[deleteNewer], func(t *testing.T) {
+			m := newTestReconciler(t)
+			cfg := config.Get()
+			on := true
+			cfg.Strm.DownloadSidecars = &on
+			m.openStream = func(context.Context, *storage.Entry, string) (io.ReadCloser, error) {
+				return io.NopCloser(strings.NewReader("0123456789")), nil
+			}
+			add := func(infohash string) *storage.Entry {
+				e := addStrmTestEntry(t, m, infohash, "Twin.Rel.2022", "Twin.Rel.2022.mkv")
+				e.Files["Twin.Rel.2022.srt"] = &storage.File{Name: "Twin.Rel.2022.srt", Size: 10, InfoHash: infohash}
+				if err := m.storage.AddOrUpdate(e); err != nil {
+					t.Fatal(err)
+				}
+				m.syncEntry(context.Background(), e, &Report{})
+				return e
+			}
+			older := add(strings.Repeat("cc", 20))
+			newer := add(strings.Repeat("dd", 20))
+			gone, live := older, newer
+			if deleteNewer {
+				gone, live = newer, older
+				// The shared .strm points at the live one again.
+				m.syncEntry(context.Background(), live, &Report{})
+			}
+			dir := filepath.Join(cfg.Strm.Path, "Twin.Rel.2022")
+			strmPath := filepath.Join(dir, "Twin.Rel.2022.strm")
+			srtPath := filepath.Join(dir, "Twin.Rel.2022.srt")
+			mustRead(t, srtPath)
+
+			if err := m.storage.Delete(gone.InfoHash); err != nil {
+				t.Fatal(err)
+			}
+			m.removeEntry(cfg, gone)
+
+			if ih, _, ok := ParseURL(mustRead(t, strmPath)); !ok || ih != live.InfoHash {
+				t.Errorf(".strm points at %q, want the live twin %s", ih, live.InfoHash)
+			}
+			if _, err := os.Stat(srtPath); err != nil {
+				t.Errorf("the live twin's sidecar was removed with the deleted entry: %v", err)
+			}
+
+			if err := m.storage.Delete(live.InfoHash); err != nil {
+				t.Fatal(err)
+			}
+			m.removeEntry(cfg, live)
+			if _, err := os.Stat(dir); !os.IsNotExist(err) {
+				t.Errorf("folder kept after the last entry was deleted: %v", err)
+			}
+		})
 	}
 }
