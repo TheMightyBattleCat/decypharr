@@ -94,7 +94,9 @@ func TestStreamLinkAppliesByteRangeOffset(t *testing.T) {
 		// report the archive's size.
 		{"slice at offset zero, whole file", zero, 0, -1, "bytes=0-999", 0, 1000, http.StatusOK, ""},
 		{"slice at offset zero, middle", zero, 100, 199, "bytes=100-199", 100, 100, http.StatusPartialContent, "bytes 100-199/1000"},
-		// A file that is the whole link is untouched.
+		// A file that is the whole link keeps its offsets. All of it is a
+		// 200, although the link answers 206 to the range it was asked for.
+		{"plain file, whole file", whole, 0, -1, "bytes=0-4999", 0, 5000, http.StatusOK, ""},
 		{"plain file, middle", whole, 100, 199, "bytes=100-199", 100, 100, http.StatusPartialContent, "bytes 100-199/5000"},
 		{"plain file, tail", whole, 4900, -1, "bytes=4900-4999", 4900, 100, http.StatusPartialContent, "bytes 4900-4999/5000"},
 	}

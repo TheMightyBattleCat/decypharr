@@ -345,6 +345,13 @@ func (m *Manager) streamLink(ctx context.Context, url string, file *storage.File
 			if header != nil {
 				header.Del("Content-Range")
 			}
+		case !isPartial && resp.StatusCode == http.StatusPartialContent:
+			// The link was always asked for a range; the whole file is
+			// still a 200 to the client.
+			meta.StatusCode = http.StatusOK
+			if header != nil {
+				header.Del("Content-Range")
+			}
 		case isPartial && resp.StatusCode == http.StatusOK:
 			meta.StatusCode = http.StatusPartialContent
 			if header != nil {
