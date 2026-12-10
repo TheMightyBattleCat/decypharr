@@ -661,15 +661,18 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 	// answer about the article: never asked (not in exclusions: its dial
 	// or checkout failed, it sat in its dial cooldown, or it was outside
 	// the serving tier), or asked but refused the command, failed on the
-	// connection or answered busy - each unless a provider on its backbone
-	// gave the answer.
+	// connection, answered busy or timed out - each unless a provider on
+	// its backbone gave the answer. A 430 settle hands a timeout back
+	// before it gets here; a corrupt copy does not, so a provider that
+	// only timed out is named here instead.
 	unaskedHosts := func() []string {
 		var unasked []string
 		for _, p := range c.providers {
 			gaveNone := !exclusions.excludes(p)
 			if !gaveNone && !exclusions.excludesBackbone(p) {
 				_, silent := noAnswer[p.Host]
-				gaveNone = silent || slices.ContainsFunc(refused, func(r config.UsenetProvider) bool { return r.Host == p.Host })
+				_, timedOut := unanswered[p.Host]
+				gaveNone = silent || timedOut || slices.ContainsFunc(refused, func(r config.UsenetProvider) bool { return r.Host == p.Host })
 			}
 			if gaveNone && !slices.Contains(unasked, p.Host) {
 				unasked = append(unasked, p.Host)
@@ -1373,6 +1376,9 @@ func (c *Client) raceForConnection(ctx context.Context, eligible []config.Usenet
 
 			// Try to get or create connection
 			conn, err := c.getOrCreateFromPool(innerCtx, pp, p, allowDial)
+			if errors.Is(err, errDialCooldown) {
+				conn, err = c.waitForCheckedOut(innerCtx, pp, p)
+			}
 			if err != nil {
 				pp.releaseSlot() // Release slot on error
 				select {
@@ -1438,6 +1444,47 @@ func (c *Client) raceForConnection(ctx context.Context, eligible []config.Usenet
 			cancel()
 			go drain()
 			return nil, config.UsenetProvider{}, ctx.Err()
+		}
+	}
+}
+
+// cooldownCheckoutWait bounds how long a racer waits for a checked-out
+// connection of a provider inside its dial cooldown.
+const cooldownCheckoutWait = 2 * time.Second
+
+// waitForCheckedOut is the racer's answer to errDialCooldown: while pp has
+// connections checked out, one may come back to the pool soon, so it polls
+// the pool for up to cooldownCheckoutWait (bounded by ctx) instead of
+// passing the provider over. It counts open connections, not held slots:
+// other racers waiting here or dialing hold slots too, and none of them
+// brings a connection back. put drops a connection from activeConns just
+// before it pushes it onto the pool, so a count of none must hold on two
+// polls a tick apart before it gives up. Phase 1 of
+// getAnyAvailableConnection never waits here, so a provider with a free
+// connection further down the order is not held up; in the race the other
+// providers' racers run alongside and the first connection wins.
+func (c *Client) waitForCheckedOut(ctx context.Context, pp *ProviderPool, provider config.UsenetProvider) (*Connection, error) {
+	timer := time.NewTimer(cooldownCheckoutWait)
+	defer timer.Stop()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	noneOpen := 0
+	for {
+		if pp.liveConns() > 0 {
+			noneOpen = 0
+		} else if noneOpen++; noneOpen >= 2 {
+			return nil, errDialCooldown // no open connection: nothing to come back
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+			return nil, errDialCooldown
+		case <-tick.C:
+		}
+		conn, err := c.getOrCreateFromPool(ctx, pp, provider, false)
+		if !errors.Is(err, errDialCooldown) {
+			return conn, err
 		}
 	}
 }
