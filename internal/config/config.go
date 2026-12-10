@@ -1536,6 +1536,37 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return f.commit()
 }
 
+// renameFile is os.Rename; tests replace it to act out a bind mount.
+var renameFile = os.Rename
+
+// reserveSpace is reserveFileSpace; tests replace it to act out a full disk.
+var reserveSpace = reserveFileSpace
+
+// overwriteInPlace writes data over path without replacing the file, for a
+// target that cannot be renamed over. The new length is reserved before any
+// byte changes, so a full disk returns its error with the old content whole;
+// only then is the file written from the start and cut to the new length.
+func overwriteInPlace(path string, data []byte, perm os.FileMode) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, perm)
+	if err != nil {
+		return err
+	}
+	err = reserveSpace(file, int64(len(data)))
+	if err == nil {
+		_, err = file.WriteAt(data, 0)
+	}
+	if err == nil {
+		err = file.Truncate(int64(len(data)))
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
 // stagedFile is new content for path, written to a temp file in the same
 // folder and not yet renamed over it.
 type stagedFile struct {
@@ -1574,11 +1605,11 @@ func (f *stagedFile) discard() { _ = os.Remove(f.tmp) }
 
 // commit renames the temp file over the target and syncs the folder.
 func (f *stagedFile) commit() error {
-	if err := os.Rename(f.tmp, f.path); err != nil {
+	if err := renameFile(f.tmp, f.path); err != nil {
 		// A single-file bind mount cannot be replaced by rename.
 		if errors.Is(err, syscall.EBUSY) {
 			f.discard() // free its space first
-			return os.WriteFile(f.path, f.data, f.perm)
+			return overwriteInPlace(f.path, f.data, f.perm)
 		}
 		return err
 	}
