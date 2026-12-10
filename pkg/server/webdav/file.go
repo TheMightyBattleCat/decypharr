@@ -115,6 +115,11 @@ func (h *Handler) handleSuccessfulResponse(w http.ResponseWriter, meta *manager.
 
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.WriteHeader(statusCode)
+	// Send the status and headers now: net/http would hold them until the
+	// first body bytes, and the first read can wait on a slow article. An
+	// error is not returned, as the response has started either way; a
+	// broken connection shows on the writes.
+	_ = http.NewResponseController(w).Flush()
 	return nil
 }
 
