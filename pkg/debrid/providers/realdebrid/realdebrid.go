@@ -46,8 +46,11 @@ type RealDebrid struct {
 	autoExpiresLinksAfter time.Duration
 	logger                zerolog.Logger
 
-	rarSemaphore       chan struct{}
-	Profile            *types.Profile
+	rarSemaphore chan struct{}
+	// profileMu guards profile and profileLastFetched: New's goroutine
+	// and the stats collector both call GetProfile.
+	profileMu          sync.Mutex
+	profile            *types.Profile
 	profileLastFetched time.Time
 	config             config.Debrid
 	retries            int
@@ -1084,17 +1087,26 @@ func (r *RealDebrid) getClientProfile(client *request.Client) (*types.Profile, e
 	return profile, nil
 }
 
+// GetProfile returns the account profile, cached for
+// profileCacheDuration. Each caller gets its own copy.
 func (r *RealDebrid) GetProfile() (*types.Profile, error) {
-	if r.Profile != nil && time.Since(r.profileLastFetched) < profileCacheDuration {
-		return r.Profile, nil
+	r.profileMu.Lock()
+	if r.profile != nil && time.Since(r.profileLastFetched) < profileCacheDuration {
+		cp := *r.profile
+		r.profileMu.Unlock()
+		return &cp, nil
 	}
+	r.profileMu.Unlock()
 	profile, err := r.getClientProfile(r.client)
 	if err != nil {
 		return nil, err
 	}
-	r.Profile = profile
+	r.profileMu.Lock()
+	r.profile = profile
 	r.profileLastFetched = time.Now()
-	return profile, nil
+	r.profileMu.Unlock()
+	cp := *profile
+	return &cp, nil
 }
 
 func (r *RealDebrid) GetAvailableSlots() (int, error) {

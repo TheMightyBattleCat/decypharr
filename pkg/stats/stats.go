@@ -226,12 +226,14 @@ func (c *Collector) collectDebrids(cfg *config.Config) []debridTypes.Stats {
 		ds := debridTypes.Stats{}
 		ls := debridTypes.LibraryStats{}
 
-		profile := profiles[debridName]
-		if profile == nil {
-			profile = &debridTypes.Profile{Name: debridName}
+		// Copy: the cached profile is shared with other collections
+		// (and may be the provider's own), so set the name on ours.
+		profile := debridTypes.Profile{}
+		if cached := profiles[debridName]; cached != nil {
+			profile = *cached
 		}
 		profile.Name = debridName
-		ds.Profile = profile
+		ds.Profile = &profile
 
 		ls.Total = torrentCount
 		ls.ActiveLinks = c.mgr.GetTotalActiveDownloadLinks()

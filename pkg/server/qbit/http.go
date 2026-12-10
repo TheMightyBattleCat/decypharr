@@ -278,7 +278,7 @@ func (q *QBit) handleTorrentRecheck(w http.ResponseWriter, r *http.Request) {
 
 func (q *QBit) handleCategories(w http.ResponseWriter, r *http.Request) {
 	var categories = map[string]TorrentCategory{}
-	for _, cat := range q.categories {
+	for _, cat := range q.categoryList() {
 		path := filepath.Join(q.downloadFolder, cat)
 		categories[cat] = TorrentCategory{
 			Name:     cat,
@@ -301,7 +301,9 @@ func (q *QBit) handleCreateCategory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	q.mu.Lock()
 	q.categories = append(q.categories, name)
+	q.mu.Unlock()
 
 	utils.JSONResponse(w, nil, http.StatusOK)
 }
@@ -403,7 +405,7 @@ func (q *QBit) handleRemoveTorrentTags(w http.ResponseWriter, r *http.Request) {
 }
 
 func (q *QBit) handleGetTags(w http.ResponseWriter, r *http.Request) {
-	utils.JSONResponse(w, q.Tags, http.StatusOK)
+	utils.JSONResponse(w, q.tagList(), http.StatusOK)
 }
 
 func (q *QBit) handleCreateTags(w http.ResponseWriter, r *http.Request) {
