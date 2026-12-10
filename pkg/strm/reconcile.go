@@ -29,6 +29,8 @@ type Reconciler struct {
 	openStream func(context.Context, *storage.Entry, string) (io.ReadCloser, error)
 	logger     zerolog.Logger
 	sweepMu    sync.Mutex
+	// outside holds the targets already reported as leaving strm.path.
+	outside sync.Map
 }
 
 // NewReconciler creates the export service with its storage and stream source.
@@ -62,6 +64,24 @@ func entryDir(cfg *config.Config, entry *storage.Entry) string {
 	return filepath.Join(cfg.Strm.Path, entry.GetFolder())
 }
 
+// insideRoot reports whether path stays within the export tree at root. Entry
+// and file names come from the poster and may hold "..".
+func insideRoot(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// exportable is insideRoot that logs a refused target, once per target.
+func (s *Reconciler) exportable(root, target string) bool {
+	if insideRoot(root, target) {
+		return true
+	}
+	if _, seen := s.outside.LoadOrStore(target, struct{}{}); !seen {
+		s.logger.Warn().Str("target", target).Msg("strm: name leads outside strm.path, not exported")
+	}
+	return false
+}
+
 // desired returns the .strm files and sidecar downloads an entry should have.
 func (s *Reconciler) desired(entry *storage.Entry) ([]strmTarget, []*storage.File) {
 	cfg := config.Get()
@@ -74,8 +94,12 @@ func (s *Reconciler) desired(entry *storage.Entry) ([]strmTarget, []*storage.Fil
 	for _, f := range entry.GetActiveFiles() {
 		switch {
 		case utils.IsVideoFile(f.Name):
+			path := filepath.Join(dir, FileName(f.Name, cfg.Strm.KeepMediaExtension))
+			if !s.exportable(cfg.Strm.Path, path) {
+				continue
+			}
 			targets = append(targets, strmTarget{
-				path:    filepath.Join(dir, FileName(f.Name, cfg.Strm.KeepMediaExtension)),
+				path:    path,
 				content: FileURL(base, cfg.Strm.Secret, entry.InfoHash, f.ID, f.Name),
 			})
 		case cfg.Strm.SidecarsEnabled() && IsSidecar(f.Name) && f.Size > 0 && f.Size <= maxSidecar:
@@ -181,7 +205,11 @@ func (s *Reconciler) removeStale(entry *storage.Entry, targets []strmTarget, rep
 }
 
 func (s *Reconciler) syncSidecar(ctx context.Context, entry *storage.Entry, file *storage.File, rep *Report) {
-	dest := filepath.Join(entryDir(config.Get(), entry), file.Name)
+	cfg := config.Get()
+	dest := filepath.Join(entryDir(cfg, entry), file.Name)
+	if !s.exportable(cfg.Strm.Path, dest) {
+		return
+	}
 	if fi, err := os.Stat(dest); err == nil && fi.Size() == file.Size {
 		return
 	}
@@ -348,6 +376,9 @@ func (s *Reconciler) RemoveEntryAsync(entry *storage.Entry) {
 // removeEntry is the work RemoveEntryAsync runs in the background.
 func (s *Reconciler) removeEntry(cfg *config.Config, entry *storage.Entry) {
 	dir := entryDir(cfg, entry)
+	if !insideRoot(cfg.Strm.Path, dir) {
+		return
+	}
 	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".strm") {
 			return nil
@@ -377,8 +408,9 @@ func (s *Reconciler) removeEntry(cfg *config.Config, entry *storage.Entry) {
 			sidecars = nil
 		}
 		for _, name := range sidecars {
-			if _, ok := shared[name]; !ok {
-				_ = os.Remove(filepath.Join(dir, name))
+			path := filepath.Join(dir, name)
+			if _, ok := shared[name]; !ok && insideRoot(cfg.Strm.Path, path) {
+				_ = os.Remove(path)
 			}
 		}
 	}
