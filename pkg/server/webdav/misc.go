@@ -39,6 +39,16 @@ func fastEscapePath(p string) string {
 	return b.String()
 }
 
+// escapePathElement percent-encodes name as a single path element: as
+// fastEscapePath, but a '/' becomes %2F, and a name that is only "." or ".."
+// is encoded whole so a client resolving the href keeps it as a name.
+func escapePathElement(name string) string {
+	if name == "." || name == ".." {
+		return strings.Repeat("%2E", len(name))
+	}
+	return strings.ReplaceAll(fastEscapePath(name), "/", "%2F")
+}
+
 type entryItem struct {
 	escHref string // already XML-safe + percent-escaped
 	escName string
@@ -167,17 +177,23 @@ func convertToXML(cleanPath string, currentInfo *manager.FileInfo, children []ma
 		})
 	}
 
+	// Each child's href is the escaped parent plus its name escaped as one
+	// path element: joining the raw name would clean it ("..", "a//b") or
+	// split it at a '/' it holds, so the href would name another path.
+	parent := fastEscapePath(path.Join("/", cleanPath))
+	if !strings.HasSuffix(parent, "/") {
+		parent += "/"
+	}
 	for _, info := range children {
 
 		nm := info.Name()
-		// build raw href
-		href := path.Join("/", cleanPath, nm)
+		href := parent + escapePathElement(nm)
 		if info.IsDir() {
 			href += "/"
 		}
 
 		entries = append(entries, entryItem{
-			escHref: xmlEscape(fastEscapePath(href)),
+			escHref: xmlEscape(href),
 			escName: xmlEscape(nm),
 			isDir:   info.IsDir(),
 			size:    info.Size(),
