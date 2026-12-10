@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/utils"
@@ -29,7 +30,13 @@ func (m *Manager) AddNewTorrent(ctx context.Context, importReq *ImportRequest) e
 		return fmt.Errorf("arr is required")
 	}
 
-	return m.torrentSubmissions.Do(ctx, torrentSubmissionKey(importReq), func() error {
+	// Only a missing row counts as gone: a store that cannot be read must not
+	// turn repeated adds into repeated provider submissions.
+	held := func() bool {
+		_, err := m.queue.GetTorrent(importReq.Magnet.InfoHash)
+		return !errors.Is(err, appendstore.ErrKeyNotFound)
+	}
+	return m.torrentSubmissions.Do(ctx, torrentSubmissionKey(importReq), held, func() error {
 		// qBittorrent treats adding an existing hash as an idempotent success.
 		// Check again inside the singleflight call so concurrent requests cannot
 		// both pass the lookup and submit the same hash to a provider.
