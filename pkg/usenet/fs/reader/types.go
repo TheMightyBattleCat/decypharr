@@ -329,8 +329,8 @@ func (s *ReaderStats) Snapshot() map[string]int64 {
 }
 
 // noPadCtxKey marks a context as an internal verification read - ffprobe's
-// import/sweep checks, served through the WebDAV handler's internal bearer
-// token (see webdav.Handler.isInternalBearer) - that must see the real NNTP
+// import/sweep checks, served on the WebDAV handler's internal path (see
+// webdav.Handler.handleInternalFile) - that must see the real NNTP
 // failure instead of padded/patched bytes when a segment is confirmed
 // missing. Without this, padding a dead segment during ffprobe's own read
 // lets a genuinely broken grab pass validation, since the padded bytes are
@@ -340,7 +340,7 @@ type noPadCtxKey struct{}
 // ContextWithoutPadding marks ctx so SegmentFetcher.doFetch never pads or
 // serves a PAR2 patch for a confirmed-dead segment on this read - the real
 // NNTP article-not-found error propagates instead, so the reader fails
-// honestly. Real client playback (no internal token, ctx not marked) pads
+// honestly. Real client playback (ordinary path, ctx not marked) pads
 // exactly as before.
 func ContextWithoutPadding(ctx context.Context) context.Context {
 	return context.WithValue(ctx, noPadCtxKey{}, true)

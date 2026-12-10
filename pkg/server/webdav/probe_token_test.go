@@ -51,17 +51,6 @@ func TestProbeTokenRefusedOnceExpired(t *testing.T) {
 	}
 }
 
-// The process-wide internal token no longer opens the internal path: only
-// the probe tokens do, so a token copied from ffprobe's command line reads
-// one file for the life of one probe.
-func TestInternalPathRefusesProcessWideToken(t *testing.T) {
-	srv, m := newInternalServer(t)
-	config.Get().UseAuth = false
-	if resp, _ := doReq(t, http.MethodHead, srv.URL+"/__internal__/"+splitNZBID+"/"+splitFile, bearer(m.InternalToken())); resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("HEAD with the process-wide token: status %d, want 401", resp.StatusCode)
-	}
-}
-
 // The token binds the file's real name; the URL carries it escaped, as
 // ffprobe's target does.
 func TestProbeTokenMatchesEscapedName(t *testing.T) {

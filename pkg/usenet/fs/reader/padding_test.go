@@ -16,8 +16,8 @@ import (
 // central safety property: the SAME confirmed-dead segment is padded for a
 // normal read but hard-errors for a read whose context is marked via
 // ContextWithoutPadding (what the WebDAV handler does for every
-// internal-bearer-token read, i.e. every ffprobe import/sweep check - see
-// webdav.Handler.isInternalBearer). Padding must never let a broken grab
+// read on its internal path, i.e. every ffprobe import/sweep check - see
+// webdav.Handler.handleInternalFile). Padding must never let a broken grab
 // look healthy to the very check that's supposed to catch it.
 func TestDoFetchPaddingIsSuppressedForVerificationReads(t *testing.T) {
 	// NewSegmentCache reaches usenetBufferPool() -> config.Get(), which

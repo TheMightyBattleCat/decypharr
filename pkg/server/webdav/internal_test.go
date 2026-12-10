@@ -1,6 +1,7 @@
 package webdav
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/pkg/manager"
 	"github.com/sirrobot01/decypharr/pkg/storage"
+	"github.com/sirrobot01/decypharr/pkg/usenet"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -144,8 +146,8 @@ func TestInternalPathResolvesSeasonSplitByInfoHash(t *testing.T) {
 	}
 }
 
-// Only the internal token opens the path: not with auth off, not with a
-// valid WebDAV password, not with a wrong token.
+// Only a probe token opens the path: not with auth off, not with a valid
+// WebDAV password, not with a wrong token.
 func TestInternalPathRefusedWithoutToken(t *testing.T) {
 	srv, _ := newInternalServer(t)
 	target := srv.URL + "/__internal__/" + splitNZBID + "/" + splitFile
@@ -248,7 +250,9 @@ func TestInternalPathReadIsNotAClientStream(t *testing.T) {
 
 	type seen struct{ count, entry, file bool }
 	var got []seen
-	streamOpenHook = func() {
+	var verification []bool
+	streamOpenHook = func(ctx context.Context) {
+		verification = append(verification, usenet.IsVerificationRead(ctx))
 		got = append(got, seen{
 			count: m.GetActiveStreamsCount() > 0,
 			entry: m.Streaming(splitNZBID, ""),
@@ -264,15 +268,22 @@ func TestInternalPathReadIsNotAClientStream(t *testing.T) {
 	if got[0] != (seen{}) {
 		t.Fatalf("internal GET recorded a client stream while open: %+v", got[0])
 	}
+	// The probe token alone marks the read, so a dead segment is not padded.
+	if !verification[0] {
+		t.Fatal("internal GET with a probe token is not a verification read")
+	}
 
 	// Control: the same file on the ordinary path is a client stream.
-	got = nil
+	got, verification = nil, nil
 	doReq(t, http.MethodGet, srv.URL+"/__all__/"+splitParent+"/"+splitFile, nil)
 	if len(got) != 1 {
 		t.Fatalf("__all__ GET: stream opened %d times, want 1", len(got))
 	}
 	if got[0] != (seen{true, true, true}) {
 		t.Fatalf("__all__ GET: stream not recorded while open: %+v", got[0])
+	}
+	if verification[0] {
+		t.Fatal("__all__ GET is marked as a verification read")
 	}
 	if n := m.GetActiveStreamsCount(); n != 0 {
 		t.Fatalf("stream record left after the GET returned: %d", n)

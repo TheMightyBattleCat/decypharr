@@ -2071,7 +2071,7 @@ func (u *Usenet) ClearFailedEntry(nzoID string) {
 // ContextForVerificationRead marks ctx so the segment fetcher treats a
 // confirmed-dead segment as a hard failure instead of padding/patching it -
 // see reader.ContextWithoutPadding. Callers pass the returned context into
-// Stream for internal-bearer-token reads (ffprobe import/sweep checks), so a
+// Stream for probe-token reads (ffprobe import/sweep checks), so a
 // broken grab can never look healthy by way of the very padding that makes
 // it playable during real playback.
 func ContextForVerificationRead(ctx context.Context) context.Context {

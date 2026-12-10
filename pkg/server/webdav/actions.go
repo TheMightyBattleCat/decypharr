@@ -86,9 +86,6 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleDownload(info *manager.FileInfo, w http.ResponseWriter, r *http.Request) {
-	if h.isInternalBearer(r) {
-		r = r.WithContext(verificationReadContext(r.Context(), info.InfoHash(), info.Name()))
-	}
 	etag := fmt.Sprintf("\"%x-%x\"", info.ModTime().Unix(), info.Size())
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Last-Modified", info.ModTime().UTC().Format(http.TimeFormat))

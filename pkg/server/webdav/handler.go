@@ -1,7 +1,6 @@
 package webdav
 
 import (
-	"crypto/subtle"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -283,21 +282,4 @@ func isReadMethod(method string) bool {
 		return true
 	}
 	return false
-}
-
-// isInternalBearer reports whether the request carries the manager's
-// process-wide internal token. No caller sends it any more: our own ffprobe
-// checks use per-probe tokens on the internal path (handleInternalFile), and
-// the auth middleware no longer accepts this token. Only handleDownload still
-// looks at it, to serve such a read as a verification read.
-func (h *Handler) isInternalBearer(r *http.Request) bool {
-	token := h.manager.InternalToken()
-	if token == "" {
-		return false
-	}
-	after, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(after), []byte(token)) == 1
 }

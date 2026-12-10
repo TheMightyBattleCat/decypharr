@@ -1,6 +1,7 @@
 package webdav
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,8 +12,8 @@ import (
 )
 
 // streamOpenHook, when set, runs in streamResponse after the stream record
-// is made and before the body is read. Tests only.
-var streamOpenHook func()
+// is made and before the body is read, with the request's context. Tests only.
+var streamOpenHook func(context.Context)
 
 func (h *Handler) StreamResponse(entry *storage.Entry, info *manager.FileInfo, w http.ResponseWriter, r *http.Request) error {
 	return h.streamResponse(entry, info.Name(), info.Size(), w, r, true)
@@ -62,7 +63,7 @@ func (h *Handler) streamResponse(entry *storage.Entry, name string, size int64, 
 		}
 	}
 	if streamOpenHook != nil {
-		streamOpenHook()
+		streamOpenHook(r.Context())
 	}
 
 	headersWritten := false

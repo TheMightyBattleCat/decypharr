@@ -2,9 +2,7 @@ package manager
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/tls"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -87,14 +85,6 @@ type Manager struct {
 
 	// mountRefresh refreshes the mount after entry-store changes.
 	mountRefresh *mountRefresher
-
-	// internalToken is a random, in-memory, per-process credential the repair
-	// sweep's ffprobe check presents to the WebDAV auth middleware instead of
-	// the user's WebDAV password: that password is only ever stored as a
-	// bcrypt hash, so there is no plaintext credential available to hand to an
-	// external process. Regenerated (and any prior value invalidated) on
-	// every restart; never persisted.
-	internalToken string
 
 	// probeTokens are the per-probe bearer tokens our own ffprobe checks
 	// present on the internal WebDAV path (see probe_token.go).
@@ -245,19 +235,7 @@ func New() (*Manager, error) {
 		debridSpeedTestResults: xsync.NewMap[string, debridTypes.SpeedTestResult](),
 		activeStreams:          xsync.NewMap[string, *ActiveStream](),
 		processingEntries:      xsync.NewMap[string, struct{}](),
-		internalToken:          generateInternalToken(),
 		torrentSubmissions:     newTorrentSubmissionGate(torrentSubmissionDedupWindow),
-	}
-
-	if instance.internalToken == "" {
-		// Defense-in-depth: generateInternalToken only returns "" on a
-		// crypto/rand failure, which should never happen. If it does, the
-		// sweep's ffprobe reads carry no bearer, webdav.Handler.isInternalBearer
-		// never matches, and ContextForVerificationRead is never activated -
-		// so dead segments get papered over by padding/PAR2 during the very
-		// read meant to catch them. Fire loudly at startup rather than
-		// degrade sweep accuracy silently.
-		instance.logger.Warn().Msg("internal bearer token is empty; sweep ffprobe verification reads will not be identified as internal")
 	}
 
 	instance.init()
@@ -763,24 +741,6 @@ func (m *Manager) Uptime() time.Duration {
 
 func (m *Manager) StartTime() time.Time {
 	return m.startTime
-}
-
-// InternalToken returns the process-lifetime bearer credential the WebDAV
-// auth middleware accepts in place of the (unrecoverable, bcrypt-hashed)
-// WebDAV password. Used by the repair sweep's ffprobe check to authenticate
-// its own reads when WebDAV auth is enabled.
-func (m *Manager) InternalToken() string {
-	return m.internalToken
-}
-
-// generateInternalToken creates a random, per-process token. Never persisted;
-// a fresh value is generated on every restart.
-func generateInternalToken() string {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		return ""
-	}
-	return hex.EncodeToString(b)
 }
 
 // CRUD operations

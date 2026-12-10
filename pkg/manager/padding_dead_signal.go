@@ -28,8 +28,8 @@ func ContextWithDeadSignal(ctx context.Context, sig *DeadSegmentSignal) context.
 // WebDAV endpoint, so a context value the caller sets never reaches the
 // fetcher. Instead the caller registers a *DeadSegmentSignal keyed by
 // (infoHash, fileName) for the life of its probe, and the WebDAV handler looks
-// it up when it recognises the internal bearer token and attaches it to the
-// request context the fetcher sees (see webdav.handleDownload). The fetcher
+// it up for a probe-token read and attaches it to the request context the
+// fetcher sees (see webdav.verificationReadContext). The fetcher
 // trips it on a confirmed-dead segment; the caller then reads Detected().
 //
 // Two probes of one file can overlap (a manual recheck during the sweep, an
@@ -102,7 +102,7 @@ func unregisterDeadSignal(infoHash, fileName string, sig *DeadSegmentSignal) {
 // DeadSignalForVerificationRead returns the signal a verification read of
 // infoHash/fileName carries - tripping it trips every probe registered for
 // the file - or nil when none is. Called by the WebDAV handler on an
-// internal-bearer (ffprobe verification) read.
+// probe-token (ffprobe verification) read.
 func DeadSignalForVerificationRead(infoHash, fileName string) *DeadSegmentSignal {
 	deadSignalMu.Lock()
 	defer deadSignalMu.Unlock()
