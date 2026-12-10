@@ -233,6 +233,20 @@ func (m *Manager) StartWorker(ctx context.Context) error {
 		}
 	}
 
+	// Daily retry of torrent entries marked Bad (all their re-inserts
+	// failed): a debrid may have the torrent cached again.
+	if m.fixer != nil {
+		if jd, err := utils.ConvertToJobDef(badEntryRetryTime); err != nil {
+			m.logger.Error().Err(err).Msg("Failed to convert bad entry retry time to job definition")
+		} else if _, err := m.scheduler.NewJob(jd, gocron.NewTask(func() {
+			m.retryBadEntries(ctx, badEntryRetryLimit)
+		}), gocron.WithContext(ctx), gocron.WithName("bad-entry-retry")); err != nil {
+			m.logger.Error().Err(err).Msg("Failed to create bad entry retry job")
+		} else {
+			m.logger.Debug().Msgf("Bad entry retry job scheduled daily at %s", badEntryRetryTime)
+		}
+	}
+
 	// Arr monitoring job
 	if jd, err := utils.ConvertToJobDef("10s"); err != nil {
 		m.logger.Error().Err(err).Msg("Failed to convert arr monitoring interval to job definition")

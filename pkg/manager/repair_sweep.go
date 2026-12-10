@@ -580,7 +580,8 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 
 	broken := r.brokenFiles(c, results)
 	final := rollupStatus(results)
-	unchecked := anyUsenetUnchecked(results)
+	deferred := anyReinsertDeferred(results)
+	unchecked := anyUsenetUnchecked(results) || deferred
 
 	h.Status = final
 	h.FileCount = len(names)
@@ -631,11 +632,15 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 		h.Dirty = true
 		h.DirtyReason = "volumes reordered in place"
 	} else if unchecked {
-		// No news server answered for at least one file: nothing was
-		// verified for it, so the next sweep checks it again.
+		// No news server answered for at least one file, or a provider
+		// could not answer its re-insert: nothing was verified for it, so
+		// the next sweep checks it again.
 		h.NextCheckDueAt = h.LastCheckedAt
 		h.Dirty = true
 		h.DirtyReason = "no news server answered the availability check"
+		if deferred {
+			h.DirtyReason = "the provider did not answer the re-insert"
+		}
 	}
 
 	r.saveHealth(h)
@@ -1294,9 +1299,26 @@ func (r *Repair) probeTorrentFileByUnrestrict(ctx context.Context, entry *storag
 	return res
 }
 
+// reasonReinsertDeferred is a broken torrent file whose re-insert got no
+// answer from the provider (an outage, full download slots, a cancelled
+// request): neither healthy nor broken until a later sweep tries again.
+const reasonReinsertDeferred = "reinsert_deferred"
+
+// anyReinsertDeferred reports whether an entry's heal left a file waiting
+// for a provider that could not answer the re-insert.
+func anyReinsertDeferred(results []fileResult) bool {
+	for _, res := range results {
+		if res.reason == reasonReinsertDeferred {
+			return true
+		}
+	}
+	return false
+}
+
 // autoHealResults walks broken torrent infohashes and tries one re-insert per
 // infohash (singleflighted). On success, every file in that infohash group is
-// marked healthy.
+// marked healthy; when the provider could not answer, the group is left
+// unchecked (reasonReinsertDeferred) rather than broken.
 func (r *Repair) autoHealResults(ctx context.Context, results []fileResult, heal *healCache) {
 	byHash := make(map[string][]int)
 	for i, res := range results {
@@ -1317,6 +1339,14 @@ func (r *Repair) autoHealResults(ctx context.Context, results []fileResult, heal
 			return r.manager.ReinsertEntry(ctx, entry)
 		})
 		if err != nil {
+			if isTransientReinsertError(err) {
+				// The provider could not answer the re-insert: no
+				// verdict, so no re-grab. The next sweep tries again.
+				for _, i := range indices {
+					results[i].broken = false
+					results[i].reason = reasonReinsertDeferred
+				}
+			}
 			continue
 		}
 		for _, i := range indices {
