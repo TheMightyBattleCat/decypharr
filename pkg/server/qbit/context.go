@@ -8,9 +8,9 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/pkg/arr"
+	"github.com/sirrobot01/decypharr/pkg/manager"
 )
 
 type contextKey string
@@ -205,22 +205,44 @@ func (q *QBit) authenticate(category, username, password string) (*arr.Arr, erro
 	return a, nil
 }
 
-func hashesContext(next http.Handler) http.Handler {
+// hashesContext reads the request's hashes: any number of values, each one
+// hash or several joined by '|'. A lone "all" stands for the torrents of the
+// request's category; with no category it stands for none.
+func (q *QBit) hashesContext(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_hashes := chi.URLParam(r, "hashes")
+		_ = r.ParseForm()
+		values := r.Form["hashes"]
 		var hashes []string
-		if _hashes != "" {
-			hashes = strings.Split(_hashes, "|")
+		for _, value := range values {
+			for hash := range strings.SplitSeq(value, "|") {
+				if hash = strings.TrimSpace(hash); hash != "" {
+					hashes = append(hashes, hash)
+				}
+			}
 		}
-		if hashes == nil {
-			// GetReader hashes from form
-			_ = r.ParseForm()
-			hashes = r.Form["hashes"]
+		if len(hashes) == 1 && hashes[0] == "all" {
+			hashes = q.categoryHashes(getCategory(r.Context()))
 		}
-		for i, hash := range hashes {
-			hashes[i] = strings.TrimSpace(hash)
+		// An empty list means "no filter" to Queue.ListFilter, so hashes
+		// that name nothing must not become one.
+		if len(hashes) == 0 && len(values) > 0 {
+			hashes = []string{""}
 		}
 		ctx := context.WithValue(r.Context(), hashesKey, hashes)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// categoryHashes lists the torrents /torrents/info shows for category.
+func (q *QBit) categoryHashes(category string) []string {
+	if category == "" {
+		return nil
+	}
+	var hashes []string
+	for _, t := range q.manager.Queue().ListFilter(category, config.ProtocolTorrent, "", nil, "", false) {
+		if !manager.IsSplitSeason(t) {
+			hashes = append(hashes, t.InfoHash)
+		}
+	}
+	return hashes
 }
