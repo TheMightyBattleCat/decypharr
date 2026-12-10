@@ -289,7 +289,8 @@ func (r *Repair) Start(ctx context.Context) error {
 }
 
 // scheduleLocked (re)registers the sweep and stop-schedule jobs from the live
-// config, leaving a running sweep alone. Caller holds r.mu.
+// config, leaving a running sweep alone. Both are registered or neither: a
+// sweep without its stop schedule would never be stopped. Caller holds r.mu.
 func (r *Repair) scheduleLocked() error {
 	r.scheduler.RemoveByTags(repairSchedulerTag, repairStopSchedulerTag)
 	r.scheduled = false
@@ -308,6 +309,13 @@ func (r *Repair) scheduleLocked() error {
 	if err != nil {
 		return fmt.Errorf("invalid repair schedule %q: %w", cfg.Schedule, err)
 	}
+	var stopJD gocron.JobDefinition
+	stopSchedule := strings.TrimSpace(cfg.StopSchedule)
+	if stopSchedule != "" {
+		if stopJD, err = utils.ConvertToJobDef(stopSchedule); err != nil {
+			return fmt.Errorf("invalid repair stop schedule %q: %w", stopSchedule, err)
+		}
+	}
 
 	if _, err := r.scheduler.NewJob(jd,
 		gocron.NewTask(func() {
@@ -322,18 +330,17 @@ func (r *Repair) scheduleLocked() error {
 	r.scheduled = true
 	r.logger.Info().Str("schedule", cfg.Schedule).Msg("Repair sweep scheduled")
 
-	if stopSchedule := strings.TrimSpace(cfg.StopSchedule); stopSchedule != "" {
-		stopJD, err := utils.ConvertToJobDef(stopSchedule)
-		if err != nil {
-			return fmt.Errorf("invalid repair stop schedule %q: %w", stopSchedule, err)
-		}
+	if stopSchedule != "" {
 		if _, err := r.scheduler.NewJob(stopJD,
 			gocron.NewTask(func() {
 				r.stopActiveRepairSweep()
 			}),
 			gocron.WithTags(repairStopSchedulerTag),
 		); err != nil {
-			return fmt.Errorf("failed to register repair stop schedule: %w", err)
+			// A zero interval parses, and is refused only here.
+			r.scheduler.RemoveByTags(repairSchedulerTag)
+			r.scheduled = false
+			return fmt.Errorf("failed to register repair stop schedule %q: %w", stopSchedule, err)
 		}
 		r.stopScheduled = true
 		r.logger.Info().Str("stop_schedule", stopSchedule).Msg("Repair sweep stop schedule registered")

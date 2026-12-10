@@ -176,29 +176,53 @@ func TestRepairStopScheduleWithNoSweepDoesNothing(t *testing.T) {
 	}
 }
 
-// A stop schedule that is neither a time nor an interval is refused, naming
-// it, and no stop job is registered; with repair off neither job is.
+// A stop schedule that is neither a time nor an interval, or an interval of
+// zero, is refused, naming it, and neither job is registered: a sweep without
+// its stop would never be stopped. The same on a re-apply over a good one.
+// With nothing scheduled the repair window is open, as with repair off; with
+// repair off neither job is registered.
 func TestRepairStopScheduleRefusals(t *testing.T) {
-	f, err := newStopJobRepair(t, "whenever")
-	if err == nil || !strings.Contains(err.Error(), "stop schedule") || !strings.Contains(err.Error(), "whenever") {
-		t.Fatalf("Start with a bad stop schedule: %v, want it refused by name", err)
-	}
-	if _, ok := f.nextRuns(t)[repairStopSchedulerTag]; ok {
-		t.Fatal("a stop job was registered for a bad stop schedule")
-	}
-	f.r.mu.Lock()
-	stopScheduled := f.r.stopScheduled
-	f.r.mu.Unlock()
-	if stopScheduled {
-		t.Fatal("stopScheduled set for a bad stop schedule")
-	}
+	for _, bad := range []string{"whenever", "0s"} {
+		t.Run(bad, func(t *testing.T) {
+			f, err := newStopJobRepair(t, bad)
+			refused := func(when string, err error) {
+				t.Helper()
+				if err == nil || !strings.Contains(err.Error(), "stop schedule") || !strings.Contains(err.Error(), bad) {
+					t.Fatalf("%s with a bad stop schedule: %v, want it refused by name", when, err)
+				}
+				if next := f.nextRuns(t); len(next) != 0 {
+					t.Fatalf("%s: jobs %v, want none", when, next)
+				}
+				f.r.mu.Lock()
+				scheduled, stopScheduled := f.r.scheduled, f.r.stopScheduled
+				f.r.mu.Unlock()
+				if scheduled || stopScheduled {
+					t.Fatalf("%s: scheduled %v, stopScheduled %v; want neither", when, scheduled, stopScheduled)
+				}
+				if !f.r.repairWindowOpen() {
+					t.Fatalf("%s: repair window closed with nothing scheduled", when)
+				}
+			}
+			refused("Start", err)
 
-	config.Get().Repair.StopSchedule = "06:00"
-	config.Get().Repair.Enabled = false
-	if err := f.r.ApplyConfig(); err != nil {
-		t.Fatalf("ApplyConfig with repair off: %v", err)
-	}
-	if n := len(f.sched.Jobs()); n != 0 {
-		t.Fatalf("jobs with repair off = %d, want 0", n)
+			config.Get().Repair.StopSchedule = "06:00"
+			if err := f.r.ApplyConfig(); err != nil {
+				t.Fatalf("ApplyConfig with a good stop schedule: %v", err)
+			}
+			if n := len(f.sched.Jobs()); n != 2 {
+				t.Fatalf("jobs with a good stop schedule = %d, want 2", n)
+			}
+			config.Get().Repair.StopSchedule = bad
+			refused("ApplyConfig", f.r.ApplyConfig())
+
+			config.Get().Repair.StopSchedule = "06:00"
+			config.Get().Repair.Enabled = false
+			if err := f.r.ApplyConfig(); err != nil {
+				t.Fatalf("ApplyConfig with repair off: %v", err)
+			}
+			if n := len(f.sched.Jobs()); n != 0 {
+				t.Fatalf("jobs with repair off = %d, want 0", n)
+			}
+		})
 	}
 }
