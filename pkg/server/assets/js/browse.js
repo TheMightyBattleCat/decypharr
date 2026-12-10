@@ -922,7 +922,13 @@ class FileBrowser {
                 body: JSON.stringify({ids})
             });
             if (!response.ok) throw new Error('Failed to delete selected items');
-            window.decypharrUtils.createToast(`Deleted ${ids.length} item(s)`, 'success');
+            const result = await response.json();
+            const notFound = result.not_found.length;
+            const failed = result.failed.length;
+            let message = `Deleted ${result.deleted.length} item(s)`;
+            if (notFound) message += `, ${notFound} already gone`;
+            if (failed) message += `, ${failed} failed`;
+            window.decypharrUtils.createToast(message, failed ? 'warning' : 'success');
             this.clearSelection();
             this.refresh();
         } catch (error) {

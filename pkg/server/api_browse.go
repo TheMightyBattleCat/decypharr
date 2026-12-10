@@ -363,17 +363,14 @@ func (s *Server) handleBatchDeleteBrowseTorrents(w http.ResponseWriter, r *http.
 	if s.preActionRefused(w, r, backup.ActionDeleteEntries) {
 		return
 	}
-	if err := s.manager.DeleteTorrents(req.IDs, true); err != nil {
-		s.logger.Error().Err(err).Msg("Failed to delete torrents")
-		http.Error(w, "Failed to delete torrents", http.StatusInternalServerError)
-		return
+	// An error status only when every id failed: otherwise the lists say
+	// what happened to each one.
+	res := s.manager.DeleteTorrents(req.IDs, true)
+	status := http.StatusOK
+	if len(res.Failed) == len(req.IDs) {
+		status = http.StatusInternalServerError
 	}
-
-	utils.JSONResponse(w, map[string]any{
-		"success": true,
-		"message": "Torrents deleted successfully",
-		"count":   len(req.IDs),
-	}, http.StatusOK)
+	utils.JSONResponse(w, res, status)
 }
 
 // handleStaleNZBsPreview classifies every NZB entry and returns the ones

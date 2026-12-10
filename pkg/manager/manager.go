@@ -17,6 +17,7 @@ import (
 	"github.com/go-co-op/gocron/v2"
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/logger"
 	"github.com/sirrobot01/decypharr/internal/utils"
@@ -927,13 +928,41 @@ func (m *Manager) deleteEntry(infohash string, removePlacements bool) error {
 	return nil
 }
 
-func (m *Manager) DeleteTorrents(infohashes []string, removeFromDebrid bool) error {
+// BatchDeleteResult says what DeleteTorrents did with each id it was given.
+type BatchDeleteResult struct {
+	Deleted  []string `json:"deleted"`
+	NotFound []string `json:"not_found"`
+	Failed   []string `json:"failed"`
+}
+
+// DeleteTorrents deletes every listed entry. An id that is not stored, or one
+// that fails to delete, does not stop the ids after it.
+func (m *Manager) DeleteTorrents(infohashes []string, removeFromDebrid bool) BatchDeleteResult {
+	// Empty slices, not nil: the API answers [] rather than null.
+	res := BatchDeleteResult{Deleted: []string{}, NotFound: []string{}, Failed: []string{}}
 	for _, infohash := range infohashes {
-		if err := m.DeleteEntry(infohash, removeFromDebrid); err != nil {
-			return err
+		err := m.deleteEntry(infohash, removeFromDebrid)
+		switch {
+		case err == nil:
+			res.Deleted = append(res.Deleted, infohash)
+		case errors.Is(err, appendstore.ErrKeyNotFound):
+			res.NotFound = append(res.NotFound, infohash)
+		default:
+			m.logger.Error().Err(err).Str("infohash", infohash).Msg("Failed to delete entry")
+			res.Failed = append(res.Failed, infohash)
 		}
 	}
-	return nil
+	// Once for the whole batch. A failed delete may have removed the entry
+	// before its error, so it counts too.
+	if len(res.Deleted)+len(res.Failed) > 0 {
+		m.InvalidateEntryCache()
+		go func() {
+			if err := m.RefreshMount(); err != nil {
+				m.logger.Error().Err(err).Msg("Mount refresh after entry deletion failed")
+			}
+		}()
+	}
+	return res
 }
 
 // SubmitJob submits an import to the unified active-download queue.
