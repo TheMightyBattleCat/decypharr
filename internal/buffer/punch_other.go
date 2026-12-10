@@ -10,3 +10,6 @@ import "os"
 // in place on re-write, so correctness is preserved. Only the eager RAM/disk
 // reclamation optimization is unavailable here.
 func punchHole(_ *os.File, _, _ int64) error { return nil }
+
+// fsBlockSize is 0 here: no hole is punched, so there is no unit to align to.
+func fsBlockSize(_ *os.File) int64 { return 0 }

@@ -174,6 +174,10 @@ type Buffer struct {
 	// elsewhere, that is every discard. Guarded by mu.
 	onDisk *rangeSet
 
+	// punchAlign is the block size of the file system holding file, the
+	// unit a hole punch frees; 0 where holes are not punched.
+	punchAlign int64
+
 	// range carries stateFastDisk, ReadAt bypasses mu, the range tree,
 	// and the block map and just pread's — matching baseline's hot path
 	// exactly. Transitions are written under mu but read lock-free, so
@@ -277,6 +281,8 @@ func newBuffer(p *Pool, cfg Config) (*Buffer, error) {
 		maxBytes: cfg.MemorySize,
 		ranges:   newRangeSet(),
 		onDisk:   newRangeSet(),
+
+		punchAlign: fsBlockSize(file),
 	}
 	if cfg.TotalSize > 0 {
 		n := int((cfg.TotalSize + blockSize - 1) / blockSize)
@@ -646,6 +652,7 @@ func (b *Buffer) discard(off, length int64) int64 {
 	}
 	// Only bytes that reached the file need releasing from it.
 	hadDisk := b.onDisk.remove(off, length) > 0
+	punchLen := b.punchLengthLocked(off, end)
 	// Recompute fast-path state for every block this discard touched —
 	// any FastDisk block whose disk bytes we're punching must drop back
 	// to the slow path so readers don't pread the soon-to-be-hole.
@@ -666,7 +673,7 @@ func (b *Buffer) discard(off, length int64) int64 {
 
 	// Punch on disk outside the lock — file ops are thread-safe and the
 	// caller doesn't want to block other RAM-only readers behind a syscall.
-	if err := punchHole(b.file, off, length); err == nil {
+	if err := punchHole(b.file, off, punchLen); err == nil {
 		b.statsPunches.Add(1)
 		b.statsReclaimed.Add(removed)
 	}
@@ -674,6 +681,29 @@ func (b *Buffer) discard(off, length int64) int64 {
 	// punchHole reclaims the disk bytes, this reclaims the kernel RAM.
 	adviseDontNeed(b.file, off, length)
 	return removed
+}
+
+// punchLengthLocked is how much to punch for a discard of [off, end). A
+// punch frees only whole file-system blocks and zeroes a partial one, so a
+// range ending inside a block leaves that block allocated. When the discard
+// reaches the buffer's TotalSize, the rest of that block lies past the end
+// of the data, so the punch runs on to the block's end (FALLOC_FL_KEEP_SIZE
+// allows a punch past the end of the file), unless something present lies
+// there (a TotalSize that was only an estimate can be overrun). Interior
+// edges are left as they are: the rest of their block may be a neighbour's
+// data, or a write-through still in flight outside the lock.
+// Caller holds b.mu.
+func (b *Buffer) punchLengthLocked(off, end int64) int64 {
+	length := end - off
+	total, unit := b.cfg.TotalSize, b.punchAlign
+	if total <= 0 || unit <= 0 || end < total || end%unit == 0 {
+		return length
+	}
+	tail := (end/unit + 1) * unit
+	if b.ranges.anyPresent(end, tail-end) {
+		return length
+	}
+	return tail - off
 }
 
 // punchBehindWindow reclaims disk by punching every present range below
