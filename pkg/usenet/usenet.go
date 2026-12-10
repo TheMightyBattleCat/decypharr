@@ -786,6 +786,25 @@ func (u *Usenet) RefreshRepairedSegments(nzoID, filename string, segIdx []int) b
 	return true
 }
 
+// RefreshPaddedSegments makes a live reader of filename fetch again every
+// segment it holds as zero-fill (see reader.StreamingReader.
+// RefetchPaddedSegments), for when the overlay's records of those pads were
+// just removed. Returns how many it dropped; 0 when no reader is open.
+func (u *Usenet) RefreshPaddedSegments(nzoID, filename string) int {
+	if u == nil || u.fs == nil {
+		return 0
+	}
+	entry, ok := u.fs.Load(fsKey(nzoID, filename))
+	if !ok {
+		return 0
+	}
+	sr := entry.streaming.Load()
+	if sr == nil {
+		return 0
+	}
+	return sr.RefetchPaddedSegments()
+}
+
 // releaseFS releases an fs entry using a pre-computed key (avoids redundant allocation).
 func (u *Usenet) releaseFS(key string) {
 	entry, ok := u.fs.Load(key)

@@ -852,6 +852,27 @@ func (sr *StreamingReader) RefetchSegments(segIdx []int) {
 	}
 }
 
+// RefetchPaddedSegments marks every cached segment that holds the overlay's
+// zero-fill (its padded bit set) Empty, so the next read fetches it again,
+// and returns how many it dropped. It is for a records clear: once the
+// overlay's dead/padded records for the file are gone, a pad left in this
+// cache would be streamed into the DFS again, unmarked, and kept there.
+// Unlike RefetchSegments it marks nothing patched: a clear has no patch to
+// serve, so the next fetch asks the providers.
+func (sr *StreamingReader) RefetchPaddedSegments() int {
+	if sr.fetcher == nil || sr.closed.Load() {
+		return 0
+	}
+	n := 0
+	for i := range sr.cache.SegmentCount() {
+		if sr.fetcher.isPadded(i) && sr.cache.GetState(i) == StateOnDisk {
+			sr.cache.invalidateForRefetch(i)
+			n++
+		}
+	}
+	return n
+}
+
 // Release drops from the scratch cache every segment that lies wholly inside
 // [off, off+length), and returns how many it dropped. It is for a caller
 // that has just copied those bytes somewhere durable (the DFS cache): the

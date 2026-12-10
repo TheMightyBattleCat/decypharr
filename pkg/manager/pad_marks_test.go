@@ -276,3 +276,61 @@ func TestOverlayRecordsRemovedForgetPadsInSplitSeasonFolder(t *testing.T) {
 		t.Errorf("ForgetCachedRange calls = %d, want 4 (two pads in two folders)", n)
 	}
 }
+
+// Removing a file's overlay records drops the live reader's zero-filled
+// slots before the DFS cache's marks are forgotten. The marks are the only
+// note of a pad the records no longer describe: forgetting them while the
+// reader still holds that pad lets the DFS stream it again and keep it,
+// unmarked, for good.
+func TestOverlayRecordsRemovedRefreshReaderPadsBeforeForget(t *testing.T) {
+	cases := []struct {
+		name   string
+		remove func(t *testing.T, m *Manager)
+	}{
+		{"DeleteFile", func(t *testing.T, m *Manager) {
+			if removed, err := m.usenet.OverlayDeleteFile(padNZB, padFile); err != nil || !removed {
+				t.Fatalf("OverlayDeleteFile = %v, %v", removed, err)
+			}
+		}},
+		{"ClearFileDamage", func(t *testing.T, m *Manager) {
+			if _, err := m.usenet.OverlayClearFileDamage(padNZB, padFile); err != nil {
+				t.Fatalf("OverlayClearFileDamage: %v", err)
+			}
+		}},
+		{"DeleteEntry", func(t *testing.T, m *Manager) {
+			if err := m.usenet.OverlayDeleteEntry(padNZB); err != nil {
+				t.Fatalf("OverlayDeleteEntry: %v", err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _, rec, _ := newPadMarksManager(t)
+			type refresh struct {
+				nzbID, file  string
+				forgotBefore int
+			}
+			var mu sync.Mutex
+			var got []refresh
+			orig := refreshPaddedSegments
+			refreshPaddedSegments = func(u *usenet.Usenet, nzbID, file string) int {
+				mu.Lock()
+				got = append(got, refresh{nzbID, file, len(rec.paddedCalls())})
+				mu.Unlock()
+				return orig(u, nzbID, file)
+			}
+			t.Cleanup(func() { refreshPaddedSegments = orig })
+
+			tc.remove(t, m)
+
+			mu.Lock()
+			defer mu.Unlock()
+			if want := []refresh{{padNZB, padFile, 0}}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("reader pad refreshes = %+v, want %+v (one, before any ForgetPaddedRanges)", got, want)
+			}
+			if n := len(rec.paddedCalls()); n != 1 {
+				t.Fatalf("ForgetPaddedRanges calls = %d, want 1", n)
+			}
+		})
+	}
+}

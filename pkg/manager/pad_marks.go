@@ -106,6 +106,12 @@ var padMarksManifest = func(u *usenet.Usenet, nzbID string) (*overlay.Manifest, 
 	return u.OverlayManifest(nzbID)
 }
 
+// refreshPaddedSegments drops a live reader's zero-filled slots for
+// onOverlayDamageCleared; a var so tests can see when it runs.
+var refreshPaddedSegments = func(u *usenet.Usenet, nzbID, file string) int {
+	return u.RefreshPaddedSegments(nzbID, file)
+}
+
 // padRangeCacheEntry is one file's entry in Manager.padRangeCache: its pad
 // output ranges, the record set (segment indices) they were built from, and
 // the manifest generation they were read at.
@@ -120,11 +126,14 @@ type padRangeCacheEntry struct {
 // dead/padded records, the only note of where a viewer was served
 // zero-fill. While the NZB record still loads, the cached copies of those
 // segments are invalidated as a PAR2 repair does (live reader first, then
-// the DFS ranges, then once more after a delay). Then every range the DFS
-// cache marked as zero-fill for the file is forgotten, which also covers
-// pads the records no longer describe. An entry whose record is already
-// gone resolves no cache folder and is left alone: its sidecars carry its
-// InfoHash, so a later grab under the same name discards them anyway.
+// the DFS ranges, then once more after a delay). Then the live reader drops
+// every slot it holds as zero-fill, and every range the DFS cache marked as
+// zero-fill for the file is forgotten: together they cover pads the records
+// no longer describe, which the DFS would otherwise stream again from the
+// reader's still-padded slots and keep, unmarked. An entry whose record is
+// already gone resolves no cache folder and is left alone: its sidecars
+// carry its InfoHash, so a later grab under the same name discards them
+// anyway.
 func (m *Manager) onOverlayDamageCleared(nzbID string, removed map[string][]overlay.DeadSegment) {
 	if m == nil || m.usenet == nil || len(removed) == 0 {
 		return
@@ -140,6 +149,11 @@ func (m *Manager) onOverlayDamageCleared(nzbID string, removed map[string][]over
 		if nzb, nerr := m.usenet.GetNZB(nzbID); nerr == nil && nzb != nil {
 			m.par2Repair.invalidateCachedRanges(nzb, nzbID, entry.Name, removed)
 		}
+	}
+	// Before the forget below, as invalidateRepaired orders it: forgetting
+	// first lets a read re-stream a pad the reader still holds.
+	for file := range removed {
+		refreshPaddedSegments(m.usenet, nzbID, file)
 	}
 	mgr := m.MountManager()
 	if mgr == nil {
