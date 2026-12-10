@@ -81,6 +81,7 @@ func (m *Manager) HandleArrWebhookCleanup(ev ArrWebhookEvent) (action string, en
 	if entry == nil {
 		return "no-match", "", ""
 	}
+	entry = m.splitSeasonOwner(entry, fileName)
 	entryName = entry.Name
 
 	// Usenet-only guard, applied before anything is touched, regardless of
@@ -110,6 +111,31 @@ func (m *Manager) HandleArrWebhookCleanup(ev ArrWebhookEvent) (action string, en
 	}
 
 	return m.webhookTeardownAfterRemoval(infoHash, entryName), entryName, matchedBy
+}
+
+// splitSeasonOwner returns the season split out of pack that holds
+// fileName, or pack itself when none does (an unsplit entry, a season
+// already deleted, or no file named). The Arr knows only the pack's id, and
+// a season's folder resolves by name to the pack too, so a webhook about a
+// season's episode resolves the pack; the season is what serves the file.
+func (m *Manager) splitSeasonOwner(pack *storage.Entry, fileName string) *storage.Entry {
+	if fileName == "" || IsSplitSeason(pack) {
+		return pack
+	}
+	for n := 1; n < 100; n++ {
+		h := generateSeasonHash(pack.InfoHash, n)
+		if ok, _ := m.storage.Exists(h); !ok {
+			continue
+		}
+		season, err := m.GetEntry(h)
+		if err != nil || season == nil {
+			continue
+		}
+		if f := season.Files[fileName]; f != nil && f.InfoHash == pack.InfoHash {
+			return season
+		}
+	}
+	return pack
 }
 
 // webhookTeardownAfterRemoval finishes a webhook delete once the file or

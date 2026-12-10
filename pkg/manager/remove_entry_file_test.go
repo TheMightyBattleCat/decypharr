@@ -194,6 +194,91 @@ func TestArrWebhookSplitSeasonDeleteKeepsOtherSeason(t *testing.T) {
 	})
 }
 
+// The Arr knows only the pack's id: a webhook naming it for a season's
+// episode removes the file from the season that serves it, not from the
+// pack's record, and the pack goes with its last season.
+func TestArrWebhookPackIDDeletesFromTheSplitSeason(t *testing.T) {
+	m := newTestManager(t)
+	parent, s1, s2 := addSplitPack(t, m)
+	const ep = "Multi.Show.S02E01.mkv"
+
+	action, name, matchedBy := m.HandleArrWebhookCleanup(ArrWebhookEvent{DownloadID: parent.InfoHash, FileName: ep})
+	if action != "file-removed" || name != s2.Name || matchedBy != "downloadId" {
+		t.Errorf("webhook = %q %q %q, want file-removed on %s by downloadId", action, name, matchedBy, s2.Name)
+	}
+	got, err := m.GetEntry(s2.InfoHash)
+	if err != nil {
+		t.Fatalf("season 2 is gone: %v", err)
+	}
+	if f := got.Files[ep]; f == nil || !f.Deleted {
+		t.Errorf("season 2's record still serves %s: %+v", ep, f)
+	}
+	item, err := m.storage.GetEntryItem(s2.Name)
+	if err != nil {
+		t.Fatalf("season 2's item is gone: %v", err)
+	}
+	if f := item.Files[ep]; f == nil || !f.Deleted {
+		t.Errorf("season 2's folder still serves %s: %+v", ep, f)
+	}
+	if f := item.Files["Multi.Show.S02E02.mkv"]; f == nil || f.Deleted {
+		t.Errorf("season 2's other episode is no longer served: %+v", f)
+	}
+	assertSeasonServed(t, m, s1)
+	pack, err := m.GetEntry(parent.InfoHash)
+	if err != nil {
+		t.Fatalf("the pack entry went while its seasons still serve files: %v", err)
+	}
+	for n, f := range pack.Files {
+		if f == nil || f.Deleted {
+			t.Errorf("the pack's record marks %s deleted; the season owns it", n)
+		}
+	}
+
+	// A repeat delivery finds the season's copy already gone.
+	if action, _, _ := m.HandleArrWebhookCleanup(ArrWebhookEvent{DownloadID: parent.InfoHash, FileName: ep}); action != "already-gone" {
+		t.Errorf("repeat webhook = %q, want already-gone", action)
+	}
+}
+
+// Every episode deleted through webhooks naming the pack's id: each season
+// goes with its last file, and the pack with its last season.
+func TestArrWebhookPackIDSplitSeasonDeleteKeepsOtherSeason(t *testing.T) {
+	m := newTestManager(t)
+	assertSplitSeasonDelete(t, m, func(season *storage.Entry, file string) error {
+		pack := SplitSeasonParentID(season)
+		if action, name, _ := m.HandleArrWebhookCleanup(ArrWebhookEvent{DownloadID: pack, FileName: file}); action == "already-gone" || action == "no-match" || name != season.Name {
+			t.Errorf("webhook delete of %s by the pack id: %q on %q, want %q", file, action, name, season.Name)
+		}
+		return nil
+	})
+}
+
+// Control: a webhook naming an unsplit entry's id removes the file from
+// that entry; its other file stays served.
+func TestArrWebhookUnsplitEntryRemovesItsOwnFile(t *testing.T) {
+	m := newTestManager(t)
+	const hash, folder = "plain-pack-hash", "Plain.Show.S01"
+	e1, e2 := "Plain.Show.S01E01.mkv", "Plain.Show.S01E02.mkv"
+	addTestEntry(t, m, &storage.Entry{InfoHash: hash, Name: folder, Protocol: config.ProtocolNZB, Files: map[string]*storage.File{
+		e1: {Name: e1, InfoHash: hash, AddedOn: time.Now()},
+		e2: {Name: e2, InfoHash: hash, AddedOn: time.Now()},
+	}})
+	action, name, _ := m.HandleArrWebhookCleanup(ArrWebhookEvent{DownloadID: hash, FileName: e1})
+	if action != "file-removed" || name != folder {
+		t.Errorf("webhook = %q on %q, want file-removed on %s", action, name, folder)
+	}
+	got, err := m.GetEntry(hash)
+	if err != nil {
+		t.Fatalf("the entry went with a file still live: %v", err)
+	}
+	if f := got.Files[e1]; f == nil || !f.Deleted {
+		t.Errorf("%s still served: %+v", e1, f)
+	}
+	if f := got.Files[e2]; f == nil || f.Deleted {
+		t.Errorf("%s no longer served: %+v", e2, f)
+	}
+}
+
 // Clear broken on a season's files (the verdict records the pack's id, the
 // files' InfoHash) removes the season, not the pack.
 func TestClearBrokenSplitSeasonKeepsOtherSeason(t *testing.T) {
