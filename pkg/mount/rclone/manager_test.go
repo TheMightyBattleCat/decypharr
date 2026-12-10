@@ -3,8 +3,8 @@
 package rclone
 
 // The rclone mount manager against a fake `rclone` first on PATH (a shell
-// script that logs its pid and arguments) and an httptest server
-// standing in for its RC endpoint on the configured port. `umount` and
+// script that logs its pid, arguments and RC environment) and an httptest
+// server standing in for its RC endpoint on the configured port. `umount` and
 // `fusermount` are stubs ahead of the real ones, so nothing here can unmount
 // anything. Config, data and the mount path live under t.TempDir().
 
@@ -133,19 +133,22 @@ type fakeRcloneEnv struct {
 	dir      string
 	mnt      string
 	procLog  string
+	envLog   string
 	umntLog  string
 	modeFile string
 }
 
-// The fake rcd logs its launch and the signals it gets. Mode "ignore"
-// ignores SIGINT and SIGTERM.
+// The fake rcd logs its launch, its RC environment and the signals it gets.
+// Mode "ignore" ignores SIGINT and SIGTERM.
 const fakeRcloneScript = `#!/bin/sh
-echo "start $$ $*" >> "$FAKE_RC_PROC_LOG"
+printf '%s\n' "$RCLONE_RC_USER" "$RCLONE_RC_PASS" "$RCLONE_LOG_LEVEL" > "$FAKE_RC_ENV_LOG"
 mode=$(cat "$FAKE_RC_MODE_FILE" 2>/dev/null)
 case "$mode" in
 ignore) trap 'echo "ignored $$" >> "$FAKE_RC_PROC_LOG"' INT TERM ;;
 *) trap 'echo "sigint $$" >> "$FAKE_RC_PROC_LOG"; exit 0' INT; trap 'echo "sigterm $$" >> "$FAKE_RC_PROC_LOG"; exit 0' TERM ;;
 esac
+# Logged once the traps are in place: tests signal rcd as soon as they see it.
+echo "start $$ $*" >> "$FAKE_RC_PROC_LOG"
 while :; do sleep 0.1; done
 `
 
@@ -157,6 +160,7 @@ func newFakeRcloneEnv(t *testing.T) *fakeRcloneEnv {
 	e.mnt = filepath.Join(e.dir, "mnt")
 	e.procLog = filepath.Join(e.dir, "proc.log")
 	e.umntLog = filepath.Join(e.dir, "umount.log")
+	e.envLog = filepath.Join(e.dir, "env.log")
 	e.modeFile = filepath.Join(e.dir, "mode")
 	for _, d := range []string{data, bin} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -177,6 +181,7 @@ func newFakeRcloneEnv(t *testing.T) *fakeRcloneEnv {
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("FAKE_RC_PROC_LOG", e.procLog)
+	t.Setenv("FAKE_RC_ENV_LOG", e.envLog)
 	t.Setenv("FAKE_RC_UMOUNT_LOG", e.umntLog)
 	t.Setenv("FAKE_RC_MODE_FILE", e.modeFile)
 	cfg := map[string]any{
@@ -211,6 +216,13 @@ func (e *fakeRcloneEnv) pids() []int {
 		}
 	}
 	return out
+}
+
+// rcEnv is the RC user, password and RCLONE_LOG_LEVEL rcd was launched with.
+func (e *fakeRcloneEnv) rcEnv() (user, pass, logLevel string) {
+	b, _ := os.ReadFile(e.envLog)
+	f := append(strings.Split(string(b), "\n"), "", "", "")
+	return f[0], f[1], f[2]
 }
 
 func processAlive(pid int) bool { return pid > 0 && syscall.Kill(pid, 0) == nil }
@@ -313,11 +325,17 @@ func TestRCServerIsLoopbackOnlyWithCredentials(t *testing.T) {
 	if slices.Contains(args, "--rc-no-auth") {
 		t.Error("rcd launched with --rc-no-auth")
 	}
-	user, pass := flag("--rc-user"), flag("--rc-pass")
-	for name, v := range map[string]string{"--rc-user": user, "--rc-pass": pass} {
+	user, pass, _ := e.rcEnv()
+	for name, v := range map[string]string{"RCLONE_RC_USER": user, "RCLONE_RC_PASS": pass} {
 		if b, err := hex.DecodeString(v); err != nil || len(b) != 32 {
 			t.Errorf("%s is not 32 hex-encoded bytes (length %d)", name, len(v))
 		}
+	}
+	if slices.Contains(args, "--rc-user") || slices.Contains(args, "--rc-pass") {
+		t.Error("rcd launched with RC credentials in its arguments")
+	}
+	if pass != "" && strings.Contains(launch, pass) {
+		t.Error("the RC password is in rcd's arguments")
 	}
 	if user == pass {
 		t.Error("user and password are the same value")
@@ -335,5 +353,25 @@ func TestRCServerIsLoopbackOnlyWithCredentials(t *testing.T) {
 		if !slices.Contains(e.rc.calls, cmd) {
 			t.Errorf("no %s request seen", cmd)
 		}
+	}
+}
+
+// TestRCServerNeverLogsAtDebug: at DEBUG rclone prints the options it reads
+// from the environment, the RC password included.
+func TestRCServerNeverLogsAtDebug(t *testing.T) {
+	e := newFakeRcloneEnv(t)
+	config.Get().Mount.Rclone.LogLevel = "DEBUG"
+	t.Setenv("RCLONE_LOG_LEVEL", "DEBUG")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	e.watch(ctx)
+	e.start(t, ctx)
+
+	args := strings.Fields(e.lines()[0])
+	if i := slices.Index(args, "--log-level"); i < 0 || i+1 >= len(args) || args[i+1] != "INFO" {
+		t.Errorf("want --log-level INFO, got %q", args)
+	}
+	if _, _, level := e.rcEnv(); level == "DEBUG" {
+		t.Error("rcd inherited RCLONE_LOG_LEVEL=DEBUG")
 	}
 }

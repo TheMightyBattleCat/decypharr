@@ -172,8 +172,6 @@ func (m *Manager) Start(_ context.Context) error {
 	args := []string{
 		"rcd",
 		"--rc-addr", "127.0.0.1:" + cfg.Rclone.Port,
-		"--rc-user", m.rcUser,
-		"--rc-pass", m.rcPass,
 		"--config", filepath.Join(config.GetMainPath(), "rclone", "rclone.conf"),
 		// No --log-file, we capture output directly
 	}
@@ -181,6 +179,12 @@ func (m *Manager) Start(_ context.Context) error {
 	logLevel := cfg.Rclone.LogLevel
 	if logLevel != "" {
 		if !slices.Contains([]string{"DEBUG", "INFO", "NOTICE", "ERROR"}, logLevel) {
+			logLevel = "INFO"
+		}
+		// At DEBUG rclone prints the options it reads from the
+		// environment, the rc password included.
+		if logLevel == "DEBUG" {
+			m.logger.Warn().Msg("rclone log level DEBUG would log the RC password, using INFO")
 			logLevel = "INFO"
 		}
 		args = append(args, "--log-level", logLevel)
@@ -192,6 +196,7 @@ func (m *Manager) Start(_ context.Context) error {
 		}
 	}
 	cmd := exec.Command("rclone", args...)
+	cmd.Env = m.rcdEnv()
 
 	// Route rclone output through lumberjack for rotation
 	cmd.Stdout = rotatingLog
@@ -208,6 +213,17 @@ func (m *Manager) Start(_ context.Context) error {
 	go m.watchProcess(cmd, exited)
 	go m.mountWhenReady(exited)
 	return nil
+}
+
+// rcdEnv is rcd's environment. The RC credentials go here, not in the
+// arguments, which other local accounts can read. An inherited
+// RCLONE_LOG_LEVEL=DEBUG is dropped: it overrides --log-level while rclone
+// reads the environment, and would print the password.
+func (m *Manager) rcdEnv() []string {
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		return kv == "RCLONE_LOG_LEVEL=DEBUG"
+	})
+	return append(env, "RCLONE_RC_USER="+m.rcUser, "RCLONE_RC_PASS="+m.rcPass)
 }
 
 // watchProcess reaps rcd. It marks the server as gone and closes exited, so
