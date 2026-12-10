@@ -240,6 +240,10 @@ type ffprobeChecker struct {
 	cannotRun   atomic.Bool
 	recheckMu   sync.Mutex
 	lastRecheck time.Time
+
+	// webdavRefusalWarned keeps noteWebDAVRefusal's WARN to one per checker.
+	// The import gate's checker lives for the whole process.
+	webdavRefusalWarned atomic.Bool
 }
 
 // ffprobeVersionTimeout bounds the "-version" run that tells whether the
@@ -323,6 +327,20 @@ func (f *ffprobeChecker) markCannotRun(fileName, stderr string, runErr error) {
 	if f.cannotRun.CompareAndSwap(false, true) {
 		f.logger.Warn().Err(runErr).Str("path", f.binPath).Str("file", fileName).Str("stderr", firstLine(stderr)).
 			Msg("Repair: the ffprobe binary cannot run; files are left unverified, not broken, until it runs again")
+	}
+}
+
+// noteWebDAVRefusal records a metadata probe our own WebDAV answered with a
+// 4xx (a wrong port or url_base, a refused token, a file it does not find).
+// Nothing was read, so the file is left unverified, and a retry would get the
+// same answer.
+func (f *ffprobeChecker) noteWebDAVRefusal(ctx context.Context, infoHash, fileName, status string) {
+	noteUnverified(ctx, unverifiedInconclusive)
+	noteRefused(ctx)
+	if f.webdavRefusalWarned.CompareAndSwap(false, true) {
+		// The URL carries no token: that travels in the -headers argument.
+		f.logger.Warn().Str("url", f.probeTarget(infoHash, fileName)).Str("status", status).
+			Msg("Repair: the ffprobe check cannot reach decypharr's own WebDAV: check url_base and the port")
 	}
 }
 
@@ -595,6 +613,10 @@ func (f *ffprobeChecker) check(ctx context.Context, infoHash, fileName string, e
 		if ffprobeCannotRun(runErr, stderr.String()) {
 			f.markCannotRun(fileName, stderr.String(), runErr)
 			noteUnverified(ctx, unverifiedInconclusive)
+			return true, "", false, ""
+		}
+		if status, refused := webdavRefusal(stderr.String()); refused {
+			f.noteWebDAVRefusal(ctx, infoHash, fileName, status)
 			return true, "", false, ""
 		}
 		if ffprobeReadFailed(stderr.String()) {

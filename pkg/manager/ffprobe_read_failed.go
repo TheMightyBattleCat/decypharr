@@ -33,3 +33,14 @@ func ffprobeReadFailed(stderr string) bool {
 	}
 	return false
 }
+
+// webdavRefusal reports whether ffprobe's stderr shows the server answering
+// the request with a 4xx, and returns the status ffmpeg printed.
+func webdavRefusal(stderr string) (status string, refused bool) {
+	const marker = "Server returned "
+	_, rest, found := strings.Cut(stderr, marker+"4")
+	if !found {
+		return "", false
+	}
+	return "4" + firstLine(rest), true
+}

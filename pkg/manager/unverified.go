@@ -119,6 +119,9 @@ type unverifiedCause struct {
 	// noteDecodeErrors.
 	decodeCause string
 	detail      string
+	// refused is set when our own WebDAV answered the probe with a 4xx, so
+	// the import gate does not retry it.
+	refused bool
 }
 
 type unverifiedCauseCtxKey struct{}
@@ -136,6 +139,13 @@ func noteUnverified(ctx context.Context, reason string) {
 		if reason != unverifiedDecodeErrors {
 			c.decodeCause, c.detail = "", ""
 		}
+	}
+}
+
+// noteRefused marks ctx's unverifiedCause, if any, as a refused probe.
+func noteRefused(ctx context.Context) {
+	if c, _ := ctx.Value(unverifiedCauseCtxKey{}).(*unverifiedCause); c != nil {
+		c.refused = true
 	}
 }
 

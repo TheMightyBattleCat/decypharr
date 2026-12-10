@@ -555,6 +555,9 @@ func (d *Downloader) verifyImportFile(ctx context.Context, checker *ffprobeCheck
 	registerVerifyBudget(infoHash, fileName, budget)
 	defer unregisterVerifyBudget(infoHash, fileName, budget)
 
+	cause := &unverifiedCause{}
+	ctx = contextWithUnverifiedCause(ctx, cause)
+
 	for attempt := 0; ; attempt++ {
 		if ctx.Err() != nil {
 			return true, false, ""
@@ -587,6 +590,10 @@ func (d *Downloader) verifyImportFile(ctx context.Context, checker *ffprobeCheck
 		// A binary that cannot run gives the same answer on every pass
 		// until its next recheck, a minute away: admit now.
 		if checker.cannotRun.Load() {
+			return true, false, ""
+		}
+		// Our own WebDAV refused the probe: waiting changes nothing.
+		if cause.refused {
 			return true, false, ""
 		}
 
