@@ -1582,18 +1582,21 @@ func (r *Repair) healBrokenEntryGuarded(ctx context.Context, run *storage.Repair
 	r.healBrokenEntry(ctx, run, statsMu, name, h, bulkOverride)
 }
 
-// applySweepPar2Result drops from h the broken files the sweep's PAR2 pass
-// repaired and records the repair. fixed holds the InfoHashes whose pass
-// completed, but a pass covers a whole release: only a file broken for missing
-// segments with nothing left pending in the overlay (pendingAfter, read now)
-// was repaired by it. A file broken for any other reason, or one whose pending
-// damage can't be read, stays broken and goes on to heal. credited is true
-// when it counted the entry as repaired in run; resolved is true when nothing
-// broken is left, after saving the entry healthy.
-func (r *Repair) applySweepPar2Result(run *storage.RepairRun, statsMu *sync.Mutex, name string, h *storage.EntryHealth, fixed map[string]struct{}, pendingAfter func(nzbID string) (map[string][]overlay.DeadSegment, error)) (credited, resolved bool) {
+// applySweepPar2Result drops from h the broken files the sweep's PAR2 passes
+// repaired and records the repair. warm and cold hold the InfoHashes whose
+// cache-only or fetching pass completed, but a pass covers a whole release:
+// only a file broken for missing segments with nothing left pending in the
+// overlay (pendingAfter, read now) was repaired by it. A file broken for any
+// other reason, or one whose pending damage can't be read, stays broken and
+// goes on to heal. credited is true when it counted the entry as repaired in
+// run; resolved is true when nothing broken is left, after saving the entry
+// healthy.
+func (r *Repair) applySweepPar2Result(run *storage.RepairRun, statsMu *sync.Mutex, name string, h *storage.EntryHealth, warm, cold map[string]struct{}, pendingAfter func(nzbID string) (map[string][]overlay.DeadSegment, error)) (credited, resolved bool) {
 	pendingByHash := make(map[string]map[string][]overlay.DeadSegment)
 	repaired := func(bf storage.BrokenFile) bool {
-		if _, ok := fixed[bf.InfoHash]; !ok || bf.Reason != "usenet_segment_missing" || pendingAfter == nil {
+		_, byWarm := warm[bf.InfoHash]
+		_, byCold := cold[bf.InfoHash]
+		if (!byWarm && !byCold) || bf.Reason != "usenet_segment_missing" || pendingAfter == nil {
 			return false
 		}
 		pending, read := pendingByHash[bf.InfoHash]
@@ -1610,13 +1613,17 @@ func (r *Repair) applySweepPar2Result(run *storage.RepairRun, statsMu *sync.Mute
 		return pending != nil && len(pending[bf.FileName]) == 0
 	}
 	remaining := make([]storage.BrokenFile, 0, len(h.BrokenFiles))
+	var warmFiles, coldFiles int
 	for _, bf := range h.BrokenFiles {
 		if !repaired(bf) {
 			remaining = append(remaining, bf)
+		} else if _, ok := cold[bf.InfoHash]; ok {
+			coldFiles++
+		} else {
+			warmFiles++
 		}
 	}
-	filesFixed := len(h.BrokenFiles) - len(remaining)
-	if filesFixed == 0 {
+	if warmFiles+coldFiles == 0 {
 		return false, false
 	}
 	h.BrokenFiles = remaining
@@ -1626,8 +1633,16 @@ func (r *Repair) applySweepPar2Result(run *storage.RepairRun, statsMu *sync.Mute
 	run.Stats.Repaired++
 	r.saveRun(run)
 	statsMu.Unlock()
-	r.logger.Info().Str("entry", name).Int("files_fixed", filesFixed).
-		Msg("Repair: resolved via warm PAR2 sweep (cache-only, no re-grab needed)")
+	// A merged candidate spans releases, so each kind of pass can have fixed
+	// some of its files.
+	if warmFiles > 0 {
+		r.logger.Info().Str("entry", name).Int("files_fixed", warmFiles).
+			Msg("Repair: resolved via warm PAR2 pass (cache-only)")
+	}
+	if coldFiles > 0 {
+		r.logger.Info().Str("entry", name).Int("files_fixed", coldFiles).
+			Msg("Repair: resolved via cold PAR2 pass (fetched recovery volumes)")
+	}
 
 	if len(remaining) == 0 {
 		h.Status = storage.HealthHealthy
@@ -1663,7 +1678,7 @@ func (r *Repair) healBrokenEntry(ctx context.Context, run *storage.RepairRun, st
 	// to discard this copy, so a multi-minute warm PAR2 solve per file is
 	// just a stall for a repair they don't want.
 	parRepaired := false
-	var fixed map[string]struct{}
+	var warm, cold map[string]struct{}
 	if !bulkOverride {
 		// PAR2 cannot fix a file assembled wrong at import; don't spend a
 		// pass on one.
@@ -1673,27 +1688,25 @@ func (r *Repair) healBrokenEntry(ctx context.Context, run *storage.RepairRun, st
 				damaged = append(damaged, bf)
 			}
 		}
-		fixed = r.warmSweepRepair(ctx, damaged)
+		warm = r.warmSweepRepair(ctx, damaged)
 
 		// Opt-in: a normal PAR2 pass for what the warm pass could not fix.
 		// Whatever it doesn't complete is re-grabbed below, in this sweep.
 		rest := make([]storage.BrokenFile, 0, len(damaged))
 		for _, bf := range damaged {
-			if _, ok := fixed[bf.InfoHash]; !ok {
+			if _, ok := warm[bf.InfoHash]; !ok {
 				rest = append(rest, bf)
 			}
 		}
-		for id := range r.coldSweepRepair(ctx, rest) {
-			fixed[id] = struct{}{}
-		}
+		cold = r.coldSweepRepair(ctx, rest)
 	}
-	if len(fixed) > 0 {
+	if len(warm)+len(cold) > 0 {
 		var pendingAfter func(string) (map[string][]overlay.DeadSegment, error)
 		if r.manager.usenet != nil {
 			pendingAfter = r.manager.usenet.OverlayPendingRepair
 		}
 		var resolved bool
-		parRepaired, resolved = r.applySweepPar2Result(run, statsMu, name, h, fixed, pendingAfter)
+		parRepaired, resolved = r.applySweepPar2Result(run, statsMu, name, h, warm, cold, pendingAfter)
 		if resolved {
 			return
 		}
@@ -1756,7 +1769,7 @@ func (r *Repair) healBrokenEntry(ctx context.Context, run *storage.RepairRun, st
 	// Repaired counts entries whose repair genuinely did something - at least
 	// one Arr delete/blocklist/re-search call actually succeeded - not merely
 	// attempted, so a heal where every download-client call errored lands in
-	// RepairFailed instead. An entry already credited by the warm PAR2 pass
+	// RepairFailed instead. An entry already credited by a PAR2 pass
 	// above is excluded from RepairFailed here even if its Arr-side remainder
 	// comes back empty-handed - it was still repaired this run, just not by
 	// this path. Granularity stays per-entry to match Broken/Probed/Healthy:
