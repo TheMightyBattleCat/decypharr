@@ -33,8 +33,10 @@ type RestoreCheckReport struct {
 	Recorded, Read int
 	Import         storage.ImportReport
 	// EntriesWithoutFolderItem counts entries whose folder under Naming has
-	// no item record after the restore.
+	// no item record after the restore; FoldersWithoutItem names them,
+	// sorted, as "folder (infohash)".
 	EntriesWithoutFolderItem int
+	FoldersWithoutItem       []string
 	// FolderItemsMissed is how many of those had an item in the snapshot
 	// under another name: a mismatch when Naming came from the snapshot, a
 	// note when the snapshot has no config to say which naming it used.
@@ -96,6 +98,7 @@ func CheckRestore(ctx context.Context, repo Repo, snapshotID, scratch string) (R
 		}
 		if _, ok := items[m.Name]; !ok {
 			rep.EntriesWithoutFolderItem++
+			rep.FoldersWithoutItem = append(rep.FoldersWithoutItem, fmt.Sprintf("%s (%s)", m.Name, m.InfoHash))
 		}
 		return nil
 	})
@@ -103,13 +106,18 @@ func CheckRestore(ctx context.Context, repo Repo, snapshotID, scratch string) (R
 	if err != nil {
 		return rep, fmt.Errorf("read restored entries: %w", err)
 	}
+	sort.Strings(rep.FoldersWithoutItem)
 
+	// The importer drops items and health records no entry in the snapshot
+	// owns under any naming. Those leftovers are reported as notes; only a
+	// record the restore loses beyond them is a mismatch.
+	dropped := map[string]int{"items": imp.OrphanItems, "repair_state": imp.OrphanRepairState}
 	for _, name := range storage.StoreNames() {
 		s := RestoreCheckStore{Name: name, Snapshot: imp.Read[name], Restored: counts[name]}
 		rep.Stores = append(rep.Stores, s)
 		rep.Read += s.Snapshot
-		if s.Restored != s.Snapshot {
-			rep.Mismatches = append(rep.Mismatches, fmt.Sprintf("%s: %d of %d kept", storeLabel(name), s.Restored, s.Snapshot))
+		if m := storeMismatch(storeLabel(name), s.Snapshot, s.Restored, dropped[name]); m != "" {
+			rep.Mismatches = append(rep.Mismatches, m)
 		}
 	}
 	rep.Recorded = entry.Records
@@ -128,6 +136,20 @@ func CheckRestore(ctx context.Context, repo Repo, snapshotID, scratch string) (R
 		}
 	}
 	return rep, nil
+}
+
+// storeMismatch compares a store's count after the restore with its count
+// in the snapshot less the leftovers the importer dropped; "" when they
+// match.
+func storeMismatch(label string, snapshot, restored, dropped int) string {
+	switch want := snapshot - dropped; {
+	case restored == want:
+		return ""
+	case dropped > 0:
+		return fmt.Sprintf("%s: %d of %d kept, %d expected after dropping %d leftovers", label, restored, snapshot, want, dropped)
+	default:
+		return fmt.Sprintf("%s: %d of %d kept", label, restored, snapshot)
+	}
 }
 
 // storeLabel names a store the way the user knows it.
@@ -174,6 +196,12 @@ func printRestoreCheck(w io.Writer, r RestoreCheckReport) {
 	sort.Strings(notes)
 	for _, n := range notes {
 		fmt.Fprintln(w, "note:", n)
+	}
+	if len(r.FoldersWithoutItem) > 0 {
+		fmt.Fprintf(w, "entries indexed under a folder with no item record (%d):\n", len(r.FoldersWithoutItem))
+		for _, f := range r.FoldersWithoutItem {
+			fmt.Fprintln(w, " ", f)
+		}
 	}
 	if r.OK() {
 		fmt.Fprintln(w, "result: ok")
