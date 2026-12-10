@@ -69,6 +69,10 @@ type RepairRunStats struct {
 	// before its Matroska index. They are not stamped, so the next sweep that
 	// reaches them probes them again.
 	Unverified int `json:"unverified,omitempty"`
+	// BrakeSkipped counts entries probed after the sweep brake tripped whose
+	// files got the STAT check only, their verification read skipped. They
+	// are left dirty, so the next sweep reads them.
+	BrakeSkipped int `json:"brake_skipped,omitempty"`
 }
 
 // RepairRun is the append-only history record produced by a single sweep.

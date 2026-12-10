@@ -266,6 +266,7 @@ func (r *Repair) executeSweep(ctx context.Context, run *storage.RepairRun, opts 
 		Int("healthy", run.Stats.Healthy).
 		Int("repaired", run.Stats.Repaired).
 		Int("repair_failed", run.Stats.RepairFailed).
+		Int("brake_skipped", run.Stats.BrakeSkipped).
 		Int64("skipped_superseded_files", sc.skipped.Load()).
 		Msg("Sweep: completed")
 }
@@ -406,6 +407,9 @@ func (r *Repair) probeAndHealCandidates(ctx context.Context, run *storage.Repair
 			}
 			if decode.unverified {
 				run.Stats.Unverified++
+			}
+			if decode.brakeSkipped {
+				run.Stats.BrakeSkipped++
 			}
 			switch h.Status {
 			case storage.HealthHealthy:
@@ -583,6 +587,9 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 	final := rollupStatus(results)
 	deferred := anyReinsertDeferred(results)
 	unchecked := anyUsenetUnchecked(results) || deferred
+	brakeSkipped := anyBrakeSkipped(results)
+	// A file left unread for the brake verified nothing, as with an outage.
+	notRead := unchecked || brakeSkipped
 
 	h.Status = final
 	h.FileCount = len(names)
@@ -603,13 +610,13 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 	}
 	switch final {
 	case storage.HealthHealthy:
-		if !unchecked {
+		if !notRead {
 			h.LastOKAt = h.LastCheckedAt
 		}
 		h.FailureReason = ""
 		// A file no news server answered for was never read: a decode stamp
 		// now would let the next sweep skip its decode windows.
-		if decodeRan && !unchecked {
+		if decodeRan && !notRead {
 			h.DecodeVerifiedAt = h.LastCheckedAt
 			h.DecodeVerifiedFingerprint = currentFP
 			h.DecodeVerifiedCoverage = decodeCoverage
@@ -620,7 +627,7 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 	}
 	// An outage proves nothing either way: an entry left Unknown by it keeps
 	// its decode stamp.
-	outageOnly := final == storage.HealthUnknown && unchecked
+	outageOnly := final == storage.HealthUnknown && notRead
 	if (final != storage.HealthHealthy && !outageOnly) || reordered {
 		h.DecodeVerifiedAt = time.Time{}
 		h.DecodeVerifiedFingerprint = ""
@@ -642,6 +649,10 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 		if deferred {
 			h.DirtyReason = "the provider did not answer the re-insert"
 		}
+	} else if brakeSkipped {
+		h.NextCheckDueAt = h.LastCheckedAt
+		h.Dirty = true
+		h.DirtyReason = "not checked (sweep brake holding)"
 	} else if anyReadFailed(results) {
 		// A verification read failed with no article confirmed missing: a
 		// provider that never answered may have hidden damage, so the next
@@ -653,8 +664,9 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 
 	r.saveHealth(h)
 	return h, entryDecode{
-		skipped:    !decodeAttempted,
-		unverified: h.IsUnverified(),
+		skipped:      !decodeAttempted,
+		unverified:   h.IsUnverified(),
+		brakeSkipped: brakeSkipped,
 	}
 }
 
@@ -692,6 +704,9 @@ type entryDecode struct {
 	// unverified: the entry is healthy, but the probe left at least one of its
 	// files unverified (storage.EntryHealth.IsUnverified).
 	unverified bool
+	// brakeSkipped: the sweep brake held, so at least one file got the STAT
+	// check only.
+	brakeSkipped bool
 }
 
 // probeFiles fans per-file probes inside a single entry, capped at
@@ -855,6 +870,18 @@ func (r *Repair) probeFile(ctx context.Context, c *candidate, name string, opts 
 				res.healthy = false
 				res.broken = true
 				res.reason = "sweep_dead_segment"
+				return res
+			}
+
+			// Once the sweep brake holds, a verification read can change
+			// nothing: no heal follows it, and with BODYs refused each one
+			// costs its fetch retries and the ffprobe retry (about 15 s).
+			// The STAT check above has run; the file is left unread.
+			if sweepBrakeFrom(ctx).holding() {
+				res.healthy = false
+				res.reason = reasonSweepBrakeHolding
+				r.logger.Debug().Str("entry", c.name).Str("file", name).
+					Msg("Repair: sweep brake holding; STAT check only, file not read")
 				return res
 			}
 
@@ -1066,6 +1093,21 @@ func (r *Repair) probeNZBFile(ctx context.Context, entry *storage.Entry, name st
 // reasonUsenetUnchecked is a file whose STAT sample no news server answered
 // (usenet.ErrAvailabilityUnchecked): an outage, not a verdict.
 const reasonUsenetUnchecked = "usenet_not_checked"
+
+// reasonSweepBrakeHolding is a file whose STAT check passed after the sweep
+// brake tripped: its verification read was skipped. Not a verdict either.
+const reasonSweepBrakeHolding = "sweep_brake_holding"
+
+// anyBrakeSkipped reports whether an entry's probe skipped a file's
+// verification read because the sweep brake held.
+func anyBrakeSkipped(results []fileResult) bool {
+	for _, res := range results {
+		if res.reason == reasonSweepBrakeHolding {
+			return true
+		}
+	}
+	return false
+}
 
 // anyReadFailed reports whether an entry's probe left a healthy file whose
 // verification read failed with no article confirmed missing.
