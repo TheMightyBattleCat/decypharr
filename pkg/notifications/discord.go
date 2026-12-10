@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	json "github.com/bytedance/sonic"
 
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/utils"
 )
 
 // DiscordEmbed represents a Discord embed object
@@ -70,13 +72,13 @@ func (d *DiscordNotifier) Send(event Event) error {
 
 	req, err := http.NewRequest(http.MethodPost, d.webhookURL, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("failed to create discord request: %w", err)
+		return fmt.Errorf("failed to create discord request: %w", redactURLError(err, redactWebhookURL))
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to send discord message: %w", err)
+		return fmt.Errorf("failed to send discord message: %w", redactURLError(err, redactWebhookURL))
 	}
 	defer resp.Body.Close()
 
@@ -86,6 +88,24 @@ func (d *DiscordNotifier) Send(event Event) error {
 	}
 
 	return nil
+}
+
+// redactWebhookURL masks a webhook URL for logging. The token is the path
+// element after /webhooks/<id>/, so everything past the id is cut. A URL
+// without that shape keeps only its scheme and host.
+func redactWebhookURL(raw string) string {
+	safe := utils.RedactURL(raw)
+	u, err := url.Parse(safe)
+	if err != nil || u.Host == "" {
+		return safe // RedactURL has already cut it to scheme and host
+	}
+	origin := u.Scheme + "://" + u.Host
+	prefix, rest, found := strings.Cut(u.EscapedPath(), "/webhooks/")
+	id, _, hasToken := strings.Cut(rest, "/")
+	if !found || !hasToken {
+		return origin + "/***"
+	}
+	return origin + prefix + "/webhooks/" + id + "/***"
 }
 
 // getColor returns the appropriate Discord embed color based on status

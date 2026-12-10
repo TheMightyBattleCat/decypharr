@@ -2,11 +2,15 @@ package notifications
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"time"
 
 	json "github.com/bytedance/sonic"
+
+	"github.com/sirrobot01/decypharr/internal/utils"
 )
 
 // CallbackPayload represents the HTTP callback payload
@@ -77,13 +81,13 @@ func (c *CallbackNotifier) Send(event Event) error {
 
 	req, err := http.NewRequest(http.MethodPost, c.callbackURL, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("failed to create callback request: %w", err)
+		return fmt.Errorf("failed to create callback request: %w", redactURLError(err, utils.RedactURL))
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to send callback request: %w", err)
+		return fmt.Errorf("failed to send callback request: %w", redactURLError(err, utils.RedactURL))
 	}
 	defer resp.Body.Close()
 
@@ -94,4 +98,14 @@ func (c *CallbackNotifier) Send(event Event) error {
 	}
 
 	return nil
+}
+
+// redactURLError masks the request URL that net/http and net/url quote in
+// their errors: webhook and callback URLs carry secrets.
+func redactURLError(err error, redact func(string) string) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		ue.URL = redact(ue.URL)
+	}
+	return err
 }
