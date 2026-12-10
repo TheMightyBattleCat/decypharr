@@ -238,3 +238,46 @@ func TestAvailabilityReportsUnsupported(t *testing.T) {
 		t.Fatalf("IsAvailable = %v, %v", result, err)
 	}
 }
+
+func TestErrorEnvelopeServedAs200IsTyped(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+
+	tests := map[string]struct {
+		body      string
+		transient bool
+		notFound  bool
+		auth      bool
+	}{
+		"maintenance":      {body: `{"status":"error","error":{"code":"MAINTENANCE","message":"down"}}`, transient: true},
+		"unknown code":     {body: `{"status":"error","error":{"code":"GENERIC","message":"error"}}`, transient: true},
+		"no status":        {body: `{}`, transient: true},
+		"bad key":          {body: `{"status":"error","error":{"code":"AUTH_BAD_APIKEY","message":"invalid"}}`, transient: true, auth: true},
+		"unknown magnet":   {body: `{"status":"error","error":{"code":"MAGNET_INVALID_ID","message":"no such id"}}`, notFound: true},
+		"success, missing": {body: `{"status":"success","data":{"magnets":[]}}`, notFound: true},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, tt.body)
+			}))
+			t.Cleanup(server.Close)
+
+			torrent := &debridTypes.Torrent{Id: "42", Status: debridTypes.TorrentStatusDownloading, DownloadUncached: true}
+			got, err := testAllDebrid(server.URL).CheckStatus(context.Background(), torrent)
+			if errors.Is(err, customerror.ProviderTransientError) != tt.transient {
+				t.Errorf("CheckStatus() error = %v, want transient = %v", err, tt.transient)
+			}
+			if errors.Is(err, customerror.TorrentNotFoundError) != tt.notFound {
+				t.Errorf("CheckStatus() error = %v, want not found = %v", err, tt.notFound)
+			}
+			if errors.Is(err, customerror.ProviderAuthError) != tt.auth {
+				t.Errorf("CheckStatus() error = %v, want auth = %v", err, tt.auth)
+			}
+			if got.Status != debridTypes.TorrentStatusDownloading {
+				t.Errorf("CheckStatus() status = %q, want it left %q", got.Status, debridTypes.TorrentStatusDownloading)
+			}
+		})
+	}
+}

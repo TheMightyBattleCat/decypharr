@@ -337,6 +337,10 @@ func (ad *AllDebrid) updateTorrent(t *types.Torrent) (int, error) {
 		return 0, fmt.Errorf("alldebrid API error: Status: %d", resp.StatusCode)
 	}
 
+	if res.Status != "success" || res.Error != nil {
+		return 0, envelopeError(res.Status, res.Error)
+	}
+
 	data, err := findMagnet(res.Data.Magnets, t.Id)
 	if err != nil {
 		return 0, err
@@ -371,6 +375,25 @@ func (ad *AllDebrid) updateTorrent(t *types.Torrent) (int, error) {
 func (ad *AllDebrid) UpdateTorrent(t *types.Torrent) error {
 	_, err := ad.updateTorrent(t)
 	return err
+}
+
+// envelopeError types an error AllDebrid reports in the body of a 2xx
+// answer. Only an unknown magnet id says the torrent is gone; an AUTH_*
+// code is an auth error; anything else (maintenance, rate limits, codes
+// not listed here) is transient.
+func envelopeError(status string, e *errorResponse) error {
+	if e == nil {
+		return customerror.NewProviderTransientError(fmt.Errorf("alldebrid returned status %q", status))
+	}
+	err := fmt.Errorf("alldebrid API error %s: %s", e.Code, e.Message)
+	switch {
+	case e.Code == "MAGNET_INVALID_ID":
+		return fmt.Errorf("%w: %w", customerror.TorrentNotFoundError, err)
+	case strings.HasPrefix(e.Code, "AUTH_"):
+		return fmt.Errorf("%w: %w: %w", customerror.ProviderAuthError, customerror.ProviderTransientError, err)
+	default:
+		return customerror.NewProviderTransientError(err)
+	}
 }
 
 func findMagnet(magnets Magnets, torrentId string) (magnetInfo, error) {

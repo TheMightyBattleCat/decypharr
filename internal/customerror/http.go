@@ -47,6 +47,15 @@ var TorrentBlockedError = (&Error{
 	Code:       "torrent_blocked",
 }).Permanent()
 
+// ProviderAuthError marks a provider refusing the API key or account. It
+// says nothing about the torrent, so providers return it together with
+// ProviderTransientError.
+var ProviderAuthError = (&Error{
+	statusCode: 503,
+	err:        errors.New("provider refused the API key"),
+	Code:       "provider_auth",
+}).Retryable()
+
 // ProviderTransientError marks a provider answer that says nothing about
 // the torrent: a transport error, a non-2xx other than the provider's
 // "not found", or a body that cannot be decoded. A poll that gets one
