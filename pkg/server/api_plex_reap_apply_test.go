@@ -47,6 +47,8 @@ type reapPlexFake struct {
 	requests   int
 	// hold, when set, keeps /library/sections waiting until it is closed.
 	hold chan struct{}
+	// playing lists the rating keys /status/sessions reports.
+	playing []string
 }
 
 func (p *reapPlexFake) movie(rk string) *reapMovie {
@@ -115,7 +117,11 @@ func (p *reapPlexFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m := p.movie(strings.TrimPrefix(path, "/library/metadata/"))
 		write(map[string]any{"MediaContainer": map[string]any{"Metadata": []any{m.json()}}})
 	case r.Method == http.MethodGet && path == "/status/sessions":
-		write(map[string]any{"MediaContainer": map[string]any{}})
+		var md []any
+		for _, rk := range p.playing {
+			md = append(md, map[string]any{"ratingKey": rk, "type": "movie"})
+		}
+		write(map[string]any{"MediaContainer": map[string]any{"Metadata": md}})
 	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/library/metadata/"):
 		rest := strings.TrimPrefix(path, "/library/metadata/")
 		rk, id, ok := strings.Cut(rest, "/media/")
