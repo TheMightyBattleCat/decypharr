@@ -37,12 +37,17 @@ const (
 	VirtualFolderOperatorWithinLast      = "within_last"
 )
 
+// InternalFolderName is the WebDAV prefix of the internal-only read path. The
+// router answers it ahead of every folder name, so no virtual folder may use it.
+const InternalFolderName = "__internal__"
+
 var virtualFolderReservedNames = []string{
 	"__all__",
 	"__bad__",
 	"torrents",
 	"nzbs",
 	"version.txt",
+	InternalFolderName,
 }
 
 var windowsReservedFolderName = regexp.MustCompile(`(?i)^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$`)

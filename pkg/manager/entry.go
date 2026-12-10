@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
 	"github.com/sirrobot01/decypharr/pkg/manager/virtualfolders"
@@ -21,7 +22,7 @@ const (
 	// EntryInternalFolder is the WebDAV prefix of the internal-only path
 	// <infohash>/<file> our own ffprobe checks read through (see
 	// InternalFile). It is never a group: nothing lists it.
-	EntryInternalFolder string = "__internal__"
+	EntryInternalFolder string = config.InternalFolderName
 
 	EntryKindSystem   string = "system"
 	EntryKindProvider string = "provider"
