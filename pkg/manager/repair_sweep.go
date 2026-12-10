@@ -124,7 +124,8 @@ type fileResult struct {
 
 	// readFailed is set when the ffprobe read failed twice with no article
 	// reported missing (checkConfirmed's inconclusive end), whether or not a
-	// decode check was due. Only the sweep brake reads it.
+	// decode check was due. The sweep brake counts it, and probeEntry marks
+	// the entry dirty for it.
 	readFailed bool
 	// unverifiedCause and unverifiedDetail say what ffprobe printed, for a
 	// decoded_with_errors reason.
@@ -641,6 +642,13 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 		if deferred {
 			h.DirtyReason = "the provider did not answer the re-insert"
 		}
+	} else if anyReadFailed(results) {
+		// A verification read failed with no article confirmed missing: a
+		// provider that never answered may have hidden damage, so the next
+		// sweep reads it again rather than waiting the recheck interval.
+		h.NextCheckDueAt = h.LastCheckedAt
+		h.Dirty = true
+		h.DirtyReason = "verification read failed, no article confirmed missing"
 	}
 
 	r.saveHealth(h)
@@ -1058,6 +1066,17 @@ func (r *Repair) probeNZBFile(ctx context.Context, entry *storage.Entry, name st
 // reasonUsenetUnchecked is a file whose STAT sample no news server answered
 // (usenet.ErrAvailabilityUnchecked): an outage, not a verdict.
 const reasonUsenetUnchecked = "usenet_not_checked"
+
+// anyReadFailed reports whether an entry's probe left a healthy file whose
+// verification read failed with no article confirmed missing.
+func anyReadFailed(results []fileResult) bool {
+	for _, res := range results {
+		if res.readFailed && !res.broken {
+			return true
+		}
+	}
+	return false
+}
 
 // anyUsenetUnchecked reports whether an entry's probe left a file unchecked
 // because no news server answered.

@@ -326,3 +326,51 @@ func TestProbeEntryPartlyUncheckedNotDecodeStamped(t *testing.T) {
 		t.Errorf("dirty=%v due=%v, want the entry dirty and due for the next sweep", h.Dirty, h.IsDue(time.Now(), 24*time.Hour))
 	}
 }
+
+// A partial outage during the sweep (one provider unreachable, the other 430
+// on an article the verification read needs) leaves a file's read failed with
+// no article confirmed missing. The entry stays healthy with nothing broken,
+// but it is dirty and due for the next sweep, not left for the recheck
+// interval with whatever damage the outage hid. A file verified cleanly leaves
+// the entry clean (control).
+func TestProbeEntryReadFailedMarksDirty(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		res       fileResult
+		wantDirty bool
+	}{
+		{name: "read_failed", res: fileResult{protocol: config.ProtocolNZB, healthy: true, readFailed: true, unverifiedReason: unverifiedInconclusive}, wantDirty: true},
+		{name: "verified", res: fileResult{protocol: config.ProtocolNZB, healthy: true, decodeConclusive: true, decodeCoverage: decodeCoverageFull}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repair := newTestRepairForClaims(t)
+			repair.probeFileFn = func(_ context.Context, _ *candidate, name string, _ RepairRunOptions, _ bool) fileResult {
+				res := tc.res
+				res.name, res.infoHash = name, "nzb-partial"
+				return res
+			}
+			name := "Partial Outage " + tc.name
+			c := &candidate{name: name, item: &storage.EntryItem{Name: name, Files: map[string]*storage.File{
+				"a.mkv": {Name: "a.mkv", InfoHash: "nzb-partial"},
+			}}}
+
+			h, _ := repair.probeEntry(context.Background(), "run", c, newHealCache(), RepairRunOptions{ForceDecodeVerification: true}, true, &supersessionContext{})
+			if h == nil {
+				t.Fatal("no health record")
+			}
+			if h.Status != storage.HealthHealthy || h.BrokenCount != 0 {
+				t.Errorf("status %s broken=%d, want healthy with nothing broken", h.Status, h.BrokenCount)
+			}
+			due := h.IsDue(time.Now(), 7*24*time.Hour)
+			if h.Dirty != tc.wantDirty || due != tc.wantDirty {
+				t.Errorf("dirty=%v (%q) due=%v, want %v", h.Dirty, h.DirtyReason, due, tc.wantDirty)
+			}
+			if tc.wantDirty && h.DirtyReason == "" {
+				t.Error("dirty with no reason")
+			}
+			if stored, err := repair.manager.storage.GetEntryHealth(name); err != nil || stored == nil || stored.Dirty != tc.wantDirty {
+				t.Errorf("stored record %+v (err %v), want dirty=%v saved", stored, err, tc.wantDirty)
+			}
+		})
+	}
+}
