@@ -170,3 +170,40 @@ func TestStartLeavesEntriesSavedUnderAnotherNamingAndSpecialKeys(t *testing.T) {
 		t.Errorf("a special key was filed in the name index: %v", got)
 	}
 }
+
+// A restore's staging and check opens compare the stores with what the
+// import wrote: OpenStaged leaves the name index as it found it. The pass
+// names each folder it drops, for the start-up log.
+func TestOpenStagedLeavesTheNameIndexAlone(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	dir := t.TempDir()
+	s := reconcileOpen(t, dir)
+	e := reconcileEntry("h-lost", "Lost.Release", "a.mkv")
+	putEntryOnly(t, s, e.InfoHash, e, e.GetFolder())
+	if err := s.UpdateItem(&EntryItem{Name: "Stale.Release", Files: map[string]*File{
+		"s.mkv": {Name: "s.mkv", Size: 1, InfoHash: "h-stale"}}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+
+	s, err := OpenStaged(dir)
+	if err != nil {
+		t.Fatalf("OpenStaged: %v", err)
+	}
+	defer s.Close()
+	if got := itemFileNames(t, s, "Lost.Release"); got != nil {
+		t.Errorf("OpenStaged refiled the entry: %v", got)
+	}
+	if got := itemFileNames(t, s, "Stale.Release"); got["s.mkv"] != "h-stale" {
+		t.Errorf("OpenStaged dropped the orphan folder record: %v", got)
+	}
+
+	refiled, dropped, err := s.reconcileEntryItems()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refiled != 1 || len(dropped) != 1 || dropped[0] != "Stale.Release" {
+		t.Errorf("pass refiled %d and dropped %v, want 1 and [Stale.Release]", refiled, dropped)
+	}
+}

@@ -194,3 +194,76 @@ func TestApplyPendingRestoreKeepsMarkerWhenHoldCannotBeWritten(t *testing.T) {
 		t.Fatal("live db moved")
 	}
 }
+
+// A snapshot can hold an entry whose folder has no item record (the damage
+// the start-up name-index pass repairs). Staging and the restore check
+// compare the stores with what the import wrote, so neither may repair it:
+// the restore is staged as the snapshot holds it and the check reports ok.
+func TestStageDBRestoreKeepsAnEntryWithoutFolderRecord(t *testing.T) {
+	st := newSourceStore(t)
+	// A second store holding only "One": its items blob stands in for a
+	// snapshot whose "Two" lost its folder record.
+	short, err := storage.NewStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = short.Close() })
+	if err := short.AddOrUpdate(&storage.Entry{InfoHash: "aaa", Name: "One", Category: "movies",
+		Status: debridTypes.TorrentStatus("downloaded")}); err != nil {
+		t.Fatal(err)
+	}
+	if n := short.StoreCounts()["items"]; n != 1 {
+		t.Fatalf("short source has %d items, want 1", n)
+	}
+
+	repo := backuptest.NewMemRepo()
+	ctx := context.Background()
+	full, err := backup.NewDBExporter(st)(ctx, repo, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	partial, err := backup.NewDBExporter(short)(ctx, repo, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full.StoreBlobs["items"] = partial.StoreBlobs["items"]
+	full.Records = 0
+	snap := &backup.Snapshot{
+		ID:         "snap-no-folder",
+		Decypharr:  backup.BuildInfo{Commit: "abc1234", DBFormat: storage.DBFormat},
+		Components: map[backup.Component]backup.ComponentEntry{backup.ComponentDB: full},
+	}
+	if err := repo.WriteSnapshot(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+
+	main := t.TempDir()
+	resp, err := backup.StageDBRestore(repo, snap.ID, main)
+	if err != nil {
+		t.Fatalf("staging refused the snapshot: %v", err)
+	}
+	if resp.Counts["entries"] != 2 || resp.Counts["items"] != 1 {
+		t.Fatalf("staged counts = %v, want 2 entries and 1 item", resp.Counts)
+	}
+
+	rep, err := backup.CheckRestore(ctx, repo, snap.ID, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.OK() || rep.EntriesWithoutFolderItem != 1 || rep.FolderItemsMissed != 0 {
+		t.Fatalf("check report = %+v", rep)
+	}
+
+	// The first start after the swap files "Two" again.
+	if err := backup.ApplyPendingRestore(main); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := storage.NewStorage(filepath.Join(main, "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	if n := restored.StoreCounts()["items"]; n != 2 {
+		t.Fatalf("after the first start items = %d, want 2", n)
+	}
+}

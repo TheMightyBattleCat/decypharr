@@ -195,7 +195,7 @@ func importAndOpenNamed(dir string, records int, naming config.WebDavFolderNamin
 	if records != 0 && total != records {
 		return nil, nil, fmt.Errorf("restored database has %d records, the snapshot recorded %d", total, records)
 	}
-	st, err := storage.NewStorage(dir)
+	st, err := storage.OpenStaged(dir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("restored database does not open: %w", err)
 	}

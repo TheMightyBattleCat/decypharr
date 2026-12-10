@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -117,7 +118,25 @@ func dropLegacyStores(baseDir string, log zerolog.Logger) {
 	}
 }
 
+// NewStorage opens the database in dbPath, creating it when missing. It
+// migrates old entry metadata and makes the name index agree with the
+// entries (logging what it refiled and dropped).
 func NewStorage(dbPath string) (*Storage, error) {
+	return openStorage(dbPath, true)
+}
+
+// OpenStaged opens a database as NewStorage does but leaves the name index
+// as it is. A restore's staging and check opens use it: they compare the
+// stores with what the import wrote, and the first real start after the
+// swap repairs the index and logs it.
+func OpenStaged(dbPath string) (*Storage, error) {
+	return openStorage(dbPath, false)
+}
+
+// maxLoggedFolders caps the dropped folder names one start-up log line lists.
+const maxLoggedFolders = 50
+
+func openStorage(dbPath string, repairIndex bool) (*Storage, error) {
 	dbPath = filepath.Clean(dbPath)
 	if err := os.MkdirAll(dbPath, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create db directory: %w", err)
@@ -185,10 +204,21 @@ func NewStorage(dbPath string) (*Storage, error) {
 		log.Info().Int("count", count).Msg("Migrated entry metadata to new format")
 	}
 
-	if refiled, dropped, err := s.reconcileEntryItems(); err != nil {
-		log.Warn().Err(err).Int("refiled", refiled).Int("dropped", dropped).Msg("Name index check failed")
-	} else if refiled+dropped > 0 {
-		log.Warn().Int("refiled", refiled).Int("dropped", dropped).Msg("Name index disagreed with the entries: refiled entries and dropped folders no entry lists")
+	if !repairIndex {
+		return s, nil
+	}
+	refiled, dropped, err := s.reconcileEntryItems()
+	slices.Sort(dropped)
+	shown := dropped
+	if len(shown) > maxLoggedFolders {
+		shown = shown[:maxLoggedFolders]
+	}
+	if err != nil {
+		log.Warn().Err(err).Int("refiled", refiled).Int("dropped", len(dropped)).Strs("dropped_folders", shown).Msg("Name index check failed")
+	} else if refiled+len(dropped) > 0 {
+		log.Warn().Int("refiled", refiled).Int("dropped", len(dropped)).Strs("dropped_folders", shown).
+			Int("dropped_not_listed", len(dropped)-len(shown)).
+			Msg("Name index disagreed with the entries: refiled entries and dropped folders no entry lists")
 	}
 
 	return s, nil

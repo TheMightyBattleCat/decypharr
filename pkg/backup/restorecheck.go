@@ -83,7 +83,7 @@ func CheckRestore(ctx context.Context, repo Repo, snapshotID, scratch string) (R
 		return rep, err
 	}
 	rep.Import = *imp
-	st, err := storage.NewStorage(dir)
+	st, err := storage.OpenStaged(dir)
 	if err != nil {
 		return rep, fmt.Errorf("restored database does not open: %w", err)
 	}

@@ -85,7 +85,7 @@ func (s *Storage) ForEachEntryItem(fn func(*EntryItem) error) error {
 // kept folder are left alone: a season split out of a pack keeps rows
 // carrying the pack's InfoHash, which need not be stored. An entry saved
 // under another folder naming is not filed again under the running one.
-func (s *Storage) reconcileEntryItems() (refiled, dropped int, err error) {
+func (s *Storage) reconcileEntryItems() (refiled int, dropped []string, err error) {
 	itemFiles := make(map[string]map[string]struct{})
 	itemHashes := make(map[string]map[string]struct{})
 	err = s.ForEachEntryItem(func(item *EntryItem) error {
@@ -102,7 +102,7 @@ func (s *Storage) reconcileEntryItems() (refiled, dropped int, err error) {
 		return nil
 	})
 	if err != nil {
-		return 0, 0, err
+		return 0, nil, err
 	}
 
 	// folders is every entry's folder under every naming, plus the one it
@@ -121,7 +121,7 @@ func (s *Storage) reconcileEntryItems() (refiled, dropped int, err error) {
 		return nil
 	})
 	if err != nil {
-		return 0, 0, err
+		return 0, nil, err
 	}
 
 	var stale []*Entry
@@ -151,7 +151,7 @@ func (s *Storage) reconcileEntryItems() (refiled, dropped int, err error) {
 		return nil
 	})
 	if err != nil {
-		return 0, 0, err
+		return 0, nil, err
 	}
 	for _, entry := range stale {
 		if err := s.updateEntryItem(entry); err != nil {
@@ -181,7 +181,7 @@ func (s *Storage) reconcileEntryItems() (refiled, dropped int, err error) {
 			return refiled, dropped, err
 		}
 		_ = s.DeleteEntryHealth(folder)
-		dropped++
+		dropped = append(dropped, folder)
 	}
 	return refiled, dropped, nil
 }
