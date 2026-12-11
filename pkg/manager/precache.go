@@ -764,8 +764,17 @@ func (p *Precache) playedBurstFile(entry *storage.Entry, filename string, from i
 	p.maybePrecacheNextEpisodes(entry, filename)
 }
 
-// onPlayedBurst runs playedBurst, or playedBurstFile when unset.
+// onPlayedBurst runs playedBurst, or playedBurstFile when unset. While
+// pre-cache is paused it gives the walk mark back instead: the pause skips
+// every episode of the walk, and a used-up mark kept the play after Resume
+// from moving the walk on.
 func (p *Precache) onPlayedBurst(entry *storage.Entry, filename string, from int64) {
+	if p.Paused() {
+		p.mu.Lock()
+		delete(p.walked, entry.InfoHash+":"+filename)
+		p.mu.Unlock()
+		return
+	}
 	if p.playedBurst != nil {
 		p.playedBurst(entry, filename, from)
 		return
