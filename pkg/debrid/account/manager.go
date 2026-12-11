@@ -169,9 +169,13 @@ func (m *Manager) Disable(account *Account) {
 	m.current.Store(activeAccounts[0])
 }
 
-// setAside disables a traffic-limited account until the daily reset. Real-
-// Debrid reports no reset time, so the next 00:00 UTC is used.
-func (m *Manager) setAside(account *Account) {
+// SetAside disables a traffic-limited account until the daily reset, so an
+// account sync does not turn it back on early. Real-Debrid reports no reset
+// time, so the next 00:00 UTC is used.
+func (m *Manager) SetAside(account *Account) {
+	if account == nil {
+		return
+	}
 	now := m.now()
 	year, month, day := now.UTC().Date()
 	until := time.Date(year, month, day+1, 0, 0, 0, 0, time.UTC)
@@ -198,7 +202,7 @@ func (m *Manager) wake() {
 
 func (m *Manager) noteTrafficLimit(account *Account, err error) {
 	if errors.Is(err, customerror.TrafficExceededError) && !errors.Is(err, ErrRateLimited) {
-		m.setAside(account)
+		m.SetAside(account)
 	}
 }
 

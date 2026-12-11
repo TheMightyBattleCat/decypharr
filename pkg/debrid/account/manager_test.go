@@ -202,3 +202,34 @@ func TestSoleTrafficLimitedAccountIsStillAsked(t *testing.T) {
 		t.Fatalf("calls = %d, want 2: with no other key the limited one is asked", calls)
 	}
 }
+
+// A key set aside from outside the manager (the link check) stays out
+// through an account sync until 00:00 UTC, then takes its place back.
+func TestSetAsideKeyRestsThroughSyncUntilReset(t *testing.T) {
+	var logs bytes.Buffer
+	m, first := newTestManager(&logs)
+	second := &Account{Token: "second", Index: 1, Debrid: first.Debrid, links: xsync.NewMap[string, types.DownloadLink]()}
+	m.accounts.Store(second.Token, second)
+	clock := time.Date(2026, 3, 4, 15, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return clock }
+
+	m.SetAside(first)
+	m.Sync(func(*Account) error { return nil })
+	if !first.Disabled.Load() || m.Current() != second {
+		t.Fatalf("after a sync: first disabled=%v, current=%s; want first resting and second current", first.Disabled.Load(), m.Current().Token)
+	}
+
+	clock = time.Date(2026, 3, 4, 23, 59, 59, 0, time.UTC)
+	m.Sync(func(*Account) error { return nil })
+	if !first.Disabled.Load() {
+		t.Fatal("first back before the reset")
+	}
+
+	clock = time.Date(2026, 3, 5, 0, 0, 0, 0, time.UTC)
+	if got := m.Current(); got != first {
+		t.Fatalf("after the reset current = %s, want first", got.Token)
+	}
+	if first.Disabled.Load() {
+		t.Fatal("first still disabled after the reset")
+	}
+}

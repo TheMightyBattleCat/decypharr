@@ -432,7 +432,9 @@ func (s *Service) disableLinkAccount(link types.DownloadLink, linkErr *Error) er
 		return fmt.Errorf("account not found for token %s", utils.Mask(link.Token))
 	}
 
-	accountManager.Disable(account)
+	// Every account issue is a used-up traffic allowance: rest the key until
+	// the daily reset so the next account sync does not turn it back on.
+	accountManager.SetAside(account)
 
 	// Remove all validations for all the links
 	s.validated.Clear()
