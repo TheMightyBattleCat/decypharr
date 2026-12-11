@@ -46,6 +46,47 @@ func TestHealthcheckReachesAServerBoundToOneAddress(t *testing.T) {
 	if err != nil {
 		t.Skipf("cannot listen on a non-loopback address: %v", err)
 	}
+	healthcheckAgainst(t, ln, ip)
+}
+
+// A link-local IPv6 address is only complete with its zone.
+func TestHealthcheckReachesAServerBoundToAZonedAddress(t *testing.T) {
+	ln, bind := listenLinkLocal(t)
+	healthcheckAgainst(t, ln, bind)
+}
+
+// listenLinkLocal listens on the first link-local IPv6 address that takes a
+// listener, and returns it with its zone.
+func listenLinkLocal(t *testing.T) (net.Listener, string) {
+	t.Helper()
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, iface := range ifaces {
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			n, ok := a.(*net.IPNet)
+			if !ok || n.IP.To4() != nil || !n.IP.IsLinkLocalUnicast() {
+				continue
+			}
+			bind := n.IP.String() + "%" + iface.Name
+			if ln, err := net.Listen("tcp", net.JoinHostPort(bind, "0")); err == nil {
+				return ln, bind
+			}
+		}
+	}
+	t.Skip("cannot listen on a link-local IPv6 address here")
+	return nil, ""
+}
+
+// healthcheckAgainst serves on ln and runs the healthcheck, as its own
+// process, with bind as the configured bind address.
+func healthcheckAgainst(t *testing.T, ln net.Listener, bind string) {
+	t.Helper()
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	_ = srv.Listener.Close()
 	srv.Listener = ln
@@ -56,7 +97,7 @@ func TestHealthcheckReachesAServerBoundToOneAddress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := json.Marshal(map[string]any{"bind_address": ip, "port": port, "use_auth": false})
+	cfg, err := json.Marshal(map[string]any{"bind_address": bind, "port": port, "use_auth": false})
 	if err != nil {
 		t.Fatal(err)
 	}

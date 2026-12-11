@@ -148,7 +148,8 @@ func dialHost(bindAddress string) string {
 func localURL(host, port, baseUrl, endpoint string) string {
 	base := strings.Trim(baseUrl, "/")
 	endpoint = strings.TrimLeft(endpoint, "/")
-	root := "http://" + net.JoinHostPort(host, port)
+	// A URL writes the % before the zone of a link-local address as %25.
+	root := "http://" + net.JoinHostPort(strings.Replace(host, "%", "%25", 1), port)
 
 	switch {
 	case base == "" && endpoint == "":
