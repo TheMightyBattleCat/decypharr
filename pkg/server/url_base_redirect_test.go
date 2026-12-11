@@ -115,3 +115,31 @@ func TestSetupRedirectUnderTheURLBase(t *testing.T) {
 		})
 	}
 }
+
+// The session cookie's path is the base with its slash, so a browser sends no
+// cookie for the base without it. That path is redirected to the one with the
+// slash instead of being read as signed out.
+func TestBaseWithoutItsSlashRedirectsToTheBase(t *testing.T) {
+	installWithLogin(t)
+	router := baseRouter(t, "/dp/")
+	checkRedirects(t, router, nil, []redirectCase{
+		{"GET", "/dp", "", 301, "/dp/"},
+		{"GET", "/dp?a=1", "", 301, "/dp/?a=1"},
+		{"GET", "/dp/", "", 303, "/dp/login"},
+	})
+
+	// The router has no HEAD or POST route for the page, so these two go to
+	// the middleware itself.
+	s := &Server{logger: zerolog.Nop(), cookie: sessions.NewCookieStore([]byte("k")), urlBase: "/dp/"}
+	protected := s.authMiddleware(http.NotFoundHandler())
+	checkRedirects(t, protected, nil, []redirectCase{
+		{"HEAD", "/dp", "", 301, "/dp/"},
+		{"POST", "/dp", "", 303, "/dp/login"},
+	})
+
+	// At the root there is no slash to add.
+	installWithLogin(t)
+	checkRedirects(t, baseRouter(t, "/"), nil, []redirectCase{
+		{"GET", "/", "", 303, "/login"},
+	})
+}

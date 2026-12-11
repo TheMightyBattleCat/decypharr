@@ -14,6 +14,18 @@ import (
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The session cookie's path ends in a slash, so a browser sends none
+		// for the URL base without it: send the client to the base with the
+		// slash before looking for a session.
+		if s.isBareURLBase(r) {
+			rel := "/"
+			if r.URL.RawQuery != "" {
+				rel += "?" + r.URL.RawQuery
+			}
+			s.redirect(w, r, rel, http.StatusMovedPermanently)
+			return
+		}
+
 		// Check if setup is needed
 		cfg := config.Get()
 		if !cfg.UseAuth {
@@ -124,6 +136,16 @@ func (s *Server) setupAuthMiddleware(next http.Handler) http.Handler {
 func (s *Server) redirect(w http.ResponseWriter, r *http.Request, rel string, code int) {
 	base := strings.TrimSuffix(s.urlBase, "/")
 	http.Redirect(w, r, base+"/"+strings.TrimPrefix(rel, "/"), code)
+}
+
+// isBareURLBase reports whether r is a GET or HEAD for the URL base without
+// its trailing slash. With the base at the root there is no such path.
+func (s *Server) isBareURLBase(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	bare := strings.TrimSuffix(s.urlBase, "/")
+	return bare != "" && r.URL.Path == bare
 }
 
 // trimURLBase returns r's path with the URL base trimmed off.
