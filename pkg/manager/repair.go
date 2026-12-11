@@ -436,10 +436,10 @@ func (r *Repair) ClearStates(statuses []storage.HealthStatus) (ClearRepairStateR
 }
 
 // ClearDecodeVerification zeroes the decode-clean fingerprint on every
-// EntryHealth record, so the next sweep re-runs the expensive decode
-// verification pass. Unlike ClearStates this does NOT require the sweep
-// to be idle - clearing fingerprints while a sweep is running is safe
-// (the sweep will just re-verify entries it hasn't reached yet).
+// EntryHealth record. Each entry is decoded again at its next check; this
+// does not make any entry due sooner. Unlike ClearStates this does NOT
+// require the sweep to be idle - clearing fingerprints while a sweep is
+// running is safe.
 func (r *Repair) ClearDecodeVerification() (int, error) {
 	return r.manager.storage.ClearAllDecodeVerification()
 }
