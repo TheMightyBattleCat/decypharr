@@ -1467,12 +1467,104 @@ func (s *Server) handleRecheckEntry(w http.ResponseWriter, r *http.Request) {
 // connection.
 const maxRecheckWait = 10 * time.Minute
 
+// repairRowIDs is what the Repair page showed for each row it acts on: per
+// entry name, the info hashes of the files listed under it (broken files for
+// Fix and Clear, unverified files for Replace).
+type repairRowIDs map[string][]string
+
+func brokenFileIDs(h *storage.EntryHealth) []string {
+	ids := make([]string, 0, len(h.BrokenFiles))
+	for _, f := range h.BrokenFiles {
+		ids = append(ids, f.InfoHash)
+	}
+	return ids
+}
+
+func unverifiedFileIDs(h *storage.EntryHealth) []string {
+	ids := make([]string, 0, len(h.UnverifiedFiles))
+	for _, f := range h.UnverifiedFiles {
+		ids = append(ids, f.InfoHash)
+	}
+	return ids
+}
+
+// idSet is ids trimmed, without empties and duplicates, sorted: the files of
+// one entry often share one hash, and the order is not part of the identity.
+func idSet(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// refuseStaleRepairRows checks the named rows of a delete, clear or re-grab
+// request against their records before anything is acted on. A record whose
+// files now carry other ids than the page showed was re-grabbed or checked
+// again since the page loaded, and acting by name would act on that other
+// copy: one such name refuses the whole request with 409 listing them, and
+// nothing is done. A name sent without ids (a page from an older build), or
+// whose record's files carry none, is acted on by name with one WARN for the
+// request. A name with no record passes: the action skips it. No names means
+// every entry, with no row to check.
+func (s *Server) refuseStaleRepairRows(w http.ResponseWriter, action string, names []string, sent repairRowIDs, fileIDs func(*storage.EntryHealth) []string) bool {
+	shown := make(map[string][]string, len(sent))
+	for name, ids := range sent {
+		shown[strings.TrimSpace(name)] = ids
+	}
+	var stale, unsent, unchecked []string
+	for _, name := range names {
+		if name = strings.TrimSpace(name); name == "" {
+			continue
+		}
+		want, ok := shown[name]
+		if !ok {
+			unsent = append(unsent, name)
+			continue
+		}
+		h, err := s.manager.Storage().GetEntryHealth(name)
+		if errors.Is(err, appendstore.ErrKeyNotFound) {
+			continue
+		}
+		if err != nil {
+			http.Error(w, fmt.Sprintf("Could not read the repair record of %s, nothing was done: %v", name, err), http.StatusInternalServerError)
+			return true
+		}
+		have := idSet(fileIDs(h))
+		switch {
+		case len(have) == 0:
+			unchecked = append(unchecked, name)
+		case !slices.Equal(have, idSet(want)):
+			stale = append(stale, name)
+		}
+	}
+	if len(stale) > 0 {
+		http.Error(w, "Changed since the page loaded (re-grabbed or checked again), nothing was done. Reload and try again: "+strings.Join(stale, ", "), http.StatusConflict)
+		return true
+	}
+	if len(unsent) > 0 {
+		s.logger.Warn().Str("action", action).Strs("entries", unsent).
+			Msg("Repair request names entries without the file ids its page showed (a page from an older build?), so it acts by name; a later release will refuse such requests")
+	}
+	if len(unchecked) > 0 {
+		s.logger.Warn().Str("action", action).Strs("entries", unchecked).
+			Msg("Repair request acts by name: these records list no file ids to check the copy against")
+	}
+	return false
+}
+
 // handleFixBroken kicks off the Arr delete + re-search pass on currently
-// broken entries. Body: {"names": ["...", ...]}. Empty/missing names ⇒ fix
-// every broken entry in storage.
+// broken entries. Body: {"names": ["...", ...], "ids": {"<name>": ["<info
+// hash>", ...]}}; ids are the broken files' info hashes the page showed (see
+// refuseStaleRepairRows). Empty/missing names ⇒ fix every broken entry in
+// storage.
 func (s *Server) handleFixBroken(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Names []string `json:"names,omitempty"`
+		Names []string     `json:"names,omitempty"`
+		IDs   repairRowIDs `json:"ids,omitempty"`
 	}
 	// Body is optional; ignore decode errors for empty / missing bodies.
 	if r.Body != nil && r.ContentLength != 0 {
@@ -1484,6 +1576,9 @@ func (s *Server) handleFixBroken(w http.ResponseWriter, r *http.Request) {
 	svc := s.manager.Repair()
 	if svc == nil {
 		http.Error(w, "Repair service not available", http.StatusServiceUnavailable)
+		return
+	}
+	if s.refuseStaleRepairRows(w, backup.ActionFixBroken, req.Names, req.IDs, brokenFileIDs) {
 		return
 	}
 	if s.preActionRefused(w, r, backup.ActionFixBroken) {
@@ -1583,15 +1678,17 @@ func (s *Server) handleListUnverified(w http.ResponseWriter, r *http.Request) {
 // handleReplaceUnverified re-grabs the replaceable files (tail truncated,
 // volumes out of order) of unverified
 // entries without blocklisting their releases. Body: {"names": [...],
-// "limit": N, "force": bool}; no names means every such entry, limit
-// defaults to 25; force re-grabs a posting the Arr brought back after a
-// re-grab away from it (listed as deferred otherwise). 409 while another
-// repair run is active.
+// "ids": {"<name>": [...]}, "limit": N, "force": bool}; ids are the
+// unverified files' info hashes the page showed (see refuseStaleRepairRows);
+// no names means every such entry, limit defaults to 25; force re-grabs a
+// posting the Arr brought back after a re-grab away from it (listed as
+// deferred otherwise). 409 while another repair run is active.
 func (s *Server) handleReplaceUnverified(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Names []string `json:"names,omitempty"`
-		Limit int      `json:"limit,omitempty"`
-		Force bool     `json:"force,omitempty"`
+		Names []string     `json:"names,omitempty"`
+		IDs   repairRowIDs `json:"ids,omitempty"`
+		Limit int          `json:"limit,omitempty"`
+		Force bool         `json:"force,omitempty"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := json.ConfigDefault.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1602,6 +1699,9 @@ func (s *Server) handleReplaceUnverified(w http.ResponseWriter, r *http.Request)
 	svc := s.manager.Repair()
 	if svc == nil {
 		http.Error(w, "Repair service not available", http.StatusServiceUnavailable)
+		return
+	}
+	if s.refuseStaleRepairRows(w, backup.ActionReplaceUnverified, req.Names, req.IDs, unverifiedFileIDs) {
 		return
 	}
 	if s.preActionRefused(w, r, backup.ActionReplaceUnverified) {
@@ -1620,11 +1720,14 @@ func (s *Server) handleReplaceUnverified(w http.ResponseWriter, r *http.Request)
 }
 
 // handleClearBroken clears currently broken files without asking the Arr to
-// re-search for replacements. Body: {"names": ["...", ...]}. Empty/missing
-// names ⇒ clear every broken entry in storage.
+// re-search for replacements. Body: {"names": ["...", ...], "ids": {"<name>":
+// [...]}}; ids are the broken files' info hashes the caller saw (see
+// refuseStaleRepairRows). Empty/missing names ⇒ clear every broken entry in
+// storage.
 func (s *Server) handleClearBroken(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Names []string `json:"names,omitempty"`
+		Names []string     `json:"names,omitempty"`
+		IDs   repairRowIDs `json:"ids,omitempty"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := json.ConfigDefault.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1635,6 +1738,9 @@ func (s *Server) handleClearBroken(w http.ResponseWriter, r *http.Request) {
 	svc := s.manager.Repair()
 	if svc == nil {
 		http.Error(w, "Repair service not available", http.StatusServiceUnavailable)
+		return
+	}
+	if s.refuseStaleRepairRows(w, backup.ActionClearBroken, req.Names, req.IDs, brokenFileIDs) {
 		return
 	}
 	if s.preActionRefused(w, r, backup.ActionClearBroken) {

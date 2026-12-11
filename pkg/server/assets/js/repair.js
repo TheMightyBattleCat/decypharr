@@ -892,7 +892,7 @@ class RepairManager {
                 tr.querySelector('[data-action="fix"]'),
                 () => [h.entry_name],
                 'delete & re-search',
-                () => this.fixOne(h.entry_name),
+                () => this.fixOne(h.entry_name, h.broken_files),
             );
         }
         this.renderBrokenPagination();
@@ -1270,18 +1270,34 @@ class RepairManager {
             : `Replace all${total ? ` (${total})` : ''}`;
     }
 
+    // fileIDs is the set of info hashes of the files a row lists. Sent with
+    // an action on the row, it lets the server refuse (409) when the entry was
+    // re-grabbed or checked again since the page loaded and lists other files.
+    fileIDs(files) {
+        return [...new Set((files || []).map((f) => f.info_hash).filter(Boolean))].sort();
+    }
+
     async replaceUnverified(names, force = false) {
         const btn = document.getElementById('replaceUnverifiedBtn');
         if (btn) btn.disabled = true;
         let again = [];
+        const shown = new Map(this.unverifiedState.items.map((h) => [h.entry_name, h]));
+        const ids = {};
+        for (const n of names) {
+            if (shown.has(n)) ids[n] = this.fileIDs(shown.get(n).unverified_files);
+        }
         try {
             const res = await fetch(`${this.api}/repair/unverified/replace`, {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({names, limit: names.length, force}),
+                body: JSON.stringify({names, ids, limit: names.length, force}),
             });
             const text = await res.text();
-            if (!res.ok) throw new Error(text.trim() || `HTTP ${res.status}`);
+            if (!res.ok) {
+                // A row changed since the page loaded: show the list as it is now.
+                if (res.status === 409) this.loadUnverified();
+                throw new Error(text.trim() || `HTTP ${res.status}`);
+            }
             const data = text ? JSON.parse(text) : {};
             const queued = data.queued?.length ?? 0;
             const reordered = data.reordered?.length ?? 0;
@@ -1329,15 +1345,20 @@ class RepairManager {
         }
     }
 
-    // fixOne is fixBroken for a single row of the broken-entries modal.
-    async fixOne(name) {
+    // fixOne is fixBroken for a single row of the broken-entries modal; files
+    // are the broken files the row lists (see fileIDs).
+    async fixOne(name, files) {
         try {
             const res = await fetch(`${this.api}/repair/fix`, {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({names: [name]}),
+                body: JSON.stringify({names: [name], ids: {[name]: this.fileIDs(files)}}),
             });
-            if (!res.ok) throw new Error((await res.text()).trim() || `HTTP ${res.status}`);
+            if (!res.ok) {
+                // A row changed since the page loaded: show the list as it is now.
+                if (res.status === 409) this.loadBroken();
+                throw new Error((await res.text()).trim() || `HTTP ${res.status}`);
+            }
             this.toast(`Fix started for ${name}`, 'success');
             await Promise.all([this.loadStatus(), this.loadHistory()]);
         } catch (e) {

@@ -988,6 +988,10 @@ func (s *Server) handleOverlayResearch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, manager.ErrPlaybackCopyReplaced.Error(), http.StatusConflict)
 		return
 	}
+	if req.NzbID == "" {
+		s.logger.Warn().Str("entry", req.Entry).Str("file", req.File).Str("nzb_id", entry.InfoHash).
+			Msg("Overlay re-search request has no nzb_id (a page from an older build?), so it acts on the copy the name serves now; a later release will refuse such requests")
+	}
 
 	if u := s.manager.Usenet(); u != nil {
 		if _, err := u.OverlayDeleteFile(entry.InfoHash, req.File); err != nil {

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/pkg/manager"
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -16,7 +17,8 @@ import (
 
 // "Delete & re-search" on the row of a copy a same-name re-grab replaced
 // answers 409 and starts nothing (single and bulk); the live copy's row and a
-// row with no nzb_id still go on to the repair.
+// row with no nzb_id still go on to the repair, the latter with a WARN that
+// it acted on whichever copy the name serves.
 func TestOverlayResearchRefusesReplacedCopyRow(t *testing.T) {
 	config.Reset()
 	config.SetConfigPath(t.TempDir())
@@ -47,7 +49,8 @@ func TestOverlayResearchRefusesReplacedCopyRow(t *testing.T) {
 		t.Fatalf("setup: the name does not serve the re-grab: %v %v", got, err)
 	}
 
-	s := &Server{manager: mgr}
+	var logs bytes.Buffer
+	s := &Server{manager: mgr, logger: zerolog.New(zerolog.SyncWriter(&logs))}
 	post := func(body map[string]any) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(body)
 		req := httptest.NewRequest(http.MethodPost, "/api/overlay/research", bytes.NewReader(raw))
@@ -66,9 +69,13 @@ func TestOverlayResearchRefusesReplacedCopyRow(t *testing.T) {
 	// No Arr is configured, so a request that reaches the repair fails
 	// there (502), never with the replaced-copy answer.
 	for _, id := range []string{newHash, ""} {
+		logs.Reset()
 		rec := post(map[string]any{"entry": folder, "file": file, "nzb_id": id})
 		if rec.Code == http.StatusConflict {
 			t.Errorf("nzb_id %q: live row refused as replaced: %q", id, rec.Body.String())
+		}
+		if warned := strings.Contains(logs.String(), "has no nzb_id"); warned != (id == "") {
+			t.Errorf("nzb_id %q: no-nzb_id WARN logged = %v, want %v; logs: %s", id, warned, id == "", logs.String())
 		}
 	}
 }
