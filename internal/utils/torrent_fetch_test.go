@@ -28,6 +28,12 @@ func TestOpenMagnetHttpURLTellsFetchFailureFromBadLink(t *testing.T) {
 			panic(http.ErrAbortHandler)
 		case "/to-magnet":
 			http.Redirect(w, r, "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", http.StatusFound)
+		case "/busy":
+			w.WriteHeader(http.StatusTooManyRequests)
+		case "/down":
+			w.WriteHeader(http.StatusBadGateway)
+		case "/gone":
+			w.WriteHeader(http.StatusNotFound)
 		default:
 			_, _ = w.Write([]byte("<html>not a torrent</html>"))
 		}
@@ -45,6 +51,9 @@ func TestOpenMagnetHttpURLTellsFetchFailureFromBadLink(t *testing.T) {
 		"redirect to magnet": {srv.URL + "/to-magnet", false},
 		"html body":          {srv.URL + "/page", false},
 		"unknown scheme":     {"httpx://example.invalid/a.torrent", false},
+		"rate limited":       {srv.URL + "/busy", true},
+		"server error":       {srv.URL + "/down", true},
+		"not found":          {srv.URL + "/gone", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := OpenMagnetHttpURL(context.Background(), tt.link, false)

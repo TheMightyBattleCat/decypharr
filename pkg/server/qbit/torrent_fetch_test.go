@@ -63,6 +63,15 @@ func TestTorrentsAddTellsFetchFailureFromBadLink(t *testing.T) {
 			<-release
 		case "/dropped":
 			panic(http.ErrAbortHandler)
+		case "/busy":
+			http.Error(w, "slow down", http.StatusTooManyRequests)
+		case "/down":
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		case "/down-with-torrent":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write(torrent.Bytes())
+		case "/gone":
+			http.NotFound(w, r)
 		case "/good":
 			_, _ = w.Write(torrent.Bytes())
 		default:
@@ -78,11 +87,16 @@ func TestTorrentsAddTellsFetchFailureFromBadLink(t *testing.T) {
 		code      string
 		retryable bool
 		permanent bool
+		message   string
 	}{
 		"timeout":            {path: "/silent", status: http.StatusBadGateway, code: "torrent_fetch_failed", retryable: true},
 		"connection dropped": {path: "/dropped", status: http.StatusBadGateway, code: "torrent_fetch_failed", retryable: true},
 		"html body":          {path: "/page", status: http.StatusBadRequest, code: "invalid_magnet", permanent: true},
 		"valid torrent":      {path: "/good", status: http.StatusOK},
+		"rate limited":       {path: "/busy", status: http.StatusBadGateway, code: "torrent_fetch_failed", retryable: true, message: "429"},
+		"server error":       {path: "/down", status: http.StatusBadGateway, code: "torrent_fetch_failed", retryable: true, message: "503"},
+		"error with torrent": {path: "/down-with-torrent", status: http.StatusBadGateway, code: "torrent_fetch_failed", retryable: true, message: "503"},
+		"not found":          {path: "/gone", status: http.StatusBadRequest, code: "invalid_magnet", permanent: true, message: "404"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
@@ -98,6 +112,9 @@ func TestTorrentsAddTellsFetchFailureFromBadLink(t *testing.T) {
 			}
 			if tt.code == "" {
 				return
+			}
+			if !strings.Contains(rec.Body.String(), tt.message) {
+				t.Fatalf("response does not name %q: %s", tt.message, rec.Body.String())
 			}
 			var response torrentAddErrorResponse
 			if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
