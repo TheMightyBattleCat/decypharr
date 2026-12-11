@@ -26,6 +26,7 @@ const (
 	ActionDeleteEntry             = "delete_entry"
 	ActionDeleteEntries           = "delete_entries"
 	ActionLinksCleanup            = "links_cleanup"
+	ActionPlexReapApply           = "plex_reap_apply"
 	ActionUpgrade                 = "upgrade"
 )
 

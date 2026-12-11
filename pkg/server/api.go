@@ -1011,6 +1011,8 @@ func (s *Server) handlePlexReapScan(w http.ResponseWriter, r *http.Request) {
 
 // handlePlexReapApply removes the stale versions of chosen backlog items
 // (rating_keys; empty = every reapable one), re-checking every guard first.
+// Refused while the post-restore hold is on, and preceded by a safety
+// snapshot like the other destructive actions.
 func (s *Server) handlePlexReapApply(w http.ResponseWriter, r *http.Request) {
 	reaper := s.manager.PlexReaper()
 	if reaper == nil || !config.Get().Plex.Enabled() {
@@ -1025,6 +1027,13 @@ func (s *Server) handlePlexReapApply(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Invalid request body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
+	}
+	if s.manager.PostRestoreHold() {
+		utils.JSONResponse(w, map[string]string{"error": "the post-restore hold is on; release it on the Backups page first"}, http.StatusConflict)
+		return
+	}
+	if s.preActionRefused(w, r, backup.ActionPlexReapApply) {
+		return
 	}
 	if !reaper.StartApply(req.RatingKeys) {
 		http.Error(w, "A scan or apply is already running", http.StatusConflict)

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -19,6 +20,8 @@ import (
 
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/pkg/arr"
+	"github.com/sirrobot01/decypharr/pkg/backup"
+	"github.com/sirrobot01/decypharr/pkg/backup/backuptest"
 	"github.com/sirrobot01/decypharr/pkg/manager"
 )
 
@@ -437,5 +440,64 @@ func TestPlexReapApplyRefusedWhileScanning(t *testing.T) {
 	}
 	if d, _, _, _ := f.plex.snapshot(); len(d) != 0 {
 		t.Fatalf("plex deletes = %v, want none", d)
+	}
+}
+
+// The apply is refused with 409 and nothing is removed while the post-restore
+// hold is on, or when the safety snapshot fails and is set to refuse. A held
+// request takes no snapshot; an allowed one takes one.
+func TestPlexReapApplyHoldAndSafetySnapshot(t *testing.T) {
+	cases := []struct {
+		name          string
+		hold, refused bool
+		code          int
+		body          string
+		preActions    []string
+	}{
+		{name: "post-restore hold", hold: true, code: http.StatusConflict, body: "post-restore hold"},
+		{name: "snapshot refused", refused: true, code: http.StatusConflict, body: "safety snapshot",
+			preActions: []string{backup.ActionPlexReapApply}},
+		{name: "allowed", code: http.StatusAccepted, preActions: []string{backup.ActionPlexReapApply}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPlexReapFixture(t)
+			fake := backuptest.NewService()
+			if tc.refused {
+				fake.PreActionFn = func(context.Context, string) (string, error) {
+					return "", fmt.Errorf("%w: disk full", backup.ErrPreActionRefused)
+				}
+			}
+			f.mgr.SetBackup(fake)
+			f.scan(t) // candidates to act on, were the apply let through
+			if tc.hold {
+				hold := filepath.Join(config.GetMainPath(), backup.PostRestoreHoldFile)
+				if err := os.WriteFile(hold, []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			rec := f.post(t, f.server.handlePlexReapApply, "/api/plex/reap/apply", `{"rating_keys":["100"]}`)
+			if rec.Code != tc.code || !strings.Contains(rec.Body.String(), tc.body) {
+				t.Errorf("apply = %d %s, want %d containing %q", rec.Code, rec.Body.String(), tc.code, tc.body)
+			}
+			st := f.wait(t)
+			if got := fake.PreActions(); !slices.Equal(got, tc.preActions) {
+				t.Errorf("pre-actions = %v, want %v", got, tc.preActions)
+			}
+			deletes, _, _, _ := f.plex.snapshot()
+			if tc.code == http.StatusAccepted {
+				if !slices.Equal(deletes, []string{"100/2000"}) {
+					t.Errorf("plex deletes = %v, want [100/2000]", deletes)
+				}
+				return
+			}
+			if st.Scan.Applied != nil {
+				t.Errorf("a refused apply ran: %+v", st.Scan.Applied)
+			}
+			if len(deletes) != 0 {
+				t.Errorf("plex deletes = %v, want none", deletes)
+			}
+		})
 	}
 }

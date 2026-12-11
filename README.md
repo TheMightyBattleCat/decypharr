@@ -358,9 +358,9 @@ the data folder.
   is ever overwritten, and snapshots that retention deletes locally are deleted there too. Use an encrypted
   (crypt) remote: the backups hold your API keys and settings. The Backups page says whether it is.
 - **A snapshot before anything risky.** Before clearing state, a stale-NZB or link clean-up, a Replace, Fix
-  broken, Fix debrid-gone, Clear broken, Clear superseded, an entry delete or a database upgrade, a small
-  safety snapshot is taken (a few megabytes, taken in seconds). If it cannot be taken the action still runs
-  and says so, unless you set that action to be refused instead.
+  broken, Fix debrid-gone, Clear broken, Clear superseded, removing old Plex versions, an entry delete or a
+  database upgrade, a small safety snapshot is taken (a few megabytes, taken in seconds). If it cannot be
+  taken the action still runs and says so, unless you set that action to be refused instead.
 - **Undelete.** The Backups page lists recently removed entries and brings one back, or exports a single NZB
   record, without a restart.
 - **Settings history.** Every settings save is kept and can be browsed and reverted.
