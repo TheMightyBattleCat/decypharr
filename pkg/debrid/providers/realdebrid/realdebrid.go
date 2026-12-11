@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -403,8 +404,23 @@ func (r *RealDebrid) handleRarArchive(t *types.Torrent, data torrentInfo, select
 		r.logger.Warn().Msgf("No valid files found in RAR archive for torrent: %s", t.Name)
 		return r.handleRarFallback(t, data, downloadLinkObj), nil
 	}
+	// Side files alone would complete the torrent with nothing to import.
+	if !hasMedia(files) && slices.ContainsFunc(selectedFiles, func(f types.File) bool { return utils.IsMediaFile(f.Name) }) {
+		r.logger.Warn().Msgf("No media file in the RAR archive of torrent %s can be served from its byte range", t.Name)
+		return r.handleRarFallback(t, data, downloadLinkObj), nil
+	}
 	r.logger.Info().Msgf("Unpacked RAR archive for torrent: %s with %d files", t.Name, len(files))
 	return files, nil
+}
+
+// hasMedia reports whether any of files is a media file.
+func hasMedia(files map[string]types.File) bool {
+	for name := range files {
+		if utils.IsMediaFile(name) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *RealDebrid) getTorrentFiles(t *types.Torrent, data torrentInfo) map[string]types.File {

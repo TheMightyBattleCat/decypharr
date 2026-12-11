@@ -211,3 +211,86 @@ func TestSelectedFilesWithoutEnoughLinksIsAnError(t *testing.T) {
 		t.Fatalf("files = %#v with no error, want an error for 3 files and 2 links", files)
 	}
 }
+
+// A stored side file must not stand in for a movie that cannot be mapped: when
+// no media member qualifies, the archive itself is listed. Both members are
+// copies of proof4.rar's one member under names of the same length.
+func TestRarFallsBackWhenNoMediaMemberQualifies(t *testing.T) {
+	archive := rarFixture(t, "proof4.rar")
+	plain := rarProvider(t, archive, len(archive), true)
+	reader, err := rar.NewReader(plain.Host + "/archive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	members, err := reader.GetFiles()
+	if err != nil || len(members) != 1 {
+		t.Fatalf("members = %d, %v", len(members), err)
+	}
+	member := members[0]
+	header := reader.HeaderEndPos
+	end := member.DataOffset + member.CompressedSize
+	block := archive[header:end]
+	nameAt := bytes.Index(block, []byte(member.Path))
+	if nameAt < 0 || len(member.Path) != len("proof.jpg") {
+		t.Fatalf("member path %q not found in its header, or not 9 bytes", member.Path)
+	}
+	// build lays out the marker and main header, one copy of the member per
+	// name, and the end block. compressMovie sets the movie copy's method to
+	// a compressed one.
+	build := func(compressMovie bool, names ...string) []byte {
+		out := slices.Clone(archive[:header])
+		for _, name := range names {
+			b := slices.Clone(block)
+			copy(b[nameAt:], name)
+			if compressMovie && name == "proof.mkv" {
+				b[25] = 0x33
+			}
+			out = append(out, b...)
+		}
+		return append(out, archive[end:]...)
+	}
+	size := int(member.Size)
+
+	for _, tc := range []struct {
+		name     string
+		archive  []byte
+		fallback bool
+	}{
+		{"compressed movie beside a stored nfo", build(true, "proof.mkv", "proof.nfo"), true},
+		{"stored movie beside a stored nfo", build(false, "proof.mkv", "proof.nfo"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := rarProvider(t, tc.archive, len(tc.archive), true)
+			check, err := rar.NewReader(r.Host + "/archive")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := check.GetFiles()
+			if err != nil || len(got) != 2 || got[0].Name() != "proof.mkv" || got[1].Name() != "proof.nfo" {
+				t.Fatalf("fixture members = %v, %v; want proof.mkv and proof.nfo", got, err)
+			}
+			data := rarTorrentInfo(t, oneLink, rdSelected{"proof.mkv", size}, rdSelected{"proof.nfo", size})
+			files, err := r.getSelectedFiles(&types.Torrent{Id: "id", Name: "Release"}, data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.fallback {
+				wantArchiveOnly(t, files, len(tc.archive))
+				return
+			}
+			if len(files) != 2 {
+				t.Fatalf("files = %#v, want proof.mkv and proof.nfo", files)
+			}
+			for _, name := range []string{"proof.mkv", "proof.nfo"} {
+				file, ok := files[name]
+				if !ok || file.ByteRange == nil {
+					t.Fatalf("%s: listed %v, range %v; want a byte range", name, ok, file.ByteRange)
+				}
+				body := tc.archive[file.ByteRange[0] : file.ByteRange[1]+1]
+				if int64(len(body)) != file.Size || crc32.ChecksumIEEE(body) != member.CRC {
+					t.Fatalf("%s: range holds %d bytes, crc %08x; want %d, %08x", name, len(body), crc32.ChecksumIEEE(body), file.Size, member.CRC)
+				}
+			}
+		})
+	}
+}
