@@ -390,8 +390,10 @@ func (a *Arr) Request(method, endpoint string, payload any, res any) (*http.Resp
 }
 
 // Validate checks that the Arr answers its health endpoint with this API key.
-// The result is reused for validateResultTTL, and concurrent calls for the
-// same host and key share one request.
+// Its callers pass a URL taken from a download client's login, so a URL that
+// checkClientURL refuses is not contacted. The result is reused for
+// validateResultTTL, and concurrent calls for the same host and key share one
+// request.
 func (a *Arr) Validate() error {
 	if a.Token == "" || a.Host == "" {
 		return fmt.Errorf("arr not configured")
@@ -399,6 +401,9 @@ func (a *Arr) Validate() error {
 
 	if utils.ValidateURL(a.Host) != nil {
 		return fmt.Errorf("invalid arr host URL")
+	}
+	if err := checkClientURL(a.Host); err != nil {
+		return err
 	}
 	key := validateKey{host: a.Host, token: a.Token, skipTLSVerify: a.TLSSkipVerify}
 	_, err, _ := validateFlight.Do(fmt.Sprintf("%s\x00%s\x00%t", key.host, key.token, key.skipTLSVerify), func() (any, error) {
