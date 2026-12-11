@@ -99,7 +99,12 @@ func (s *Service) Stop() {
 	case <-drained:
 	case <-time.After(stopWait):
 		for _, w := range workers {
-			w.abandon()
+			if n := w.abandon(); n > 0 {
+				s.logger.Warn().
+					Str("notifier", w.notifier.Name()).
+					Int("dropped", n).
+					Msg("Stopping, dropped notifications not yet sent")
+			}
 		}
 	}
 	for _, w := range workers {

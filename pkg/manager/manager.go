@@ -696,6 +696,13 @@ func (m *Manager) Stop() error {
 		m.repair.Stop()
 	}
 
+	// Repair was the last worker that notifies: send what is still queued.
+	// Reset relies on this to retire the old service before it builds a new
+	// one.
+	if m.Notifications != nil {
+		m.Notifications.Stop()
+	}
+
 	// Close storage
 	if m.storage != nil {
 		m.logger.Info().Msg("Closing storage database")

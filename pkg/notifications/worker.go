@@ -95,12 +95,14 @@ func (w *worker) close() {
 }
 
 // abandon discards the queued events. A send already in flight is left to end
-// at its own timeout.
-func (w *worker) abandon() {
+// at its own timeout. It returns how many events it discarded.
+func (w *worker) abandon() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	discarded := len(w.pending)
 	w.closed = true
 	w.pending = nil
+	return discarded
 }
 
 // reportDrops logs how many events were dropped since the last report.

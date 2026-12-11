@@ -102,7 +102,8 @@ func TestStopAbandonsAHungQueue(t *testing.T) {
 	stopWait = 200 * time.Millisecond
 	t.Cleanup(func() { stopWait = wait })
 
-	svc, callback := holdFirstSend(t, zerolog.Nop())
+	logs := &lockedBuffer{}
+	svc, callback := holdFirstSend(t, zerolog.New(logs))
 	notifyNumbered(svc, 1, 10)
 
 	stopped := make(chan struct{})
@@ -114,6 +115,9 @@ func TestStopAbandonsAHungQueue(t *testing.T) {
 	case <-stopped:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Stop did not return while a send was hung")
+	}
+	if got := logs.String(); !strings.Contains(got, `"dropped":9,`) {
+		t.Errorf("want the 9 abandoned events logged, got: %s", got)
 	}
 	callback.release()
 	time.Sleep(200 * time.Millisecond)
