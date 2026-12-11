@@ -622,7 +622,21 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 			if sf.recoverFailedForPlayback(ctx, segIdx) {
 				return sf.padUnfit(ctx, segIdx)
 			}
-			return sf.cache.GetError(segIdx)
+			if err := sf.cache.GetError(segIdx); err != nil {
+				return err
+			}
+			// No cause: another read reset the slot to take it (the
+			// reset clears the cause) or it is Failed with none. Either
+			// way nothing is on disk for this read, so a nil here would
+			// pass for fetched data: go again instead.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := sf.ctx.Err(); err != nil {
+				return err
+			}
+			sf.cache.ResetFailed(segIdx)
+			return sf.doFetch(ctx, segIdx)
 		case StateFetching:
 			// Wait for the other fetcher. Its article-not-found is not
 			// this read's answer when this read may pad: go again, so
