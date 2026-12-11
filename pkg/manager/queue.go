@@ -132,10 +132,9 @@ func (q *Queue) deleteEntryFiles(entry *storage.Entry) {
 	q.deleteEntryFilesExcept(entry, nil)
 }
 
-// deleteEntryFilesExcept is deleteEntryFiles for a delete that removes
-// several rows at once: going reports the other rows of the same delete,
-// whose queue rows and stored entries do not keep a shared download folder.
-func (q *Queue) deleteEntryFilesExcept(entry *storage.Entry, going func(*storage.Entry) bool) {
+// removeStagedNZB removes the NZB file decypharr staged for a queue row. It
+// is not part of the download, so a delete that keeps the files removes it too.
+func (q *Queue) removeStagedNZB(entry *storage.Entry) {
 	if entry.IsNZB() && entry.Magnet != "" {
 		if staged := filepath.Clean(entry.Magnet); filepath.Ext(staged) == ".queued" &&
 			filepath.Dir(staged) == filepath.Join(config.GetMainPath(), "usenet", "nzbs") {
@@ -145,6 +144,13 @@ func (q *Queue) deleteEntryFilesExcept(entry *storage.Entry, going func(*storage
 				Msg("Not deleting the NZB: it is not a staged NZB file")
 		}
 	}
+}
+
+// deleteEntryFilesExcept is deleteEntryFiles for a delete that removes
+// several rows at once: going reports the other rows of the same delete,
+// whose queue rows and stored entries do not keep a shared download folder.
+func (q *Queue) deleteEntryFilesExcept(entry *storage.Entry, going func(*storage.Entry) bool) {
+	q.removeStagedNZB(entry)
 	downloadedPath, err := entryRemovablePath(entry)
 	if err != nil {
 		// Only worth a warning when something is there: a watched NZB (no
@@ -322,6 +328,16 @@ func (q *Queue) wrapCleanupWithFileDelete(cleanup func(t *storage.Entry) error) 
 	}
 }
 
+func (q *Queue) wrapCleanupWithStagedNZBDelete(cleanup func(t *storage.Entry) error) func(*storage.Entry) error {
+	return func(entry *storage.Entry) error {
+		q.removeStagedNZB(entry)
+		if cleanup != nil {
+			return cleanup(entry)
+		}
+		return nil
+	}
+}
+
 // Delete removes the queue row infohash and, for a multi-season pack, the
 // rows of the seasons split out of it (the Arr knows only the pack's row, so
 // nothing else would ever remove them). Each season row gets the same file
@@ -332,6 +348,8 @@ func (q *Queue) Delete(infohash string, deleteFiles bool, cleanup func(t *storag
 	})
 	if deleteFiles {
 		cleanup = q.wrapCleanupWithFileDelete(cleanup)
+	} else {
+		cleanup = q.wrapCleanupWithStagedNZBDelete(cleanup)
 	}
 	err := q.storage.DeleteQueued(infohash, cleanup)
 	for _, s := range seasons {

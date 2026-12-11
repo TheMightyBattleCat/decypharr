@@ -256,6 +256,55 @@ func TestDeleteRemovesFilesOnlyWithDelFiles(t *testing.T) {
 	}
 }
 
+// The staged NZB is decypharr's own file, so it goes with the row whatever
+// del_files says.
+func TestDeleteRemovesStagedNZBWhateverDelFilesSays(t *testing.T) {
+	router, mgr := newDeleteRouter(t)
+	stagedDir := filepath.Join(config.GetMainPath(), "usenet", "nzbs")
+	if err := os.MkdirAll(stagedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i, tc := range []struct {
+		mode, delFiles string
+		byFailed       bool
+		wantKept       bool
+	}{
+		{"queue", "0", false, true},
+		{"history", "0", false, true},
+		{"history", "0", true, true},
+		{"queue", "1", false, false},
+	} {
+		category := fmt.Sprintf("staged-%d", i)
+		entry := addDeletableEntry(t, mgr, category, category)
+		staged := filepath.Join(stagedDir, entry.InfoHash+".queued")
+		if err := os.WriteFile(staged, []byte("<nzb/>"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		entry.Magnet = staged
+		if err := mgr.Queue().Update(entry); err != nil {
+			t.Fatal(err)
+		}
+		values := url.Values{"value": {entry.InfoHash}, "category": {category}, "del_files": {tc.delFiles}}
+		if tc.byFailed {
+			values.Set("value", "failed")
+		}
+		code, got := sabDelete(t, router, tc.mode, values)
+		if code != http.StatusOK || !got.Status {
+			t.Fatalf("case %d: status = %d, response = %#v", i, code, got)
+		}
+		if _, err := mgr.Queue().GetTorrent(entry.InfoHash); err == nil {
+			t.Errorf("case %d: row still queued", i)
+		}
+		if _, err := os.Stat(staged); !os.IsNotExist(err) {
+			t.Errorf("case %d %+v: staged NZB left behind (stat err %v)", i, tc, err)
+		}
+		_, err := os.Stat(filepath.Join(entry.DownloadPath(), "movie.mkv"))
+		if kept := err == nil; kept != tc.wantKept {
+			t.Errorf("case %d %+v: files kept = %v", i, tc, kept)
+		}
+	}
+}
+
 func TestDeleteFailedWithoutCategoryIsRefused(t *testing.T) {
 	router, mgr := newDeleteRouter(t)
 	entries := []*storage.Entry{
