@@ -177,9 +177,10 @@ const (
 // FileName is the renamed library name, which won't exist in the entry's
 // Files map) a webhook event refers to, trying each tier in turn and
 // stopping at the first hit:
-//  1. downloadId, then the event's filename against every usenet entry's
-//     files (both unchanged from before the library-path/scene-name tiers
-//     below existed).
+//  1. downloadId (when the entry holds the named file, or no file is
+//     named; otherwise the tiers below, accepted only inside that
+//     download), then the event's filename against every usenet entry's
+//     files.
 //  2. the reported library path against the paths recorded when decypharr
 //     symlinked the file in.
 //  3. that same reported path's basename against those same recorded paths.
@@ -193,9 +194,32 @@ const (
 func (m *Manager) resolveArrWebhookEntry(ev ArrWebhookEvent) (entry *storage.Entry, fileName string, matchedBy string) {
 	if ev.DownloadID != "" {
 		if entry, err := m.GetEntry(ev.DownloadID); err == nil && entry != nil {
-			return entry, ev.FileName, "downloadId"
+			// The payload's file name is the library name: with the Arr's
+			// renaming on, it is no file of the entry (nor of a season split
+			// out of it), and the tiers below find the stored name. A name
+			// the entry holds, deleted or not, stays here, so a repeat
+			// delivery still answers already-gone.
+			if ev.FileName == "" || m.splitSeasonOwner(entry, ev.FileName).Files[ev.FileName] != nil {
+				return entry, ev.FileName, "downloadId"
+			}
+			// The tiers below resolve by name, so they may land on a
+			// same-name re-grab: only this download (or a season split out
+			// of it) is accepted.
+			found, fileName, matchedBy := m.resolveArrWebhookByName(ev)
+			if found == nil || (found.InfoHash != entry.InfoHash && SplitSeasonParentID(found) != entry.InfoHash) {
+				m.logger.Debug().Str("entry", entry.Name).Str("file", ev.FileName).
+					Msg("Arr webhook: the downloadId entry holds no file by that name and no other tier found it in that download")
+				return nil, "", ""
+			}
+			return found, fileName, matchedBy
 		}
 	}
+	return m.resolveArrWebhookByName(ev)
+}
+
+// resolveArrWebhookByName is resolveArrWebhookEntry's tiers after downloadId:
+// the event's file name, library path and scene name.
+func (m *Manager) resolveArrWebhookByName(ev ArrWebhookEvent) (entry *storage.Entry, fileName string, matchedBy string) {
 	if ev.FileName != "" {
 		if entry, err := m.findUsenetEntryByFileName(ev.FileName); err == nil && entry != nil {
 			return entry, ev.FileName, "filename"

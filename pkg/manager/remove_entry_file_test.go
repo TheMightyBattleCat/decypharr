@@ -347,3 +347,102 @@ func TestClearBrokenFileAlreadyRemovedCountsCleared(t *testing.T) {
 		t.Errorf("the other file no longer resolves: %v", err)
 	}
 }
+
+// With the Arr's renaming on, the payload names the library file, which no
+// entry holds: the pack id still resolves the pack, but the downloadId tier
+// must not answer already-gone for a name it does not hold. The recorded
+// library path finds the stored episode, in the season that serves it.
+func TestArrWebhookPackIDRenamedEpisodeFoundByLibraryPath(t *testing.T) {
+	m := newTestManager(t)
+	parent, s1, s2 := addSplitPack(t, m)
+	const ep = "Multi.Show.S02E01.mkv"
+	const libPath = "/tv/Multi Show/Season 02/Multi Show - S02E01 - Pilot.mkv"
+	m.arrLibraryMap.record(arrLibraryMapEntry{EntryName: s2.Name, FileName: ep, InfoHash: parent.InfoHash}, libPath)
+
+	ev := ArrWebhookEvent{DownloadID: parent.InfoHash, FileName: "Multi Show - S02E01 - Pilot.mkv", LibraryPath: libPath}
+	action, name, matchedBy := m.HandleArrWebhookCleanup(ev)
+	if action != "file-removed" || name != s2.Name || matchedBy != "symlink_path" {
+		t.Fatalf("webhook = %q %q %q, want file-removed on %s by symlink_path", action, name, matchedBy, s2.Name)
+	}
+	got, err := m.GetEntry(s2.InfoHash)
+	if err != nil {
+		t.Fatalf("season 2 is gone: %v", err)
+	}
+	if f := got.Files[ep]; f == nil || !f.Deleted {
+		t.Errorf("season 2 still serves the renamed episode's file %s: %+v", ep, f)
+	}
+	if f := got.Files["Multi.Show.S02E02.mkv"]; f == nil || f.Deleted {
+		t.Errorf("season 2's other episode is no longer served: %+v", f)
+	}
+	assertSeasonServed(t, m, s1)
+
+	// A repeat delivery is a quiet no-op: the recorded path's file is
+	// deleted, so no tier resolves it.
+	if action, _, _ := m.HandleArrWebhookCleanup(ev); action != "no-match" && action != "already-gone" {
+		t.Errorf("repeat webhook = %q, want no-match or already-gone", action)
+	}
+	assertSeasonServed(t, m, s1)
+	if item, err := m.storage.GetEntryItem(s2.Name); err != nil {
+		t.Errorf("season 2's item is gone after the repeat delivery: %v", err)
+	} else if f := item.Files["Multi.Show.S02E02.mkv"]; f == nil || f.Deleted {
+		t.Errorf("repeat delivery removed season 2's other episode: %+v", f)
+	}
+}
+
+// A renamed name that no tier can place is no match: nothing is removed,
+// and the pack id alone does not make it already-gone.
+func TestArrWebhookPackIDRenamedEpisodeWithNoRecordIsNoMatch(t *testing.T) {
+	m := newTestManager(t)
+	parent, s1, s2 := addSplitPack(t, m)
+	action, _, _ := m.HandleArrWebhookCleanup(ArrWebhookEvent{DownloadID: parent.InfoHash, FileName: "Multi Show - S02E01 - Pilot.mkv"})
+	if action != "no-match" {
+		t.Errorf("webhook = %q, want no-match", action)
+	}
+	assertSeasonServed(t, m, s1)
+	assertSeasonServed(t, m, s2)
+}
+
+// Control: an episode the Arr did not rename still resolves by downloadId,
+// even with a library path that would also find it.
+func TestArrWebhookPackIDUnrenamedEpisodeStillByDownloadID(t *testing.T) {
+	m := newTestManager(t)
+	parent, _, s2 := addSplitPack(t, m)
+	const ep = "Multi.Show.S02E01.mkv"
+	const libPath = "/tv/Multi Show/Season 02/" + ep
+	m.arrLibraryMap.record(arrLibraryMapEntry{EntryName: s2.Name, FileName: ep, InfoHash: parent.InfoHash}, libPath)
+
+	action, name, matchedBy := m.HandleArrWebhookCleanup(ArrWebhookEvent{DownloadID: parent.InfoHash, FileName: ep, LibraryPath: libPath})
+	if action != "file-removed" || name != s2.Name || matchedBy != "downloadId" {
+		t.Errorf("webhook = %q %q %q, want file-removed on %s by downloadId", action, name, matchedBy, s2.Name)
+	}
+}
+
+// A renamed file whose downloadId resolves stays with that download: the
+// lower tiers resolve the merged item by name, which names a same-name
+// re-grab, and that copy's file must not go in its place.
+func TestArrWebhookRenamedFileNeverRemovesAnotherDownloadsFile(t *testing.T) {
+	m := newTestManager(t)
+	oldHash, newHash, folder, file := addSameNameTwins(t, m)
+	newer, err := m.GetEntry(newHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer.CreatedAt = time.Now().Add(-30 * time.Minute) // past the fresh-entry guard
+	addTestEntry(t, m, newer)
+	const libPath = "/library/movies/Twin Movie (2021)/Twin Movie (2021).mkv"
+	m.arrLibraryMap.record(arrLibraryMapEntry{EntryName: folder, FileName: file, InfoHash: oldHash}, libPath)
+
+	action, name, matchedBy := m.HandleArrWebhookCleanup(ArrWebhookEvent{
+		DownloadID: oldHash, FileName: "Twin Movie (2021).mkv", LibraryPath: libPath,
+	})
+	if action != "no-match" {
+		t.Errorf("webhook = %q %q %q, want no-match", action, name, matchedBy)
+	}
+	got, err := m.GetEntry(newHash)
+	if err != nil {
+		t.Fatalf("the same-name re-grab was deleted: %v", err)
+	}
+	if f := got.Files[file]; f == nil || f.Deleted {
+		t.Errorf("the same-name re-grab's file was removed: %+v", f)
+	}
+}
