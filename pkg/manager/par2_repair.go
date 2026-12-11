@@ -2439,8 +2439,9 @@ func (p *Par2Repair) pendingAfterPass(nzbID, entryName string, prePass map[strin
 // episode/movie as satisfied - it re-searches but grabs nothing.
 // repairPlaybackFileNow self-resolves the ArrFileID (attachArrContext),
 // deletes the file record so the media reverts to "wanted", then blocklists
-// + re-searches. It runs its own single regrabGuard.checkAndRecord
-// (auto=true), so this caller must never pre-check the guard itself, since
+// + re-searches. It asks the destructive gate (auto=true): the
+// post-restore hold, then one regrabGuard.checkAndRecord. So this caller
+// must never pre-check the guard itself, since
 // checkAndRecord both checks AND records an attempt and double-calling it
 // for one logical event would burn two of the guard's 2-per-24h strikes for
 // what is really one.

@@ -291,6 +291,37 @@ func TestDestructiveGateSites(t *testing.T) {
 				out, _ := r.handleAutoDamage(ctx, RepairSourcePlayback, "e", "f.mkv", 0)
 				return out.reason == gateRefusedHold || out.reason == gateRefusedCheckOnly
 			}},
+		// The automatic re-grab every caller ends in, the PAR2 terminal
+		// re-grab included (it is not gated before it gets here). Its
+		// callers settle Auto-repair themselves, so it acts in check-only.
+		{name: "playback repair", action: "playback repair", file: "Gone.Movie.2026.mkv",
+			run: func(t *testing.T, mode func(*Manager)) bool {
+				const file = "Gone.Movie.2026.mkv"
+				r := newTestRepairWithRealDebrid(t)
+				e := torrentEntry("hash-gone", "Gone.Movie.2026", "torbox", "torbox")
+				addEntries(t, r, e)
+				rad, url := newRecordingRadarr(t, e, file)
+				r.manager.arr.AddOrUpdate(arr.New("radarr", url, "key", false, nil, "", ""))
+				mode(r.manager)
+				acted, reason, err := r.repairPlaybackFileNow(ctx, e.GetFolder(), file, true, false)
+				if err != nil {
+					t.Fatalf("repairPlaybackFileNow: %v", err)
+				}
+				var writes []string
+				for _, c := range rad.seen() {
+					if !strings.HasPrefix(c, "GET ") {
+						writes = append(writes, c)
+					}
+				}
+				attempts := regrabAttempts(r.regrabGuard, regrabIdentityKey("radarr", 1, 0, e.GetFolder()))
+				if acted != (len(writes) > 0) || acted != (attempts == 1) {
+					t.Fatalf("acted=%v reason=%q, %d attempt(s) recorded, Arr writes %v", acted, reason, attempts, writes)
+				}
+				if !acted && reason != gateRefusedHold {
+					t.Fatalf("held back by %q, want %q", reason, gateRefusedHold)
+				}
+				return !acted
+			}},
 	}
 
 	legs := []struct {

@@ -3270,17 +3270,20 @@ func (r *Repair) repairPlaybackFileNow(ctx context.Context, entryName, fileName 
 		// Manual override: always proceed, and reset the guard so a fresh
 		// automatic streak starts counting from zero after this.
 		r.regrabGuard.clear(identity)
-	} else if allowed, guardReason, firstTrip := r.regrabGuard.checkAndRecord(identity, entryName); !allowed {
-		logEvt := r.logger.Debug()
-		if firstTrip {
-			logEvt = r.logger.Warn()
+	} else if v := r.manager.destructiveGate(destructiveRequest{
+		action: "playback repair", target: entryName, file: fileName,
+		regrab: &regrabRequest{guard: r.regrabGuard, identity: identity, entryName: entryName},
+	}); !v.allowed() {
+		// The gate logged the refusal. A hold records no attempt and marks
+		// nothing (the PAR2 terminal re-grab reaches here ungated); its
+		// automatic callers settle Auto-repair themselves.
+		if v.refusedBy != gateRefusedRegrab {
+			return false, v.refusedBy, nil
 		}
-		logEvt.Str("entry", entryName).Str("file", fileName).Str("reason", guardReason).
-			Msg("playback repair: stopping automatic re-grab, every candidate so far shares the same missing articles")
-		if firstTrip {
-			r.markRegrabGuardTripped(entryName, fileName, h, guardReason)
+		if v.firstTrip {
+			r.markRegrabGuardTripped(entryName, fileName, h, v.reason)
 		}
-		return false, guardReason, nil
+		return false, v.reason, nil
 	}
 	// FileCount is the entry's total tracked file count (matching probeEntry's
 	// h.FileCount = len(names)) - finalizeEntryRepair's shouldDelete check
