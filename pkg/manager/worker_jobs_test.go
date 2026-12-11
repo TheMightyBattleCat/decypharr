@@ -40,6 +40,7 @@ type jobsDebrid struct {
 	links    atomic.Int32
 	syncs    atomic.Int32
 	getLinks atomic.Int32
+	torrents atomic.Int32
 }
 
 func (c *jobsDebrid) Config() config.Debrid { return c.cfg }
@@ -48,6 +49,12 @@ func (c *jobsDebrid) RefreshDownloadLinks() error {
 	return nil
 }
 func (c *jobsDebrid) SyncAccounts() { c.syncs.Add(1) }
+
+// GetTorrents lists nothing, so the torrent refresh ends right after it.
+func (c *jobsDebrid) GetTorrents() ([]*types.Torrent, error) {
+	c.torrents.Add(1)
+	return nil, nil
+}
 func (c *jobsDebrid) GetDownloadLink(_ context.Context, _ string, file *types.File) (types.DownloadLink, error) {
 	c.getLinks.Add(1)
 	return types.DownloadLink{Debrid: c.cfg.Name, Filename: file.Name, Link: file.Link, Id: file.Id, DownloadLink: c.linkURL}, nil
@@ -57,8 +64,8 @@ func newJobsDebrid(name, linksEvery string) *jobsDebrid {
 	return &jobsDebrid{cfg: config.Debrid{
 		Name: name, Provider: name,
 		DownloadLinksRefreshInterval: linksEvery,
-		// Far past anything a test advances to: the torrent refresh job is
-		// not part of these tests and would call methods the fake lacks.
+		// Far past anything a test advances to, so only the torrent
+		// refresh test, which sets its own, sees that job run.
 		TorrentsRefreshInterval: "720h",
 	}}
 }
@@ -130,6 +137,8 @@ func newWorkerEnv(t *testing.T, start time.Time, withUsenet bool, clients map[st
 		m.clients.Store(name, c)
 	}
 	m.linkService = link.New(m.clients, nil, nil, nil, http.DefaultClient, 0, zerolog.Nop())
+	// The torrent refresh job clears the entry cache after each run.
+	m.entry = NewEntryCache(m)
 
 	e := &workerEnv{t: t, m: m, clock: clock, cetClock: cetClock, submits: make(chan *Job, 16)}
 	if withUsenet {
@@ -762,5 +771,242 @@ func TestWaitForDownloadCompletion(t *testing.T) {
 		m, _ := newM(t)
 		returned(t, run(t.Context(), m, &storage.Entry{InfoHash: "unknown"}), "for an unknown hash")
 		returned(t, run(t.Context(), m, nil), "for a nil entry")
+	})
+}
+
+// Each configured debrid gets a torrent refresh job at its own interval
+// that lists only its own torrents; a nil client gets none, and after Stop
+// the job no longer runs.
+func TestWorkerJobsRefreshTorrentsBySchedule(t *testing.T) {
+	start := time.Date(2030, 1, 14, 12, 0, 0, 0, time.UTC)
+	alpha := newJobsDebrid("alpha", "720h")
+	alpha.cfg.TorrentsRefreshInterval = "15m"
+	beta := newJobsDebrid("beta", "720h")
+	beta.cfg.TorrentsRefreshInterval = "20m"
+	e := newWorkerEnv(t, start, false, map[string]debrid.Client{
+		"alpha": alpha, "beta": beta, "gamma": nil,
+	})
+	e.start()
+
+	runs := nextRuns(t, e.m.scheduler)
+	if got, want := runs["alpha-torrents"], start.Add(15*time.Minute); !got.Equal(want) {
+		t.Errorf("alpha torrent refresh next run = %v, want %v", got, want)
+	}
+	if got, want := runs["beta-torrents"], start.Add(20*time.Minute); !got.Equal(want) {
+		t.Errorf("beta torrent refresh next run = %v, want %v", got, want)
+	}
+	if _, ok := runs["gamma-torrents"]; ok {
+		t.Error("a torrent refresh job was registered for the nil client")
+	}
+
+	steps := []struct {
+		at          time.Duration
+		alpha, beta int32
+	}{
+		{0, 0, 0},
+		{15*time.Minute - time.Second, 0, 0},
+		{15 * time.Minute, 1, 0},
+		{20 * time.Minute, 1, 1},
+		{30 * time.Minute, 2, 1},
+		{40 * time.Minute, 2, 2},
+		{60 * time.Minute, 4, 3},
+	}
+	for _, s := range steps {
+		e.advanceTo(e.clock, e.m.scheduler, start.Add(s.at))
+		if got := alpha.torrents.Load(); got != s.alpha {
+			t.Errorf("at +%v alpha torrent lists = %d, want %d", s.at, got, s.alpha)
+		}
+		if got := beta.torrents.Load(); got != s.beta {
+			t.Errorf("at +%v beta torrent lists = %d, want %d", s.at, got, s.beta)
+		}
+	}
+
+	if err := e.m.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	e.clock.Advance(2 * time.Hour)
+	time.Sleep(100 * time.Millisecond)
+	if a, b := alpha.torrents.Load(), beta.torrents.Load(); a != 4 || b != 3 {
+		t.Errorf("after Stop torrent lists = alpha %d, beta %d; want 4 and 3 (no more runs)", a, b)
+	}
+}
+
+// slotEnv runs the real processJob on a job queue with one worker and
+// reports when each job starts and ends.
+type slotEnv struct {
+	t       *testing.T
+	m       *Manager
+	started chan string
+	done    chan string
+}
+
+func newSlotEnv(t *testing.T) *slotEnv {
+	t.Helper()
+	store, err := storage.NewStorage(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	m := &Manager{
+		storage:           store,
+		queue:             newQueue(store, ""),
+		ctx:               t.Context(),
+		logger:            zerolog.Nop(),
+		processingEntries: xsync.NewMap[string, struct{}](),
+	}
+	e := &slotEnv{t: t, m: m, started: make(chan string, 8), done: make(chan string, 8)}
+	m.jobQueue = NewJobQueue(t.Context(), 1, func(ctx context.Context, job *Job) {
+		e.started <- job.ID
+		m.processJob(ctx, job)
+		e.done <- job.ID
+	})
+	t.Cleanup(func() { m.jobQueue.Close() })
+	return e
+}
+
+// submit queues a torrent download for hash. With a debrid placement that
+// is still downloading the job goes as far as the completion wait; without
+// one it fails at once.
+func (e *slotEnv) submit(hash string, withPlacement bool) {
+	e.t.Helper()
+	entry := &storage.Entry{
+		InfoHash: hash, Name: hash, Protocol: config.ProtocolTorrent, Category: "sonarr",
+		State: storage.EntryStateDownloading, Status: types.TorrentStatusQueued,
+		Files:     map[string]*storage.File{},
+		Providers: map[string]*storage.ProviderEntry{},
+	}
+	if err := e.m.queue.Add(entry); err != nil {
+		e.t.Fatal(err)
+	}
+	job := &Job{ID: hash, Type: JobTypeTorrent, Entry: entry, CreatedAt: time.Now()}
+	if withPlacement {
+		job.DebridTorrent = &types.Torrent{
+			Id: hash + "-id", InfoHash: hash, Name: hash, Debrid: "alpha",
+			Status: types.TorrentStatusDownloading, Files: map[string]types.File{},
+		}
+	}
+	if err := e.m.jobQueue.Submit(job); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// expect waits up to 3 seconds for id on ch.
+func (e *slotEnv) expect(ch chan string, what, id string) {
+	e.t.Helper()
+	select {
+	case got := <-ch:
+		if got != id {
+			e.t.Fatalf("%s: got job %q, want %q", what, got, id)
+		}
+	case <-time.After(3 * time.Second):
+		e.t.Fatalf("%s: job %q did not come", what, id)
+	}
+}
+
+// holding checks, over more than one poll of the wait, that job held keeps
+// the only slot while the one job behind it stays queued, and that held's
+// row is left downloading.
+func (e *slotEnv) holding(held string) {
+	e.t.Helper()
+	select {
+	case id := <-e.started:
+		e.t.Fatalf("job %q started while %q holds the only slot", id, held)
+	case id := <-e.done:
+		e.t.Fatalf("job %q ended while its row is downloading", id)
+	case <-time.After(1500 * time.Millisecond):
+	}
+	if a, n := e.m.jobQueue.ActiveCount(), e.m.jobQueue.Len(); a != 1 || n != 1 {
+		e.t.Fatalf("active %d, queued %d; want 1 and 1", a, n)
+	}
+	row, err := e.m.queue.GetTorrent(held)
+	if err != nil || row.State != storage.EntryStateDownloading {
+		e.t.Fatalf("held row = %+v, %v; want it downloading", row, err)
+	}
+}
+
+// A new download keeps its worker slot through the completion wait, so the
+// next job waits, and gives it back when its row completes or fails, or
+// the manager stops. A job that fails before the wait gives it back at once.
+func TestProcessJobHoldsTheWorkerSlotUntilTheDownloadEnds(t *testing.T) {
+	t.Run("the download completes", func(t *testing.T) {
+		e := newSlotEnv(t)
+		e.submit("hash-a", true)
+		e.expect(e.started, "first start", "hash-a")
+		e.submit("hash-b", true)
+		e.holding("hash-a")
+
+		row, err := e.m.queue.GetTorrent("hash-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		row.MarkAsCompleted("")
+		if err := e.m.queue.Update(row); err != nil {
+			t.Fatal(err)
+		}
+		e.expect(e.done, "after completion", "hash-a")
+		e.expect(e.started, "next start", "hash-b")
+	})
+
+	t.Run("the download fails", func(t *testing.T) {
+		e := newSlotEnv(t)
+		e.submit("hash-a", true)
+		e.expect(e.started, "first start", "hash-a")
+		e.submit("hash-b", true)
+		e.holding("hash-a")
+
+		row, err := e.m.queue.GetTorrent("hash-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.m.failEntry(row, errors.New("torrent failed on the debrid")); err != nil {
+			t.Fatal(err)
+		}
+		e.expect(e.done, "after failure", "hash-a")
+		e.expect(e.started, "next start", "hash-b")
+	})
+
+	t.Run("the job fails before the wait", func(t *testing.T) {
+		e := newSlotEnv(t)
+		e.submit("hash-f", false)
+		e.expect(e.started, "first start", "hash-f")
+		e.expect(e.done, "failed job", "hash-f")
+		row, err := e.m.queue.GetTorrent("hash-f")
+		if err != nil || row.State != storage.EntryStateError {
+			t.Fatalf("failed job's row = %+v, %v; want it in error", row, err)
+		}
+		e.submit("hash-b", true)
+		e.expect(e.started, "next start", "hash-b")
+	})
+
+	t.Run("the manager stops", func(t *testing.T) {
+		e := newSlotEnv(t)
+		e.submit("hash-a", true)
+		e.expect(e.started, "first start", "hash-a")
+		e.submit("hash-b", true)
+		e.holding("hash-a")
+
+		stopped := make(chan error, 1)
+		go func() { stopped <- e.m.Stop() }()
+		select {
+		case err := <-stopped:
+			if err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			// Stop is stuck closing the queue, before it closes the store:
+			// complete the row so the worker, and then Stop, can end.
+			if row, err := e.m.queue.GetTorrent("hash-a"); err == nil {
+				row.MarkAsCompleted("")
+				_ = e.m.queue.Update(row)
+			}
+			<-stopped
+			t.Fatal("Stop did not return while a download held its slot")
+		}
+		e.expect(e.done, "after Stop", "hash-a")
+		select {
+		case id := <-e.started:
+			t.Fatalf("job %q started after Stop", id)
+		default:
+		}
 	})
 }
