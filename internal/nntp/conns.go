@@ -470,11 +470,12 @@ func (c *Connection) sendCommandArg(command, arg string) error {
 // answers both, and the connection is left one reply behind for its next
 // user. A message ID holding a space or a tab goes out as two arguments: a
 // server answers 501, which reads as the provider refusing commands, or
-// echoes part of it, which reads as a reply out of step. Nothing is written,
-// so the connection stays in step and can be pooled. It is not an *Error:
-// never read as a missing article, a dead connection or a refusal by the
-// provider, and failover returns it at once.
-var errBadCommandArg = errors.New("command argument holds white space or a control character; not sent")
+// echoes part of it, which reads as a reply out of step. A message ID is
+// printable US-ASCII, so one holding any other byte is refused too. Nothing
+// is written, so the connection stays in step and can be pooled. It is not
+// an *Error: never read as a missing article, a dead connection or a refusal
+// by the provider, and failover returns it at once.
+var errBadCommandArg = errors.New("command argument holds white space, a control character or a non-ASCII byte; not sent")
 
 // IsBadMessageIDError reports whether err is a message ID refused before it
 // was sent (see errBadCommandArg). No provider was asked about the article.
@@ -484,12 +485,17 @@ func IsBadMessageIDError(err error) bool {
 
 // badCommandArg reports whether arg cannot be sent as command's argument.
 // A message ID (ARTICLE, BODY, HEAD, STAT) must be printable US-ASCII with
-// no space: any byte up to 0x20 or 0x7f is refused. Other commands refuse
-// only CR, LF and NUL, so a password holding a space still logs in.
+// no space: any byte up to 0x20, or from 0x7f up, is refused. Other commands
+// refuse only CR, LF and NUL, so a password holding a space still logs in.
 func badCommandArg(command, arg string) bool {
 	switch command {
 	case "ARTICLE", "BODY", "HEAD", "STAT":
-		return strings.IndexFunc(arg, func(r rune) bool { return r <= 0x20 || r == 0x7f }) >= 0
+		for i := 0; i < len(arg); i++ {
+			if arg[i] <= 0x20 || arg[i] >= 0x7f {
+				return true
+			}
+		}
+		return false
 	}
 	return strings.ContainsAny(arg, "\r\n\x00")
 }

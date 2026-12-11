@@ -22,6 +22,8 @@ var unsendableMessageIDs = []struct{ name, id string }{
 	{"DEL", "a\x7fb@test"},
 	{"control byte", "a\x01b@test"},
 	{"line break", "a@test>\r\nDATE"},
+	{"UTF-8 byte pair", "a\xc3\xa9b@test"},
+	{"byte that is not UTF-8", "a\xffb@test"},
 }
 
 // A strict server and a client on one provider with one connection, so a
@@ -180,6 +182,8 @@ func TestOnlyMessageIDsRefuseWhiteSpace(t *testing.T) {
 		{"BODY", "<a b@test>", true},
 		{"HEAD", "<a\tb@test>", true},
 		{"ARTICLE", "<a\x7fb@test>", true},
+		{"STAT", "<a\xc3\xa9b@test>", true},
+		{"AUTHINFO PASS", "p\xc3\xa9ss", false},
 	} {
 		c, _ := newBodyTestConn(t)
 		err := c.writeCommandArg(tc.command, tc.arg)
