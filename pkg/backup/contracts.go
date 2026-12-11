@@ -31,6 +31,9 @@ var (
 	// ErrDatabaseUnreadable is a link lookup the database could not answer,
 	// so nothing is known about the link (503).
 	ErrDatabaseUnreadable = errors.New("backup: database not readable, try again")
+	// ErrRecordUndecodable is an item record the database read but could not
+	// decode. Only that record's links are skipped; the run carries on.
+	ErrRecordUndecodable = errors.New("backup: item record cannot be decoded")
 	// ErrLinkCheckBusy is returned when a link check is already running. It
 	// matches ErrBusy (409).
 	ErrLinkCheckBusy error = linkCheckBusyError{}
@@ -107,6 +110,11 @@ type ComponentEntry struct {
 	Manifest string   `json:"manifest,omitempty"`
 	Rows     int      `json:"rows,omitempty"`
 	Roots    []string `json:"roots,omitempty"`
+	// Undecodable counts the links left out because the item record they
+	// point at could not be decoded; UndecodableRecords names those records
+	// (at most 10, then "and N more").
+	Undecodable        int      `json:"undecodable,omitempty"`
+	UndecodableRecords []string `json:"undecodable_records,omitempty"`
 }
 
 // SnapshotStats is what a run wrote.
@@ -595,6 +603,11 @@ type LinksStatusResponse struct {
 	Trend     []TrendPoint    `json:"trend,omitempty"`
 	Missing   int             `json:"missing"`
 	Recreated []AutoRecreated `json:"recreated,omitempty"`
+	// Undecodable counts the links the check left out because the item
+	// record they point at could not be decoded; UndecodableRecords names
+	// those records (at most 10, then "and N more").
+	Undecodable        int      `json:"undecodable,omitempty"`
+	UndecodableRecords []string `json:"undecodable_records,omitempty"`
 }
 
 // LinksQuery is the query of GET /api/links.
@@ -672,6 +685,9 @@ type CleanupResult struct {
 	LiveAgain  int      `json:"live_again,omitempty"`  // kept: no longer dead
 	SnapshotID string   `json:"snapshot_id,omitempty"` // the pre-action snapshot
 	Errors     []string `json:"errors,omitempty"`
+	// Undecodable counts links kept because their item record could not be
+	// decoded.
+	Undecodable int `json:"undecodable,omitempty"`
 	// RemovedPaths are the links that were deleted; the service drops them
 	// from the stored check. Not part of the API.
 	RemovedPaths []string `json:"-"`

@@ -17,6 +17,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/sirrobot01/decypharr/pkg/arr"
+	"google.golang.org/protobuf/proto"
 )
 
 // LinkFS is the slice of the filesystem the link code uses. Stat is part of
@@ -240,6 +241,32 @@ type Manifest struct {
 	UnusedRoots []string
 	// Errors are non-fatal problems (an Arr that did not answer).
 	Errors []string
+	// Undecodable are the links left out because the item record they point
+	// at could not be decoded. Not part of the encoded manifest.
+	Undecodable []UndecodableLink
+}
+
+// UndecodableLink is a link whose item record could not be decoded.
+type UndecodableLink struct {
+	Path  string
+	Entry string
+}
+
+// undecodableSummary is the count and the record names, for a log line.
+func undecodableSummary(links []UndecodableLink) (int, []string) {
+	seen := map[string]bool{}
+	var names []string
+	for _, l := range links {
+		if !seen[l.Entry] {
+			seen[l.Entry] = true
+			names = append(names, l.Entry)
+		}
+	}
+	sort.Strings(names)
+	if len(names) > 10 {
+		names = append(names[:10], fmt.Sprintf("and %d more", len(names)-10))
+	}
+	return len(links), names
 }
 
 // ManifestInput configures BuildManifest.
@@ -255,7 +282,8 @@ const allFolder = "__all__"
 
 // classifyTarget decides a link's state from its raw target string and the
 // database lookup alone. A lookup that fails gives ErrDatabaseUnreadable and
-// no state.
+// no state, or ErrRecordUndecodable when the record was read but could not
+// be decoded.
 func classifyTarget(target, mountRoot string, lk EntryLookup) (state LinkState, entry, file, entryID string, err error) {
 	mountRoot = strings.TrimRight(mountRoot, "/")
 	if mountRoot == "" || !strings.HasPrefix(target, mountRoot+"/"+allFolder+"/") {
@@ -272,7 +300,7 @@ func classifyTarget(target, mountRoot string, lk EntryLookup) (state LinkState, 
 	}
 	exists, err := lk.EntryExists(entry)
 	if err != nil {
-		return "", entry, file, "", fmt.Errorf("%w: %w", ErrDatabaseUnreadable, err)
+		return "", entry, file, "", lookupError(entry, err)
 	}
 	if !exists {
 		return LinkEntryGone, entry, file, "", nil
@@ -281,13 +309,22 @@ func classifyTarget(target, mountRoot string, lk EntryLookup) (state LinkState, 
 	if file != "" {
 		found, err := lk.FileInEntry(entry, file)
 		if err != nil {
-			return "", entry, file, "", fmt.Errorf("%w: %w", ErrDatabaseUnreadable, err)
+			return "", entry, file, "", lookupError(entry, err)
 		}
 		if !found {
 			return LinkTargetGone, entry, file, entryID, nil
 		}
 	}
 	return LinkLive, entry, file, entryID, nil
+}
+
+// lookupError tells a record that could not be decoded from a database that
+// could not be read.
+func lookupError(entry string, err error) error {
+	if errors.Is(err, proto.Error) {
+		return fmt.Errorf("%w: %s: %w", ErrRecordUndecodable, entry, err)
+	}
+	return fmt.Errorf("%w: %w", ErrDatabaseUnreadable, err)
 }
 
 // BuildManifest walks every root and returns the manifest. It uses Lstat and
@@ -331,6 +368,10 @@ func BuildManifest(ctx context.Context, in ManifestInput, p Progress) (*Manifest
 				row.MTime = fi.ModTime().UTC()
 			}
 			row.State, row.Entry, row.File, row.EntryID, err = classifyTarget(target, in.MountRoot, in.Lookup)
+			if errors.Is(err, ErrRecordUndecodable) {
+				m.Undecodable = append(m.Undecodable, UndecodableLink{Path: pth, Entry: row.Entry})
+				return nil
+			}
 			if err != nil {
 				return err
 			}
@@ -448,11 +489,16 @@ type LinkCheckResult struct {
 	Live    int
 	Dead    int
 	Missing int
+	// Undecodable counts the links left out of the manifest, and
+	// UndecodableRecords names their item records.
+	Undecodable        int
+	UndecodableRecords []string
 }
 
 // Summarise counts the manifest per root and state.
 func Summarise(m *Manifest, at time.Time) LinkCheckResult {
 	res := LinkCheckResult{At: at, Missing: len(m.Missing)}
+	res.Undecodable, res.UndecodableRecords = undecodableSummary(m.Undecodable)
 	byRoot := map[string]*RootSummary{}
 	for _, r := range m.Roots {
 		byRoot[r] = &RootSummary{Root: r}
@@ -494,7 +540,8 @@ func Summarise(m *Manifest, at time.Time) LinkCheckResult {
 // Status converts a result to the API summary.
 func (r LinkCheckResult) Status() LinksStatusResponse {
 	at := r.At
-	return LinksStatusResponse{Roots: r.Roots, LastCheck: &at, Missing: r.Missing}
+	return LinksStatusResponse{Roots: r.Roots, LastCheck: &at, Missing: r.Missing,
+		Undecodable: r.Undecodable, UndecodableRecords: r.UndecodableRecords}
 }
 
 // Trend converts a result to a trend point.

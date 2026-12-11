@@ -402,8 +402,9 @@ func BuildCleanupPlan(rows []LinkRow, f LinksCleanupFilter, now time.Time) Clean
 // longer a symlink, or that no longer points at the target recorded in the
 // plan, is left alone. So is a link the database no longer puts in its
 // group's state: a re-grab under the same name makes an old dead link live
-// again. A database that cannot answer stops the run and keeps the link. A
-// plan that was not built by this process is refused.
+// again. A database that cannot answer stops the run and keeps the link; an
+// item record that cannot be decoded keeps only its own link. A plan that
+// was not built by this process is refused.
 func ApplyCleanup(ctx context.Context, fsys LinkFS, lk EntryLookup, mountRoot string, plan CleanupPlan, groups []string) CleanupResult {
 	var res CleanupResult
 	targets, known := cleanupTargetsFor(plan.PlanID)
@@ -444,6 +445,11 @@ func ApplyCleanup(ctx context.Context, fsys LinkFS, lk EntryLookup, mountRoot st
 				continue
 			}
 			state, _, _, _, err := classifyTarget(cur, mountRoot, lk)
+			if errors.Is(err, ErrRecordUndecodable) {
+				res.Undecodable++
+				res.Errors = append(res.Errors, fmt.Sprintf("%s: %v, link kept", p, err))
+				continue
+			}
 			if err != nil {
 				res.Failed++
 				res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", p, err))

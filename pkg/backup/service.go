@@ -613,10 +613,16 @@ func (s *BackupService) buildManifest(ctx context.Context, p Progress) (*Manifes
 	if d.MountRoot != nil {
 		mount = d.MountRoot()
 	}
-	return BuildManifest(ctx, ManifestInput{
+	m, err := BuildManifest(ctx, ManifestInput{
 		FS: fsys, Lookup: d.Lookup, MountRoot: mount,
 		Roots: DiscoverRoots(ctx, arrs, extra), Arrs: arrs,
 	}, p)
+	if err == nil && len(m.Undecodable) > 0 {
+		n, names := undecodableSummary(m.Undecodable)
+		s.log.Warn().Int("links", n).Strs("records", names).
+			Msg("Link check left out links whose item record cannot be decoded")
+	}
+	return m, err
 }
 
 // recordCheck keeps a manifest as the latest check and notifies on a fall in
@@ -928,6 +934,10 @@ func (s *BackupService) ApplyLinksCleanup(ctx context.Context, req LinksCleanupA
 		mount = s.deps.MountRoot()
 	}
 	res := ApplyCleanup(ctx, fsys, s.deps.Lookup, mount, plan, req.Groups)
+	if res.Undecodable > 0 {
+		s.log.Warn().Int("links", res.Undecodable).
+			Msg("Links cleanup kept links whose item record cannot be decoded")
+	}
 	res.SnapshotID = snapID
 	s.dropRemovedLinks(res.RemovedPaths)
 	return res, nil
