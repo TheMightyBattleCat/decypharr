@@ -14,6 +14,7 @@ type File struct {
 	IsDirectory    bool
 	SplitBefore    bool // continued from the previous volume
 	SplitAfter     bool // continued in the next volume
+	Encrypted      bool // data is encrypted with the archive's password
 	DataOffset     int64
 	NextOffset     int64
 }

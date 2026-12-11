@@ -159,6 +159,11 @@ func TestRarMapsOnlyWholeStoredMembers(t *testing.T) {
 		})
 	}
 	size := int(member.Size)
+	// An encrypted member's packed size is padded to the 16-byte AES block,
+	// so only a size of 16·n gets past the packed size check.
+	if size%16 != 0 {
+		t.Fatalf("member size %d is not a multiple of 16", size)
+	}
 
 	for _, tc := range []struct {
 		name     string
@@ -172,6 +177,7 @@ func TestRarMapsOnlyWholeStoredMembers(t *testing.T) {
 		{"compressed", patched(func(h []byte) { h[25] = 0x33 }), size, false},
 		{"unpacked size differs", patched(func(h []byte) { binary.LittleEndian.PutUint32(h[11:15], uint32(size+1)) }), size + 1, false},
 		{"provider size differs", archive, size + 1, false},
+		{"encrypted", flag(0x04), size, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := rarProvider(t, tc.archive, len(tc.archive), true)

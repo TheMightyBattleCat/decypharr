@@ -33,6 +33,7 @@ var (
 	// Header flags
 	FlagSplitBefore    = 0x01
 	FlagSplitAfter     = 0x02
+	FlagEncrypted      = 0x04
 	FlagDirectory      = 0xE0
 	FlagHasHighSize    = 0x100
 	FlagHasUnicodeName = 0x200
@@ -61,9 +62,9 @@ func (f *File) Name() string {
 }
 
 // Whole reports whether the archive's bytes at ByteRange are the whole file:
-// stored without compression, all of it in this volume.
+// stored without compression or encryption, all of it in this volume.
 func (f *File) Whole() bool {
-	return !f.IsDirectory && f.Method == methodStore && !f.SplitBefore && !f.SplitAfter && f.CompressedSize == f.Size
+	return !f.IsDirectory && f.Method == methodStore && !f.Encrypted && !f.SplitBefore && !f.SplitAfter && f.CompressedSize == f.Size
 }
 
 func (f *File) ByteRange() *[2]int64 {
@@ -469,6 +470,7 @@ func (r *Reader) parseFileHeader(headerData []byte, position int64) (*File, erro
 		IsDirectory:    isDirectory,
 		SplitBefore:    headFlags&FlagSplitBefore != 0,
 		SplitAfter:     headFlags&FlagSplitAfter != 0,
+		Encrypted:      headFlags&FlagEncrypted != 0,
 		DataOffset:     dataOffset,
 		NextOffset:     nextOffset,
 	}, nil
