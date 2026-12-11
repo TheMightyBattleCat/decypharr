@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -66,8 +67,12 @@ func createItemStores(baseDir string, baseOptions appendstore.Options, log zerol
 	for _, name := range storeNames {
 		path := filepath.Join(baseDir, name+".db")
 		store, err := appendstore.Open(path, baseOptions)
-		if err != nil && errors.Is(err, appendstore.ErrCorruptedData) && rebuildableStoreNames[name] {
-			store, err = reopenCorruptStore(path, baseOptions, err, log)
+		if err != nil && errors.Is(err, appendstore.ErrCorruptedData) {
+			if empty, checkErr := holdsNoRecord(path); checkErr == nil && empty {
+				store, err = reopenEmptyStore(path, baseOptions, err, log)
+			} else if rebuildableStoreNames[name] {
+				store, err = reopenCorruptStore(path, baseOptions, err, log)
+			}
 		}
 		if err != nil {
 			closeOpened()
@@ -86,16 +91,80 @@ func createItemStores(baseDir string, baseOptions appendstore.Options, log zerol
 	return items, nil
 }
 
-// reopenCorruptStore moves a damaged store file aside and opens a fresh one
-// in its place. openErr is the error the damaged file gave.
-func reopenCorruptStore(path string, options appendstore.Options, openErr error, log zerolog.Logger) (*appendstore.Store, error) {
+// storeHeaderSize is the size of an appendstore file header. A file shorter
+// than it cannot hold a record.
+const storeHeaderSize = 16
+
+// holdsNoRecord reports whether a store file that failed to open cannot hold
+// a record: it is shorter than the header, or every byte in it is zero (a
+// record never has a length of zero). Such a file is a store whose creation
+// was cut off, or whose data never reached the disk.
+func holdsNoRecord(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if info.Size() < storeHeaderSize {
+		return true, nil
+	}
+	buf := make([]byte, 64<<10)
+	for {
+		n, err := f.Read(buf)
+		for _, b := range buf[:n] {
+			if b != 0 {
+				return false, nil
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+}
+
+// moveAsideAndReopen moves a store file that failed to open aside and opens
+// a fresh one in its place. openErr is the error the file gave.
+func moveAsideAndReopen(path string, options appendstore.Options, openErr error) (*appendstore.Store, string, error) {
 	aside := path + corruptStoreSuffix + time.Now().UTC().Format("20060102T150405Z")
 	if err := os.Rename(path, aside); err != nil {
-		return nil, errors.Join(openErr, fmt.Errorf("move the damaged file aside: %w", err))
+		return nil, "", errors.Join(openErr, fmt.Errorf("move the damaged file aside: %w", err))
 	}
 	store, err := appendstore.Open(path, options)
 	if err != nil {
-		return nil, errors.Join(openErr, fmt.Errorf("open a fresh store after moving the damaged file to %s: %w", aside, err))
+		return nil, "", errors.Join(openErr, fmt.Errorf("open a fresh store after moving the damaged file to %s: %w", aside, err))
+	}
+	return store, aside, nil
+}
+
+// reopenEmptyStore moves aside a store file that holds no record and no
+// valid header, and opens a fresh one in its place. Nothing is lost, so it
+// is a warning, not an error.
+func reopenEmptyStore(path string, options appendstore.Options, openErr error, log zerolog.Logger) (*appendstore.Store, error) {
+	store, aside, err := moveAsideAndReopen(path, options, openErr)
+	if err != nil {
+		return nil, err
+	}
+	log.Warn().
+		Err(openErr).
+		Str("database", path).
+		Str("moved_to", aside).
+		Msg("Database file held no record and no valid header (its creation was cut off, or its data never reached the disk): moved it aside and started it empty")
+	return store, nil
+}
+
+// reopenCorruptStore moves a damaged store file aside and opens a fresh one
+// in its place. openErr is the error the damaged file gave.
+func reopenCorruptStore(path string, options appendstore.Options, openErr error, log zerolog.Logger) (*appendstore.Store, error) {
+	store, aside, err := moveAsideAndReopen(path, options, openErr)
+	if err != nil {
+		return nil, err
 	}
 	log.Error().
 		Err(openErr).

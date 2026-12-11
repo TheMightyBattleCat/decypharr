@@ -291,3 +291,111 @@ func TestAllZeroShortStoreFileStarts(t *testing.T) {
 		_ = s.Close()
 	}
 }
+
+// A store file that holds no record and no valid header (a header cut short
+// after part of it landed, or a file of zeros at least a header long) is
+// moved aside and started empty, the library stores included. The other
+// stores keep their records.
+func TestStoreFileWithNoRecordAndNoHeaderStartsEmpty(t *testing.T) {
+	cases := []struct {
+		shape  string
+		damage func(t *testing.T, path string)
+	}{
+		{"header cut to 8 bytes", func(t *testing.T, path string) {
+			if err := os.Truncate(path, 8); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"header cut to 15 bytes", func(t *testing.T, path string) {
+			if err := os.Truncate(path, 15); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"16 zero bytes", func(t *testing.T, path string) {
+			if err := os.WriteFile(path, make([]byte, 16), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"4096 zero bytes", func(t *testing.T, path string) {
+			if err := os.WriteFile(path, make([]byte, 4096), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, name := range []string{"entries", "pending_deletes", "repair_runs"} {
+		for _, tc := range cases {
+			t.Run(name+"/"+tc.shape, func(t *testing.T) {
+				dir := newDamageTestStorage(t)
+				path := filepath.Join(dir, name+".db")
+				tc.damage(t, path)
+				damaged, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				s, err := NewStorage(dir)
+				if err != nil {
+					t.Fatalf("the start fails: %v", err)
+				}
+				defer s.Close()
+
+				copies := corruptCopies(t, dir)
+				if len(copies) != 1 || !strings.HasPrefix(filepath.Base(copies[0]), name+".db"+movedAsideSuffix) {
+					t.Fatalf("moved-aside copies %v, want one %s.db%s<time>", copies, name, movedAsideSuffix)
+				}
+				if kept, err := os.ReadFile(copies[0]); err != nil || !bytes.Equal(kept, damaged) {
+					t.Fatalf("moved-aside copy differs from the damaged file (err %v)", err)
+				}
+				if got := s.storeByName(name).Len(); got != 0 {
+					t.Errorf("%d records after the start, want 0", got)
+				}
+				if name != "entries" {
+					if got, err := s.Get("abc123"); err != nil || got == nil {
+						t.Errorf("entry lost: %v", err)
+					}
+				}
+				if name != "repair_runs" {
+					if runs, err := s.ListRepairRuns(); err != nil || len(runs) != 1 {
+						t.Errorf("repair runs after the start: %d, %v; want 1", len(runs), err)
+					}
+				}
+				if err := s.AddOrUpdate(&Entry{InfoHash: "after", Name: "After", Protocol: "nzb", AddedOn: time.Now(),
+					Files: map[string]*File{"b.mkv": {Name: "b.mkv", Size: 1}}}); err != nil {
+					t.Fatalf("write after the start: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// A store file whose header is damaged in front of its records still stops
+// the start and is left in place: its records may be recoverable.
+func TestDamagedHeaderInFrontOfRecordsStillRefuses(t *testing.T) {
+	for _, header := range [][]byte{make([]byte, 16), []byte("XXXX")} {
+		dir := newDamageTestStorage(t)
+		path := filepath.Join(dir, "entries.db")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(data, header)
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		s, err := NewStorage(dir)
+		if err == nil {
+			_ = s.Close()
+			t.Fatalf("header %q: NewStorage opened entries.db with a damaged header in front of its records", header)
+		}
+		if !errors.Is(err, appendstore.ErrCorruptedData) {
+			t.Errorf("header %q: error %v does not wrap ErrCorruptedData", header, err)
+		}
+		if after, rerr := os.ReadFile(path); rerr != nil || !bytes.Equal(after, data) {
+			t.Errorf("header %q: entries.db was changed or moved (err %v)", header, rerr)
+		}
+		if copies := corruptCopies(t, dir); len(copies) != 0 {
+			t.Errorf("header %q: moved aside %v", header, copies)
+		}
+	}
+}
