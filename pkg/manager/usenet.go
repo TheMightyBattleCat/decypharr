@@ -137,6 +137,7 @@ var errJobSettled = errors.New("job outcome already recorded")
 // grab forever (observed: FLUX/ETHEL/Kitsune/RAWR cycling every ~60s).
 func (m *Manager) rejectDamagedNZB(job *Job, cause error) {
 	entry := job.Entry
+	cause = customerror.WithClass(cause, customerror.ClassRelease)
 	if err := m.failEntry(entry, cause); err != nil {
 		m.logger.Error().Err(err).Str("name", entry.Name).Msg("Failed to record a rejected NZB")
 	}
@@ -277,12 +278,18 @@ func (m *Manager) processNZBJob(ctx context.Context, job *Job) error {
 				m.rejectDamagedNZB(job, err)
 				return errJobSettled
 			}
+			if nntp.IsPartialNotFound(err) {
+				// A provider gave no answer: a fault on our side, which
+				// waitForPartialNotFound retries until its bound.
+				err = customerror.WithClass(err, customerror.ClassLocal)
+			}
 			if m.retryNZBParse(ctx, job, err) {
 				return errJobSettled
 			}
 			if nntp.IsPartialNotFound(err) {
-				return fmt.Errorf("usenet parse failed: no answer from %s for %s: %w",
-					strings.Join(nntp.UnaskedProviders(err), ", "), nzbPartialWaitBound, err)
+				// The bound is reached: the download fails as any other.
+				return customerror.WithClass(fmt.Errorf("usenet parse failed: no answer from %s for %s: %w",
+					strings.Join(nntp.UnaskedProviders(err), ", "), nzbPartialWaitBound, err), customerror.ClassUnknown)
 			}
 			return fmt.Errorf("usenet parse failed: %w", err)
 		}

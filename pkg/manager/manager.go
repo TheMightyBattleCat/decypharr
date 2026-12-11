@@ -19,6 +19,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/logger"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/arr"
@@ -459,7 +460,7 @@ func (m *Manager) processJob(ctx context.Context, job *Job) {
 			// parser) means this release is done and blocklisted. Release any
 			// playback-repair cooldown for it so the next playback can trigger
 			// the next candidate immediately instead of waiting out the timer.
-			if m.repair != nil {
+			if m.repair != nil && customerror.ClassOf(err) != customerror.ClassLocal {
 				m.repair.ClearPlaybackRepairCooldown(job.Entry.Name)
 			}
 		}

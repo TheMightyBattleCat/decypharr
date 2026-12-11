@@ -411,6 +411,9 @@ func (m *Manager) processAction(entry *storage.Entry) {
 		}
 	}); err != nil {
 		if isDataDiskWriteError(err) {
+			err = customerror.WithClass(err, customerror.ClassLocal)
+		}
+		if customerror.ClassOf(err) == customerror.ClassLocal {
 			// Our own state could not be written: the release is fine.
 			// The job stays queued (never Failed, which the Arr would
 			// blocklist) and the queue pass saves it again later.

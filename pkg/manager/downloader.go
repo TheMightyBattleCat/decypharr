@@ -20,6 +20,7 @@ import (
 	grab "github.com/cavaliergopher/grab/v3"
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/logger"
 	"github.com/sirrobot01/decypharr/pkg/notifications"
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -748,7 +749,16 @@ func (d *Downloader) markAsError(entry *storage.Entry, err error) {
 // same download (a queued-entry pass can read a failed NZB before its job
 // has returned), so nothing is sent when the queue row already says failed.
 // The error is the queue save's; the notification is sent either way.
+//
+// A local fault (customerror.ClassLocal) is no fault of the release, and a
+// Failed row is what the Arr blocklists: failEntry leaves the row as it is
+// and only logs. Only a caller whose own retry goes on sets that class.
 func (m *Manager) failEntry(entry *storage.Entry, err error) error {
+	if customerror.ClassOf(err) == customerror.ClassLocal {
+		m.logger.Error().Err(err).Str("name", entry.Name).
+			Msg("Download not marked failed: the fault is local, not the release's; it stays queued and is tried again")
+		return nil
+	}
 	m.failMu.Lock()
 	stored, getErr := m.queue.GetTorrent(entry.InfoHash)
 	notified := getErr == nil && stored.State == storage.EntryStateError
