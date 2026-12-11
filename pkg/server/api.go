@@ -1954,13 +1954,12 @@ func (s *Server) handleUpdateAuth(w http.ResponseWriter, r *http.Request) {
 
 	// Update and save the auth settings, then the main config
 	updated, err := config.Update(func(next *config.Config) error {
+		// Switched on before the read: GetAuth returns nil with the login
+		// off, and the stored API token would be replaced.
+		next.UseAuth = true
 		auth := next.GetAuth()
-		if auth == nil {
-			auth = &config.Auth{}
-		}
 		auth.Username = req.Username
 		auth.Password = string(hashedPassword)
-		next.UseAuth = true
 		return next.SaveAuth(auth)
 	})
 	if err != nil {
