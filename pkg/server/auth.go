@@ -3,12 +3,15 @@ package server
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"fmt"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/sirrobot01/decypharr/internal/config"
 )
+
+// errNoLogin: there is no stored login to put a new API token in.
+var errNoLogin = errors.New("no login is set up")
 
 // isValidAPIToken checks if the request contains a valid API token
 func (s *Server) isValidAPIToken(r *http.Request) bool {
@@ -54,7 +57,7 @@ func (s *Server) refreshAPIToken() (string, *config.Config, error) {
 	updated, err := config.Update(func(next *config.Config) error {
 		auth := next.GetAuth()
 		if auth == nil {
-			return fmt.Errorf("authentication not configured")
+			return errNoLogin
 		}
 		auth.APIToken = token
 		return next.SaveAuth(auth)

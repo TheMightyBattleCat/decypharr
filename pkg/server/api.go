@@ -1876,6 +1876,10 @@ func parseRepairHealthStatus(raw string) (storage.HealthStatus, bool) {
 func (s *Server) handleRefreshAPIToken(w http.ResponseWriter, r *http.Request) {
 	signedIn := s.validSession(r, config.Get())
 	token, updated, err := s.refreshAPIToken()
+	if errors.Is(err, errNoLogin) {
+		s.sendJSONError(w, "No login is set up, so there is no API token to refresh", http.StatusConflict)
+		return
+	}
 	if err != nil {
 		s.logger.Error().Err(err).Msg("Failed to refresh API token")
 		http.Error(w, "Failed to refresh token: "+err.Error(), http.StatusInternalServerError)
