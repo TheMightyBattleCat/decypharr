@@ -103,6 +103,16 @@ func gateMode(t *testing.T, m *Manager, hold, autoRepair bool) *bytes.Buffer {
 	return gateLogs(m)
 }
 
+// repairEnabled turns the repair service on for one test: the automatic
+// repair reads it with Auto-repair (gateMode sets only the latter).
+func repairEnabled(t *testing.T) {
+	t.Helper()
+	cfg := config.Get()
+	old := cfg.Repair.Enabled
+	cfg.Repair.Enabled = true
+	t.Cleanup(func() { cfg.Repair.Enabled = old })
+}
+
 // gateSiteLine is gateLine narrowed to one file: both sweep heal sites log
 // as "sweep heal", and only the regrab check names the file.
 func gateSiteLine(t *testing.T, buf *bytes.Buffer, action, file string) map[string]any {
@@ -135,10 +145,10 @@ func regrabAttempts(g *regrabGuard, identity string) int {
 
 // Every site wired to the gate, under three legs. Under the post-restore
 // hold each one holds back and the gate logs the line naming it. With
-// Auto-repair off (check-only), only the sweep heal's own check holds back:
-// a user's press, the mirror of an Arr's delete, the clean-ups and the
-// automatic repair (whose playback callers read Auto-repair before it) all
-// get past the gate. With Auto-repair on and no hold, every site gets past
+// Auto-repair off (check-only), the sweep heal's own check and the
+// automatic repair (playback and pre-cache damage) hold back: a user's
+// press, the mirror of an Arr's delete, the clean-ups and the playback
+// repair its callers have already settled all get past the gate. With Auto-repair on and no hold, every site gets past
 // the gate too; webhook teardown, stale NZB cleanup and automatic repair
 // only as far as their fixtures allow (no match, an empty request, no
 // entry), the others act. The sweep heal's regrab check records no attempt
@@ -284,12 +294,45 @@ func TestDestructiveGateSites(t *testing.T) {
 				}
 				return attempts == 0
 			}},
-		{name: "automatic repair", action: "automatic repair", file: "f.mkv",
+		{name: "automatic repair", action: "automatic repair", file: "f.mkv", followsCheckOnly: true,
 			run: func(t *testing.T, mode func(*Manager)) bool {
 				r := newTestRepairWithRealDebrid(t)
+				repairEnabled(t)
 				mode(r.manager)
 				out, _ := r.handleAutoDamage(ctx, RepairSourcePlayback, "e", "f.mkv", 0)
 				return out.reason == gateRefusedHold || out.reason == gateRefusedCheckOnly
+			}},
+		// Damage a next-episode pre-cache burst found, with no usable PAR2:
+		// past the gate it deletes, blocklists and re-searches. Nothing
+		// before it reads Auto-repair, so the gate settles check-only.
+		{name: "pre-cache repair", action: "automatic repair", file: "Next.Movie.2026.mkv", followsCheckOnly: true,
+			run: func(t *testing.T, mode func(*Manager)) bool {
+				const file = "Next.Movie.2026.mkv"
+				r := newTestRepairWithRealDebrid(t)
+				e := torrentEntry("hash-next", "Next.Movie.2026", "torbox", "torbox")
+				addEntries(t, r, e)
+				rad, url := newRecordingRadarr(t, e, file)
+				r.manager.arr.AddOrUpdate(arr.New("radarr", url, "key", false, nil, "", ""))
+				repairEnabled(t)
+				mode(r.manager)
+				out, err := r.HandlePrecacheDamage(ctx, e.GetFolder(), file)
+				if err != nil {
+					t.Fatalf("HandlePrecacheDamage: %v", err)
+				}
+				var writes []string
+				for _, c := range rad.seen() {
+					if !strings.HasPrefix(c, "GET ") {
+						writes = append(writes, c)
+					}
+				}
+				attempts := regrabAttempts(r.regrabGuard, regrabIdentityKey("radarr", 1, 0, e.GetFolder()))
+				if out.acted != (len(writes) > 0) || out.acted != (attempts == 1) {
+					t.Fatalf("outcome %+v, %d attempt(s) recorded, Arr writes %v", out, attempts, writes)
+				}
+				if !out.acted && out.reason != gateRefusedHold && out.reason != gateRefusedCheckOnly {
+					t.Fatalf("held back by %q, want the hold or check-only", out.reason)
+				}
+				return !out.acted
 			}},
 		// The automatic re-grab every caller ends in, the PAR2 terminal
 		// re-grab included (it is not gated before it gets here). Its

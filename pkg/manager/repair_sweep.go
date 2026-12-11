@@ -2974,9 +2974,14 @@ type autoRepairOutcome struct {
 }
 
 // handleAutoDamage consults decideAutoRepairAction for source and carries
-// the action out - see HandlePlaybackFailure.
+// the action out - see HandlePlaybackFailure. With repair or Auto-repair
+// off (check-only) it does nothing, PAR2 included: playback's callers
+// already skip it then, but the next-episode pre-cache reads neither
+// setting before it gets here.
 func (r *Repair) handleAutoDamage(ctx context.Context, source RepairSource, entryName, fileName string, proximity time.Duration) (autoRepairOutcome, error) {
-	if v := r.manager.destructiveGate(destructiveRequest{action: "automatic repair", target: entryName, file: fileName}); !v.allowed() {
+	cfg := r.cfg()
+	if v := r.manager.destructiveGate(destructiveRequest{action: "automatic repair", target: entryName, file: fileName,
+		checkOnly: true, autoRepair: cfg.Enabled && cfg.AutoRepair}); !v.allowed() {
 		return autoRepairOutcome{reason: v.refusedBy}, nil
 	}
 	entry, err := r.manager.GetEntryByName(entryName, fileName)
