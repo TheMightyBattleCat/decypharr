@@ -114,7 +114,7 @@ blurred.*
   the release, because the release itself is fine.
 - An article that turns out to belong to a different upload, served under a reused message ID, is refused
   instead of being stitched into your file. The provider that served it is asked last for the rest of that
-  file.
+  file, until it serves a right article for it.
 - A RAR archive that holds compressed (not stored) video cannot be streamed. The import fails with that
   reason instead of quietly bringing in only the files beside the video, such as the `.nfo`.
 - An NZB with no video in it at all, where every file's name makes its type clear, is marked unavailable: the

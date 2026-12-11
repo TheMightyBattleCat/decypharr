@@ -145,6 +145,16 @@ func (sf *SegmentFetcher) noteForeignBody(host string) {
 	}
 }
 
+// noteRightBody records that host served this file's own article for a
+// segment, so it is no longer asked last for the file's other segments.
+func (sf *SegmentFetcher) noteRightBody(host string) {
+	sf.foreignHostsMu.Lock()
+	defer sf.foreignHostsMu.Unlock()
+	if i := slices.Index(sf.foreignHosts, host); i >= 0 {
+		sf.foreignHosts = slices.Delete(sf.foreignHosts, i, i+1)
+	}
+}
+
 // foreignBodyHosts returns the providers that served a different upload's
 // article for this file, for the fetches to ask last.
 func (sf *SegmentFetcher) foreignBodyHosts() []string {
@@ -319,7 +329,8 @@ type SegmentFetcher struct {
 	// article for one of this file's segments. A provider holding reused
 	// Message-IDs for a file tends to hold them for its other segments
 	// too, so the later fetches ask it last (not never: it may be the
-	// only one with an article).
+	// only one with an article). One that then serves a right body is
+	// taken off the list again.
 	foreignHosts   []string
 	foreignHostsMu sync.Mutex
 
@@ -812,6 +823,7 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 				sf.partNumbersMatched.Add(1)
 			}
 			sf.identity.observe(meta, seg)
+			sf.noteRightBody(host)
 
 			return nil
 		})

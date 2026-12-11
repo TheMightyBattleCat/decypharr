@@ -226,3 +226,97 @@ func TestForeignBodyProviderAskedLastForTheFile(t *testing.T) {
 		t.Errorf("segment 3 asked of P2 %d and P1 %d times, want 1 and 1 (P2 first, then P1)", p2.count("seg3@test"), p1.count("seg3@test"))
 	}
 }
+
+// A provider that served a foreign article and then serves a right one for
+// the same file is asked in its normal place again for the next segment.
+func TestForeignBodyProviderBackInPlaceAfterARightBody(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+	oldForced := forceMissingMessageIDs
+	forceMissingMessageIDs = func() map[string]struct{} { return nil }
+	t.Cleanup(func() { forceMissingMessageIDs = oldForced })
+
+	right := func(part int) string { return yencPartWire("right.bin", 1000, part, 3, (part-1)*1000+1, 3000) }
+	foreign := yencPartWire("foreign.bin", 300, 1, 3, 1, 9000)
+	// P1 (asked first by priority) serves a foreign article for the first
+	// ID, holds the only copy of the second, and a right copy of the third,
+	// which P2 holds too.
+	p1 := serveBodies(t, map[string]string{"seg1@test": foreign, "seg2@test": right(2), "seg3@test": right(3)})
+	p2 := serveBodies(t, map[string]string{"seg1@test": right(1), "seg3@test": right(3)})
+	probe, err := net.DialTimeout("tcp", net.JoinHostPort("localhost", strconv.Itoa(p2.port)), time.Second)
+	if err != nil {
+		t.Skipf("localhost does not reach 127.0.0.1: %v", err)
+	}
+	_ = probe.Close()
+
+	cfg := config.Get()
+	oldUsenet := cfg.Usenet
+	cfg.Usenet = config.Usenet{
+		Providers: []config.UsenetProvider{
+			{Host: "127.0.0.1", Port: p1.port, MaxConnections: 2, Priority: 1},
+			{Host: "localhost", Port: p2.port, MaxConnections: 2, Priority: 2},
+		},
+		MaxConnections: 4,
+	}
+	t.Cleanup(func() { cfg.Usenet = oldUsenet })
+	client, err := nntp.NewClient(cfg)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	segments := []SegmentMeta{
+		{MessageID: "<seg1@test>", Number: 1, Bytes: 1000, StartOffset: 0, EndOffset: 999},
+		{MessageID: "<seg2@test>", Number: 2, Bytes: 1000, StartOffset: 1000, EndOffset: 1999},
+		{MessageID: "<seg3@test>", Number: 3, Bytes: 1000, StartOffset: 2000, EndOffset: 2999},
+	}
+	rcfg := DefaultConfig()
+	rcfg.DiskPath = t.TempDir()
+	rcfg.DownloadTimeout = 5 * time.Second
+	ctx := context.Background()
+	stats := &ReaderStats{}
+	cache, err := NewSegmentCache(ctx, segments, rcfg, stats, zerolog.Nop())
+	if err != nil {
+		t.Fatalf("NewSegmentCache: %v", err)
+	}
+	defer cache.Close()
+	sf := NewSegmentFetcher(ctx, client, cache, rcfg, stats, zerolog.Nop())
+	defer sf.Close()
+
+	fetch := func(idx int) {
+		t.Helper()
+		fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := sf.Fetch(fetchCtx, idx); err != nil {
+			t.Fatalf("fetch segment %d: %v", idx+1, err)
+		}
+		got := make([]byte, 1000)
+		if n, ok := cache.ReadInto(idx, got); !ok || n != len(got) {
+			t.Fatalf("read back segment %d: %d bytes, ok=%v", idx+1, n, ok)
+		}
+		if !bytes.Equal(got, bytes.Repeat([]byte{'a' - 42}, 1000)) {
+			t.Fatalf("segment %d does not hold the right part", idx+1)
+		}
+	}
+
+	// Segment 1: P1 serves the foreign article, P2 the right one.
+	fetch(0)
+	if p1.count("seg1@test") != 1 || p2.count("seg1@test") != 1 {
+		t.Fatalf("segment 1 asked of P1 %d and P2 %d times, want 1 and 1", p1.count("seg1@test"), p2.count("seg1@test"))
+	}
+
+	// Segment 2: P1 is asked last, after P2's 430, and serves the right part.
+	fetch(1)
+	if p2.count("seg2@test") != 1 || p1.count("seg2@test") != 1 {
+		t.Fatalf("segment 2 asked of P2 %d and P1 %d times, want 1 and 1", p2.count("seg2@test"), p1.count("seg2@test"))
+	}
+
+	// Segment 3: P1 served a right body, so it is asked first again by
+	// priority and P2 is not asked.
+	fetch(2)
+	if got := p1.count("seg3@test"); got != 1 {
+		t.Errorf("segment 3 asked of P1 %d times, want 1", got)
+	}
+	if got := p2.count("seg3@test"); got != 0 {
+		t.Errorf("segment 3 asked of P2 %d times, want 0 (P1 back in its normal place after serving a right body)", got)
+	}
+}
