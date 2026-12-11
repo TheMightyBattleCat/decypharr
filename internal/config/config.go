@@ -1003,7 +1003,8 @@ func (c *Config) migrateQBitTorrentToManager() {
 }
 
 // migrateNotifications migrates deprecated DiscordWebhook and CallbackURL to Notifications
-// This ensures backward compatibility with existing configs
+// This ensures backward compatibility with existing configs. The old keys are
+// then dropped, so a URL cleared later is not copied back from them.
 func (c *Config) migrateNotifications() {
 	// Migrate deprecated webhook URL to Notifications
 	if c.Notifications.WebhookURL == "" && c.DiscordWebhook != "" {
@@ -1016,6 +1017,8 @@ func (c *Config) migrateNotifications() {
 		c.Notifications.CallbackURL = c.CallbackURL
 		c.Notifications.Enabled = true
 	}
+
+	c.DiscordWebhook, c.CallbackURL = "", ""
 }
 
 // enableUnmarkedNotifications turns notifications on for a config.json that
