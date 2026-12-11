@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/md5"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -181,5 +182,52 @@ func TestDeleteQueueRows(t *testing.T) {
 				t.Errorf("rows after the delete = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// A pack delete whose own row is already gone removes the season rows and
+// their folders, and so answers 200, not 404.
+func TestDeletePackWhoseRowIsGone(t *testing.T) {
+	f := newQueueDeleteFixture(t, false)
+	const pack = "eeee000000000000000000000000000000000005"
+	// A season split's hash is md5("<pack>-<season>") and its files carry the
+	// pack's id.
+	season := fmt.Sprintf("%x", md5.Sum([]byte(pack+"-1")))
+	save := filepath.Join(f.root, "sonarr")
+	dir := filepath.Join(save, "Show.C.S01")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.mgr.Queue().Add(&storage.Entry{
+		InfoHash: season, Name: "Show.C.S01", Category: "sonarr", SavePath: save,
+		Protocol: config.ProtocolNZB, AddedOn: time.Now(),
+		Files: map[string]*storage.File{"e1.mkv": {Name: "e1.mkv", InfoHash: pack}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("category", "sonarr")
+	rctx.URLParams.Add("hash", pack)
+	req := httptest.NewRequest(http.MethodDelete, "/api/torrents/sonarr/"+pack, nil)
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+	rec := httptest.NewRecorder()
+	f.server.handleDeleteTorrent(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Errorf("status %d (%s), want 200", rec.Code, rec.Body)
+	}
+	if _, err := f.mgr.Queue().GetTorrent(season); err == nil {
+		t.Error("the season row is still queued")
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Errorf("the season folder is still there (%v)", err)
+	}
+
+	// Nothing left to remove: now it is a miss.
+	rec = httptest.NewRecorder()
+	f.server.handleDeleteTorrent(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("second delete: status %d (%s), want 404", rec.Code, rec.Body)
 	}
 }

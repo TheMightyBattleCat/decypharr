@@ -138,12 +138,10 @@ func (h *Handler) handler(current *manager.FileInfo, children []manager.FileInfo
 		h.handleDelete(current, w, r)
 	case PROPFIND:
 		h.handlePropfind(current, children, w, r)
-	case "COPY":
-		h.handleCopy(current, w, r, false)
+	case "COPY", "MOVE":
+		h.handleCopy(w)
 	case "OPTIONS":
 		h.handleOptions(w, r)
-	case "MOVE":
-		h.handleCopy(current, w, r, true)
 	default:
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return

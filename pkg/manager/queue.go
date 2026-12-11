@@ -341,7 +341,8 @@ func (q *Queue) wrapCleanupWithStagedNZBDelete(cleanup func(t *storage.Entry) er
 // Delete removes the queue row infohash and, for a multi-season pack, the
 // rows of the seasons split out of it (the Arr knows only the pack's row, so
 // nothing else would ever remove them). Each season row gets the same file
-// delete and cleanup; they go even when the pack's row is already gone.
+// delete and cleanup; they go even when the pack's row is already gone, and
+// removing any of them then counts as success.
 func (q *Queue) Delete(infohash string, deleteFiles bool, cleanup func(t *storage.Entry) error) error {
 	seasons, _ := q.storage.FilterQueued(func(e *storage.Entry) bool {
 		return infohash != "" && strings.EqualFold(SplitSeasonParentID(e), infohash)
@@ -352,10 +353,17 @@ func (q *Queue) Delete(infohash string, deleteFiles bool, cleanup func(t *storag
 		cleanup = q.wrapCleanupWithStagedNZBDelete(cleanup)
 	}
 	err := q.storage.DeleteQueued(infohash, cleanup)
+	removed := 0
 	for _, s := range seasons {
-		if serr := q.storage.DeleteQueued(s.InfoHash, cleanup); serr != nil && !errors.Is(serr, appendstore.ErrKeyNotFound) {
+		serr := q.storage.DeleteQueued(s.InfoHash, cleanup)
+		if serr == nil {
+			removed++
+		} else if !errors.Is(serr, appendstore.ErrKeyNotFound) {
 			q.logger.Warn().Err(serr).Str("entry", s.Name).Str("pack", infohash).Msg("Failed to delete a season of a deleted pack")
 		}
+	}
+	if removed > 0 && errors.Is(err, appendstore.ErrKeyNotFound) {
+		return nil
 	}
 	return err
 }
