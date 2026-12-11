@@ -303,8 +303,8 @@ func entryRemovablePath(entry *storage.Entry) (string, error) {
 		if save == root {
 			return "", fmt.Errorf("release %q has no category folder inside %q", entry.Name, root)
 		}
-		rel, err := filepath.Rel(root, save)
-		inside = err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+		_, err := utils.Within(root, save, false)
+		inside = err == nil
 	}
 	if !inside && (!utils.IsPathElement(entry.Category) || filepath.Base(save) != entry.Category) {
 		return "", fmt.Errorf("save path %q is neither inside the download folder nor the folder of category %q", save, entry.Category)

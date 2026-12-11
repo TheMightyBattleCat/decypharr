@@ -22,6 +22,7 @@ import (
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/logger"
+	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/notifications"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 	"github.com/sourcegraph/conc/pool"
@@ -1193,9 +1194,8 @@ func (d *Downloader) processTorrentDownload(entry *storage.Entry) error {
 // that, and names a debrid provider sends, reach here as they are; one
 // such name would write or link over a sibling release's file.
 func (d *Downloader) entryFilePath(entry *storage.Entry, dir, name string) (string, error) {
-	dest := filepath.Join(dir, name)
-	rel, err := filepath.Rel(dir, dest)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	dest, err := utils.Within(dir, filepath.Join(dir, name), false)
+	if err != nil {
 		d.logger.Error().Str("entry", entry.Name).Str(logger.FieldSubject, name).
 			Msg("Refusing a file name that leaves the release folder")
 		return "", fmt.Errorf("file name %q is not inside the release folder %q", name, dir)
