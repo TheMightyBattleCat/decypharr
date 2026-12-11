@@ -409,6 +409,30 @@
         });
     }
 
+    // Every link the clean-up keeps has an entry in errors ending "link kept"
+    // with the reason; not all of them are counted in the other fields.
+    function cleanupSummary(res) {
+        const kept = (res.errors || []).filter((e) => e.endsWith('link kept'));
+        if (!res.removed && !res.failed && !kept.length) {
+            return {kept, text: 'Nothing to remove (already gone)', type: 'info'};
+        }
+        let text = `Removed ${res.removed}, failed ${res.failed}`;
+        if (kept.length) text += `, kept ${kept.length}`;
+        return {kept, text, type: res.failed || kept.length ? 'warning' : 'success'};
+    }
+
+    function showCleanupResult(res, summary) {
+        openModal(`
+            <h3 class="font-bold text-lg">Clean-up result</h3>
+            <p class="text-sm">${esc(summary.text)}</p>
+            <ul class="font-mono text-xs break-all">${res.errors.map((e) => `<li>${esc(e)}</li>`).join('')}</ul>
+            <div class="modal-action">
+                <button class="btn btn-sm" id="links-modal-cancel">Close</button>
+            </div>`);
+        document.getElementById('links-modal-cancel').addEventListener('click', closeModal);
+    }
+    window.decypharrLinks = {cleanupSummary, showCleanupResult};
+
     async function planCleanup() {
         const f = state.filters;
         const filter = {};
@@ -449,12 +473,10 @@
             applyBtn.disabled = true;
             try {
                 const res = await post('/links/cleanup/apply', {plan_id: plan.plan_id, groups: ticked()});
-                closeModal();
-                if (!res.removed && !res.failed) {
-                    toast('Nothing to remove (already gone)', 'info');
-                } else {
-                    toast(`Removed ${res.removed}, failed ${res.failed}`, res.failed ? 'warning' : 'success');
-                }
+                const summary = cleanupSummary(res);
+                if (summary.kept.length) showCleanupResult(res, summary);
+                else closeModal();
+                toast(summary.text, summary.type);
                 refreshLists();
                 loadStatus();
             } catch (err) {
