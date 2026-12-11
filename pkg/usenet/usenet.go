@@ -873,10 +873,6 @@ func (u *Usenet) Parse(ctx context.Context, name string, content []byte, categor
 // ParseWithID parses an NZB using a caller-provided ID. Supplying the ID lets
 // the manager expose a queued entry before the active-download worker starts.
 func (u *Usenet) ParseWithID(ctx context.Context, id, name string, content []byte, category string) (*storage.NZB, map[string]*parser.FileGroup, error) {
-	if len(content) == 0 {
-		return nil, nil, fmt.Errorf("NZB content is empty")
-	}
-
 	// Validate NZB content
 	if err := validateNZB(content); err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidNZB, err)

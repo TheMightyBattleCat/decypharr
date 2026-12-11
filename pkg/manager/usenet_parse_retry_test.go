@@ -38,6 +38,17 @@ func parserError(t *testing.T, content string) error {
 	return err
 }
 
+// emptyNZBError is the error a queued parse gets for an empty staged NZB,
+// which is rejected before the Usenet client is used.
+func emptyNZBError(t *testing.T) error {
+	t.Helper()
+	_, _, err := (&usenet.Usenet{}).ParseWithID(t.Context(), "nzb-1", "release", nil, "")
+	if !errors.Is(err, usenet.ErrInvalidNZB) {
+		t.Errorf("ParseWithID(empty) = %v, want ErrInvalidNZB", err)
+	}
+	return err
+}
+
 func TestRetryNZBParseOnlyRetriesErrorsThatMayPass(t *testing.T) {
 	stubNZBProviders(t, providersReady)
 	m := &Manager{logger: zerolog.Nop()}
@@ -55,6 +66,7 @@ func TestRetryNZBParseOnlyRetriesErrorsThatMayPass(t *testing.T) {
 		ctx  func() context.Context
 	}{
 		{"dead release", fmt.Errorf("stat: %w", parser.ErrReleaseUnavailable), t.Context},
+		{"empty NZB", emptyNZBError(t), t.Context},
 		{"invalid NZB", fmt.Errorf("%w: missing <nzb> tag", usenet.ErrInvalidNZB), t.Context},
 		{"malformed XML", parserError(t, "<nzb><file subject=\"a\x00b\"></file></nzb>"), t.Context},
 		{"no valid message ID", parserError(t, `<nzb><file subject="one.bin" poster="p"><segments>`+
