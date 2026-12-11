@@ -34,6 +34,9 @@ func TestQueueDeleteRemovesFilesWhenRequested(t *testing.T) {
 	if _, err := os.Stat(downloadedPath); !os.IsNotExist(err) {
 		t.Fatalf("expected downloaded files to be removed, got %v", err)
 	}
+	if _, err := queue.storage.GetQueued(entry.InfoHash); err == nil {
+		t.Fatal("expected the queue record to be removed")
+	}
 }
 
 func newQueueDeleteTest(t *testing.T) (*Queue, *storage.Entry, string) {

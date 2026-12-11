@@ -416,15 +416,22 @@ func (s *Storage) GetQueued(infohash string) (*Entry, error) {
 	return ProtoToEntry(&pb), nil
 }
 
-// DeleteQueued removes a queued entry
+// DeleteQueued removes a queued entry. cleanup runs only once the record is
+// deleted: a record that stays (a full disk) keeps its files.
 func (s *Storage) DeleteQueued(infohash string, cleanup func(*Entry) error) error {
 	key := strings.ToLower(infohash)
+	var entry *Entry
 	if cleanup != nil {
-		if entry, err := s.GetQueued(key); err == nil {
-			_ = cleanup(entry)
-		}
+		// Read before the delete; an unreadable record has no files to name.
+		entry, _ = s.GetQueued(key)
 	}
-	return s.queue.Delete(key)
+	if err := s.queue.Delete(key); err != nil {
+		return err
+	}
+	if entry != nil {
+		_ = cleanup(entry)
+	}
+	return nil
 }
 
 // FilterQueued returns entries matching a filter

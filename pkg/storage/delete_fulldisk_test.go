@@ -61,6 +61,7 @@ func TestDeletesOnAFullDiskChild(t *testing.T) {
 	cleaned := 0
 	errs := map[string]error{
 		"DeleteWhereQueued": s.DeleteWhereQueued(nil, func(*Entry) error { cleaned++; return nil }),
+		"DeleteQueued":      s.DeleteQueued("q-1", func(*Entry) error { cleaned++; return nil }),
 		"PruneRepairRuns":   s.PruneRepairRuns(1),
 		"ClearRepairRuns":   s.ClearRepairRuns(),
 		"Prune attempts":    s.PrunePar2RepairAttempts(1),
