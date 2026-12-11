@@ -13,7 +13,8 @@ import (
 )
 
 // fullstatus and get_cats use the names SABnzbd uses: status.completedir,
-// and {"categories": ["*", ...]} with each category once.
+// and {"categories": ["*", ...]}; get_cats and get_config list each category
+// once.
 func TestFullStatusAndGetCatsUseSABnzbdNames(t *testing.T) {
 	config.Reset()
 	config.SetConfigPath(t.TempDir())
@@ -63,5 +64,18 @@ func TestFullStatusAndGetCatsUseSABnzbdNames(t *testing.T) {
 	get("get_cats", &cats)
 	if want := []string{"*", "sonarr", "radarr"}; !slices.Equal(cats.Categories, want) {
 		t.Errorf("get_cats categories = %q, want %q", cats.Categories, want)
+	}
+
+	var got ConfigResponse
+	get("get_config", &got)
+	if got.Config == nil {
+		t.Fatal("get_config returns no config")
+	}
+	var listed []string
+	for _, c := range got.Config.Categories {
+		listed = append(listed, c.Name)
+	}
+	if want := []string{"sonarr", "radarr"}; !slices.Equal(listed, want) {
+		t.Errorf("get_config categories = %q, want %q", listed, want)
 	}
 }

@@ -535,7 +535,7 @@ func (s *SABnzbd) handleVersion(w http.ResponseWriter, r *http.Request) {
 func (s *SABnzbd) handleGetCategories(w http.ResponseWriter, r *http.Request) {
 	names := []string{"*"}
 	for _, c := range s.getCategories() {
-		// An Arr named like a configured category is listed twice.
+		// A category may itself be named "*".
 		if !slices.Contains(names, c.Name) {
 			names = append(names, c.Name)
 		}
