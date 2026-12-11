@@ -281,3 +281,65 @@ func TestErrorEnvelopeServedAs200IsTyped(t *testing.T) {
 		})
 	}
 }
+
+func TestGetTorrentAndGetTorrentsTypeErrorEnvelope(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+
+	tests := map[string]struct {
+		body      string
+		transient bool
+		notFound  bool
+		auth      bool
+	}{
+		"maintenance":    {body: `{"status":"error","error":{"code":"MAINTENANCE","message":"down"}}`, transient: true},
+		"no status":      {body: `{}`, transient: true},
+		"bad key":        {body: `{"status":"error","error":{"code":"AUTH_BAD_APIKEY","message":"invalid"}}`, transient: true, auth: true},
+		"unknown magnet": {body: `{"status":"error","error":{"code":"MAGNET_INVALID_ID","message":"no such id"}}`, notFound: true},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, tt.body)
+			}))
+			t.Cleanup(server.Close)
+			ad := testAllDebrid(server.URL)
+
+			_, oneErr := ad.GetTorrent("42")
+			_, listErr := ad.GetTorrents()
+			for call, err := range map[string]error{"GetTorrent": oneErr, "GetTorrents": listErr} {
+				if err == nil {
+					t.Errorf("%s() error = nil, want an error", call)
+				}
+				if errors.Is(err, customerror.ProviderTransientError) != tt.transient {
+					t.Errorf("%s() error = %v, want transient = %v", call, err, tt.transient)
+				}
+				if errors.Is(err, customerror.TorrentNotFoundError) != tt.notFound {
+					t.Errorf("%s() error = %v, want not found = %v", call, err, tt.notFound)
+				}
+				if errors.Is(err, customerror.ProviderAuthError) != tt.auth {
+					t.Errorf("%s() error = %v, want auth = %v", call, err, tt.auth)
+				}
+			}
+		})
+	}
+}
+
+func TestGetTorrentsReadsSuccessAnswer(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"magnets":[{"id":2,"filename":"Release.mkv","statusCode":4,"hash":"ABC"}]}}`)
+	}))
+	t.Cleanup(server.Close)
+
+	torrents, err := testAllDebrid(server.URL).GetTorrents()
+	if err != nil {
+		t.Fatalf("GetTorrents() error = %v", err)
+	}
+	if len(torrents) != 1 || torrents[0].Id != "2" || torrents[0].InfoHash != "ABC" {
+		t.Fatalf("GetTorrents() = %#v, want magnet 2", torrents)
+	}
+}

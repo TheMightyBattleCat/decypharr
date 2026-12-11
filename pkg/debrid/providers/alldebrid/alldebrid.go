@@ -292,6 +292,10 @@ func (ad *AllDebrid) GetTorrent(torrentId string) (*types.Torrent, error) {
 		return nil, fmt.Errorf("alldebrid API error: Status: %d", resp.StatusCode)
 	}
 
+	if res.Status != "success" || res.Error != nil {
+		return nil, envelopeError(res.Status, res.Error)
+	}
+
 	data, err := findMagnet(res.Data.Magnets, torrentId)
 	if err != nil {
 		return nil, err
@@ -589,6 +593,10 @@ func (ad *AllDebrid) GetTorrents() ([]*types.Torrent, error) {
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return torrents, fmt.Errorf("alldebrid API error: Status: %d", resp.StatusCode)
+	}
+
+	if res.Status != "success" || res.Error != nil {
+		return torrents, envelopeError(res.Status, res.Error)
 	}
 
 	cfg := config.Get()
