@@ -2570,6 +2570,9 @@ func (r *Repair) fixBroken(ctx context.Context, names []string, restore map[stri
 		cancel()
 		return nil, fmt.Errorf("failed to persist repair run: %w", err)
 	}
+	// The caller gets a copy: the pass below keeps writing run, and an API
+	// handler encodes what this returns.
+	snapshot := run.Snapshot()
 
 	r.runWG.Go(func() {
 		defer func() {
@@ -2604,7 +2607,7 @@ func (r *Repair) fixBroken(ctx context.Context, names []string, restore map[stri
 			Int("repair_failed", run.Stats.RepairFailed).
 			Msg("FixBroken: completed")
 	})
-	return run, nil
+	return snapshot, nil
 }
 
 // hasArrFile reports whether bf carries what healBrokenEntry needs to delete
@@ -2825,6 +2828,9 @@ func (r *Repair) ClearBroken(ctx context.Context, names []string) (*storage.Repa
 		cancel()
 		return nil, fmt.Errorf("failed to persist repair run: %w", err)
 	}
+	// The caller gets a copy: the pass below keeps writing run, and an API
+	// handler encodes what this returns.
+	snapshot := run.Snapshot()
 
 	r.runWG.Go(func() {
 		defer func() {
@@ -2849,7 +2855,7 @@ func (r *Repair) ClearBroken(ctx context.Context, names []string) (*storage.Repa
 			Int("clear_failed", run.Stats.RepairFailed).
 			Msg("ClearBroken: completed")
 	})
-	return run, nil
+	return snapshot, nil
 }
 
 func (r *Repair) clearBroken(ctx context.Context, run *storage.RepairRun, healths *xsync.Map[string, *storage.EntryHealth]) {
@@ -3717,6 +3723,9 @@ func (r *Repair) RecheckMedia(ctx context.Context, arrName, mediaID string, kind
 		cancel()
 		return nil, fmt.Errorf("failed to persist repair run: %w", err)
 	}
+	// The caller gets a copy: the pass below keeps writing run, and an API
+	// handler encodes what this returns.
+	snapshot := run.Snapshot()
 
 	r.runWG.Go(func() {
 		defer func() {
@@ -3730,7 +3739,7 @@ func (r *Repair) RecheckMedia(ctx context.Context, arrName, mediaID string, kind
 		}()
 		r.executeRecheckMedia(runCtx, run, arrs, arrName, mediaID, fix, forceDecode)
 	})
-	return run, nil
+	return snapshot, nil
 }
 
 // executeRecheckMedia is the body of a media recheck. Mirrors executeSweep

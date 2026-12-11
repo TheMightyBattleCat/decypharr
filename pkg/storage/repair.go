@@ -117,6 +117,28 @@ func (run *RepairRun) WasHealed(name string) bool {
 	return ok
 }
 
+// Snapshot returns a copy of the run's recorded fields, for a caller to read
+// or encode while a background pass keeps writing the run itself. The
+// per-run healed set is not copied.
+func (run *RepairRun) Snapshot() *RepairRun {
+	if run == nil {
+		return nil
+	}
+	return &RepairRun{
+		ID:           run.ID,
+		Trigger:      run.Trigger,
+		Status:       run.Status,
+		Stage:        run.Stage,
+		StartedAt:    run.StartedAt,
+		UpdatedAt:    run.UpdatedAt,
+		CompletedAt:  run.CompletedAt,
+		Stats:        run.Stats,
+		Error:        run.Error,
+		CancelReason: run.CancelReason,
+		Source:       run.Source,
+	}
+}
+
 // NormalizeRepairStrategy maps user-supplied values to a known strategy.
 // Unknown / empty input falls back to per_entry.
 func NormalizeRepairStrategy(strategy RepairStrategy) RepairStrategy {
