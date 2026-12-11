@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/utils"
@@ -44,6 +45,14 @@ func validateSettings(c *config.Config) error {
 	} {
 		if err := validateDuration(f.name, f.value); err != nil {
 			return err
+		}
+	}
+
+	// The share cache reads max_age with time.ParseDuration, which has no day
+	// unit, so utils.ParseDuration would pass values it cannot use.
+	if v := c.ShareCache.MaxAge; strings.TrimSpace(v) != "" {
+		if d, err := time.ParseDuration(v); err != nil || d <= 0 {
+			return fmt.Errorf("share_cache.max_age: %q is not a duration above zero, such as 6h or 90m", v)
 		}
 	}
 

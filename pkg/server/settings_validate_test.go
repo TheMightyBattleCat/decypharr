@@ -97,6 +97,9 @@ func TestHandleUpdateConfig_RefusesValuesTheirReadersCannotUse(t *testing.T) {
 		{"repair.strategy", "per_torrent"},
 		{"repair.source", "elsewhere"},
 		{"mount.type", "floppy"},
+		{"share_cache.max_age", "x"},
+		{"share_cache.max_age", "2d"},
+		{"share_cache.max_age", "0s"},
 	}
 	for _, cs := range cases {
 		t.Run(fmt.Sprintf("%s=%v", cs.key, cs.val), func(t *testing.T) {
@@ -159,6 +162,8 @@ func TestHandleUpdateConfig_AcceptsValuesTheirReadersUse(t *testing.T) {
 		{"log_file_level", "DEBUG"},
 		{"strm.delivery_mode", "redirect"},
 		{"default_download_action", "none"},
+		{"share_cache.max_age", "6h"},
+		{"share_cache.max_age", ""},
 	}
 	for _, cs := range cases {
 		t.Run(fmt.Sprintf("%s=%v", cs.key, cs.val), func(t *testing.T) {
