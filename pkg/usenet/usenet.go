@@ -1454,16 +1454,19 @@ func (u *Usenet) RunDamageSample(ctx context.Context, nzoID, filename string, op
 		segments = append(segments, SegmentRef{Index: i, MessageID: seg.MessageID})
 	}
 
-	fetchBody := func(ctx context.Context, seg SegmentRef) error {
-		_, err := u.FetchArticle(ctx, seg.MessageID)
-		return err
-	}
-
-	result := SampleFileDamage(ctx, segments, recordedDead, fetchBody, opts)
+	result := SampleFileDamage(ctx, segments, recordedDead, u.sampleFetchBody, opts)
 	if u.overlay != nil && result.CoverageFraction > 0 {
 		_ = u.overlay.SetCoverageFraction(nzoID, filename, result.CoverageFraction)
 	}
 	return result, nil
+}
+
+// sampleFetchBody is RunDamageSample's fetch: one article through failover.
+// A stored message ID that cannot be sent is a dead article, not an
+// unanswered fetch.
+func (u *Usenet) sampleFetchBody(ctx context.Context, seg SegmentRef) error {
+	_, err := u.FetchArticle(ctx, seg.MessageID)
+	return nntp.BadMessageIDAsNotFound(err)
 }
 
 // FetchArticle downloads and yEnc-decodes a single NNTP article, returning

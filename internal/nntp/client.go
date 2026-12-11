@@ -2329,13 +2329,19 @@ func tallyStatResults(results []StatResult) (found, errs int) {
 // none) is shared by the chunks of one BatchStat call: providers it marks
 // absent are asked last, and it is re-read before each provider so a chunk
 // already under way benefits from what the others have learned meanwhile.
+// A message ID that cannot be sent is missing at once and asked of no
+// provider: in a pipelined window it would fail every other ID with it.
 func (c *Client) batchStatAcrossProviders(ctx context.Context, messageIDs []string, home config.UsenetProvider, hint *statHint) ([]StatResult, error) {
 	results := make([]StatResult, len(messageIDs))
 	states := make([]batchStatState, len(messageIDs))
-	unresolved := make([]int, len(messageIDs))
+	unresolved := make([]int, 0, len(messageIDs))
 	for i, msgID := range messageIDs {
 		results[i].MessageID = msgID
-		unresolved[i] = i
+		if asked := FormatMessageID(msgID); badCommandArg("STAT", asked) {
+			results[i].Error = BadMessageIDAsNotFound(fmt.Errorf("STAT %q: %w", asked, errBadCommandArg))
+			continue
+		}
+		unresolved = append(unresolved, i)
 	}
 
 	order := c.statOrder(home)

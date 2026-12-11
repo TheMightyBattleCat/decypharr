@@ -483,6 +483,17 @@ func IsBadMessageIDError(err error) bool {
 	return errors.Is(err, errBadCommandArg)
 }
 
+// BadMessageIDAsNotFound returns a message ID refused before it was sent
+// (IsBadMessageIDError) as a not-found that every provider gave: no
+// provider can be asked for that article, so it is missing, and not an
+// outage. Any other err, nil included, is returned as it is.
+func BadMessageIDAsNotFound(err error) error {
+	if !IsBadMessageIDError(err) {
+		return err
+	}
+	return &Error{Type: ErrorTypeArticleNotFound, Message: "message id cannot be sent: " + err.Error()}
+}
+
 // badCommandArg reports whether arg cannot be sent as command's argument.
 // A message ID (ARTICLE, BODY, HEAD, STAT) must be printable US-ASCII with
 // no space: any byte up to 0x20, or from 0x7f up, is refused. Other commands

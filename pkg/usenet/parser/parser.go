@@ -257,10 +257,12 @@ type segmentStatFunc func(ctx context.Context, messageID string) error
 // still answers it: one STAT per grab is far below any reserve, and without
 // it every grab fails while each primary is past its soft quota.
 func (p *NZBParser) statSegment(ctx context.Context, messageID string) error {
-	return p.manager.ExecuteWithFailover(nntp.WithPriority(ctx, nntp.PriorityUrgent), func(conn *nntp.Connection) error {
+	err := p.manager.ExecuteWithFailover(nntp.WithPriority(ctx, nntp.PriorityUrgent), func(conn *nntp.Connection) error {
 		_, _, statErr := conn.Stat(messageID)
 		return statErr
 	})
+	// A message ID that cannot be sent is missing on every provider.
+	return nntp.BadMessageIDAsNotFound(err)
 }
 
 // availabilityThenPar2Refs is Parse's availability-check-then-PAR2-probe

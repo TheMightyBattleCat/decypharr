@@ -11,6 +11,7 @@ package nntp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -197,5 +198,74 @@ func TestOnlyMessageIDsRefuseWhiteSpace(t *testing.T) {
 		if n := c.writer.Buffered(); n != want {
 			t.Errorf("%s %q: %d bytes buffered, want %d", tc.command, tc.arg, n, want)
 		}
+	}
+}
+
+// A batch STAT (the sweep's availability check, the damage screen, PAR2
+// recovery availability) holding one unsendable ID counts that ID as missing
+// on every provider, asks no provider about it, and still checks every other
+// ID: in a pipelined window it would otherwise fail that window, and the
+// later windows of its chunk, as an error.
+func TestBatchStatCountsUnsendableMessageIDAsMissing(t *testing.T) {
+	for _, tc := range unsendableMessageIDs {
+		t.Run(tc.name, func(t *testing.T) {
+			s, c := strictOneConnClient(t)
+			ids := make([]string, 2*statPipelineDepth+3)
+			for i := range ids {
+				ids[i] = fmt.Sprintf("seg%d@test", i)
+			}
+			const bad, gone = 3, statPipelineDepth + 2
+			ids[bad] = tc.id
+			ids[gone] = "gone@test"
+
+			res, err := c.BatchStatComplete(context.Background(), ids)
+			if err != nil {
+				t.Fatalf("BatchStatComplete: %v", err)
+			}
+			if res.ErrorCount != 0 {
+				t.Errorf("ErrorCount = %d, want 0: an unsendable ID is missing, not a failed check", res.ErrorCount)
+			}
+			if want := len(ids) - 2; res.FoundCount != want {
+				t.Errorf("FoundCount = %d, want %d", res.FoundCount, want)
+			}
+			for i, r := range res.Results {
+				switch i {
+				case bad, gone:
+					if r.Available || !IsArticleNotFoundError(r.Error) || IsPartialNotFound(r.Error) {
+						t.Errorf("result %d (%q): available %v, err %v; want missing on every provider", i, r.MessageID, r.Available, r.Error)
+					}
+				default:
+					if !r.Available {
+						t.Errorf("result %d (%q) not available: %v", i, r.MessageID, r.Error)
+					}
+				}
+			}
+			if n := s.spacedArgs.Load(); n != 0 {
+				t.Errorf("server received %d command(s) holding the unsendable ID", n)
+			}
+			if n, want := s.stats.Load(), int64(len(ids)-1); n != want {
+				t.Errorf("server saw %d STATs, want %d (every ID but the unsendable one)", n, want)
+			}
+			if n := s.accepts.Load(); n != 1 {
+				t.Errorf("server accepted %d connections, want 1", n)
+			}
+			if ok, why := c.CanServe(context.Background()); !ok {
+				t.Errorf("provider cannot serve after the batch (%s)", why)
+			}
+		})
+	}
+}
+
+func TestBadMessageIDAsNotFound(t *testing.T) {
+	if err := BadMessageIDAsNotFound(nil); err != nil {
+		t.Errorf("nil: got %v", err)
+	}
+	other := NewConnectionError(errors.New("reset"))
+	if err := BadMessageIDAsNotFound(other); err != other {
+		t.Errorf("connection error: got %v, want it unchanged", err)
+	}
+	err := BadMessageIDAsNotFound(fmt.Errorf("STAT %q: %w", "a b", errBadCommandArg))
+	if !IsArticleNotFoundError(err) || IsPartialNotFound(err) {
+		t.Errorf("refused ID: got %v, want a not-found every provider gave", err)
 	}
 }

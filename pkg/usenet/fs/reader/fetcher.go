@@ -816,13 +816,10 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 			return nil
 		})
 		phases.exec = time.Since(execStart)
-		if nntp.IsBadMessageIDError(err) {
-			// The stored message ID cannot be sent (white space or a
-			// control character, from a record stored before NZB IDs were
-			// cleaned): no provider can be asked for this article, so it
-			// is missing, for this segment only.
-			err = &nntp.Error{Type: nntp.ErrorTypeArticleNotFound, Message: "message id cannot be sent: " + err.Error()}
-		}
+		// A stored message ID that cannot be sent (white space or a
+		// control character, from a record stored before NZB IDs were
+		// cleaned) is missing, for this segment only.
+		err = nntp.BadMessageIDAsNotFound(err)
 	}
 	sf.noteSlowFetch(ctx, segIdx, phases, err)
 
