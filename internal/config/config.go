@@ -867,9 +867,12 @@ func loadAuthFile(path string) (*Auth, bool, error) {
 		return &Auth{}, true, fmt.Errorf("auth.json is unreadable (%s: %w): fix it or remove it to set a new login", path, err)
 	}
 	auth := &Auth{}
-	if err := json.Unmarshal(data, auth); err != nil {
+	// Anything but an object is refused here: "null" decodes without an
+	// error, and a new login would then be written over the file.
+	object := bytes.HasPrefix(bytes.TrimLeft(data, " \t\r\n"), []byte("{"))
+	if !object || json.Unmarshal(data, auth) != nil {
 		// The parser's error quotes the file text (secrets); leave it out.
-		if wrong := wrongType(data, new(Auth)); wrong != "" {
+		if wrong := wrongType(data, new(Auth)); object && wrong != "" {
 			return &Auth{}, true, fmt.Errorf("auth.json: %s (%s): fix it or remove it to set a new login", wrong, path)
 		}
 		return &Auth{}, true, fmt.Errorf("auth.json is unreadable (%s is not valid JSON): fix it or remove it to set a new login", path)
