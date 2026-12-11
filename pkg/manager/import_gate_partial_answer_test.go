@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -119,14 +118,13 @@ func TestVerifyImportFile_TimeoutBacksOffAsColdReadTimeout(t *testing.T) {
 	dir := t.TempDir()
 	counter := filepath.Join(dir, "count")
 	script := "#!/bin/sh\n" +
-		"n=$(cat " + counter + " 2>/dev/null || echo 0)\n" +
-		"echo $((n+1)) > " + counter + "\n" +
+		"echo x >> " + counter + "\n" +
 		"exec sleep 10\n"
 	bin := filepath.Join(dir, "ffprobe")
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	f := &ffprobeChecker{binPath: bin, timeout: 200 * time.Millisecond, baseURL: "http://127.0.0.1:1/", logger: zerolog.Nop()}
+	f := &ffprobeChecker{binPath: bin, timeout: 1500 * time.Millisecond, baseURL: "http://127.0.0.1:1/", logger: zerolog.Nop()}
 	d := &Downloader{}
 	logs := importGateLogs(d)
 
@@ -136,8 +134,8 @@ func TestVerifyImportFile_TimeoutBacksOffAsColdReadTimeout(t *testing.T) {
 		t.Fatalf("got ok=%v conclusive=%v, want admitted but unverified", ok, conclusive)
 	}
 	b, _ := os.ReadFile(counter)
-	if got, want := strings.TrimSpace(string(b)), strconv.Itoa(1+ffprobeImportInconclusiveRetries); got != want {
-		t.Fatalf("ffprobe ran %s times, want %s (1 + %d retries)", got, want, ffprobeImportInconclusiveRetries)
+	if got, want := strings.Count(string(b), "x"), 1+ffprobeImportInconclusiveRetries; got != want {
+		t.Fatalf("ffprobe ran %d times, want %d (1 + %d retries)", got, want, ffprobeImportInconclusiveRetries)
 	}
 	if n := strings.Count(logs.String(), "verification inconclusive (cold-read timeout); retrying"); n != ffprobeImportInconclusiveRetries {
 		t.Fatalf("%d retry line(s) say \"cold-read timeout\", want %d:\n%s", n, ffprobeImportInconclusiveRetries, logs)
