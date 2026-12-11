@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +13,8 @@ import (
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
 
+	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/pkg/arr"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
@@ -84,62 +87,244 @@ func TestDestructiveGateOrder(t *testing.T) {
 	}
 }
 
-// Every wired path refuses under the post-restore hold through the gate, so
-// each one logs the same line naming itself and the check that held it.
-func TestDestructivePathsUnderTheHoldLogTheGate(t *testing.T) {
-	ctx := context.Background()
-
-	cases := []struct {
-		action string
-		run    func(m *Manager, r *Repair) bool // true when the path held back
-	}{
-		{"webhook teardown", func(m *Manager, _ *Repair) bool {
-			action, _, _ := m.HandleArrWebhookCleanup(ArrWebhookEvent{DownloadID: "abc", FileName: "x.mkv"})
-			return action == "held"
-		}},
-		{"stale NZB cleanup", func(_ *Manager, r *Repair) bool {
-			_, err := r.CleanupStaleNZBs(ctx, []string{"e1"}, nil)
-			return err != nil && strings.Contains(err.Error(), "post-restore hold")
-		}},
-		{"overlay reap", func(m *Manager, _ *Repair) bool {
-			res, err := m.ReapOverlay("gone-hash", "f.mkv", true)
-			return err == nil && res.Mode == ReapModeHeld
-		}},
-		{"automatic repair", func(_ *Manager, r *Repair) bool {
-			out, err := r.handleAutoDamage(ctx, RepairSourcePlayback, "e", "f.mkv", 0)
-			return err == nil && !out.acted && out.reason == "post-restore hold"
-		}},
-		{"sweep heal", func(_ *Manager, r *Repair) bool {
-			return !r.autoRepairStillOn(ctx, true)
-		}},
-		{"deferred delete", func(m *Manager, r *Repair) bool {
-			if err := m.storage.SavePendingDelete(&storage.PendingDelete{InfoHash: "old", Name: "E", Since: time.Now()}); err != nil {
-				t.Fatal(err)
-			}
-			r.resumeIdleDeletes()
-			n := 0
-			_ = m.storage.ForEachPendingDelete(func(*storage.PendingDelete) { n++ })
-			return n == 1
-		}},
+// gateMode puts m under one leg of the site table: the post-restore hold on
+// or off, and Auto-repair on or off (check-only). Call it after any helper
+// that moves the config path. It returns m's log.
+func gateMode(t *testing.T, m *Manager, hold, autoRepair bool) *bytes.Buffer {
+	t.Helper()
+	holdOn(t, hold)
+	cfg := config.Get()
+	old := cfg.Repair.AutoRepair
+	cfg.Repair.AutoRepair = autoRepair
+	t.Cleanup(func() { cfg.Repair.AutoRepair = old })
+	if m.PostRestoreHold() != hold || config.Get().Repair.AutoRepair != autoRepair {
+		t.Fatalf("setup: hold %v auto-repair %v, want %v %v", m.PostRestoreHold(), config.Get().Repair.AutoRepair, hold, autoRepair)
 	}
-	for _, tc := range cases {
-		t.Run(tc.action, func(t *testing.T) {
-			m, _ := newTestManagerForReapVerdict(t)
-			holdOn(t, true) // after the helper, which moves the config path
-			m.activeStreams = xsync.NewMap[string, *ActiveStream]()
-			buf := gateLogs(m)
-			r := &Repair{manager: m, logger: zerolog.Nop(), parentCtx: ctx}
-			if !tc.run(m, r) {
-				t.Fatal("the path acted under the hold")
-			}
-			rec := gateLine(t, buf, tc.action)
-			if rec == nil {
-				t.Fatalf("no gate log line for %q; log:\n%s", tc.action, buf)
-			}
-			if rec["refused_by"] != gateRefusedHold {
-				t.Fatalf("refused_by %v, want %q", rec["refused_by"], gateRefusedHold)
-			}
-		})
+	return gateLogs(m)
+}
+
+// gateSiteLine is gateLine narrowed to one file: both sweep heal sites log
+// as "sweep heal", and only the regrab check names the file.
+func gateSiteLine(t *testing.T, buf *bytes.Buffer, action, file string) map[string]any {
+	t.Helper()
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line %q: %v", line, err)
+		}
+		got, _ := rec["file"].(string)
+		if rec["action"] == action && got == file && strings.HasPrefix(rec["message"].(string), "Destructive action held back") {
+			return rec
+		}
+	}
+	return nil
+}
+
+// regrabAttempts counts the attempts g recorded for identity.
+func regrabAttempts(g *regrabGuard, identity string) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if rec := g.records[identity]; rec != nil {
+		return len(rec.attempts)
+	}
+	return 0
+}
+
+// Every site wired to the gate, under three legs. Under the post-restore
+// hold each one holds back and the gate logs the line naming it. With
+// Auto-repair off (check-only), only the sweep heal's own check holds back:
+// a user's press, the mirror of an Arr's delete, the clean-ups and the
+// automatic repair (whose playback callers read Auto-repair before it) all
+// get past the gate. With Auto-repair on and no hold, every site gets past
+// the gate too; webhook teardown, stale NZB cleanup and automatic repair
+// only as far as their fixtures allow (no match, an empty request, no
+// entry), the others act. The sweep heal's regrab check records no attempt
+// under the hold.
+func TestDestructiveGateSites(t *testing.T) {
+	ctx := context.Background()
+	const healName = "Film.2021.1080p.WEB.H264-GRP"
+
+	sites := []struct {
+		name   string
+		action string // the gate line's action
+		file   string // the gate line's file, "" when the site names none
+		// followsCheckOnly: the site holds back when Auto-repair is off.
+		followsCheckOnly bool
+		// run builds the site's fixture, calls mode on its Manager before
+		// acting, runs the path once and reports whether it held back.
+		run func(t *testing.T, mode func(*Manager)) bool
+	}{
+		{name: "webhook teardown", action: "webhook teardown", file: "x.mkv",
+			run: func(t *testing.T, mode func(*Manager)) bool {
+				m, _ := newTestManagerForReapVerdict(t)
+				mode(m)
+				action, _, _ := m.HandleArrWebhookCleanup(ArrWebhookEvent{DownloadID: "abc", FileName: "x.mkv"})
+				return action == "held"
+			}},
+		{name: "stale NZB cleanup", action: "stale NZB cleanup",
+			run: func(t *testing.T, mode func(*Manager)) bool {
+				m, _ := newTestManagerForReapVerdict(t)
+				mode(m)
+				r := &Repair{manager: m, logger: zerolog.Nop(), parentCtx: ctx}
+				// No ids: past the gate it fails on the empty request.
+				_, err := r.CleanupStaleNZBs(ctx, nil, nil)
+				if err == nil {
+					t.Fatal("an empty clean-up request returned no error")
+				}
+				return strings.Contains(err.Error(), "post-restore hold")
+			}},
+		{name: "overlay reap", action: "overlay reap", file: "f.mkv",
+			run: func(t *testing.T, mode func(*Manager)) bool {
+				m, _ := newTestManagerForReap(t)
+				mode(m)
+				res, err := m.ReapOverlay("gone-hash", "f.mkv", true)
+				if err != nil {
+					t.Fatalf("ReapOverlay: %v", err)
+				}
+				return res.Mode == ReapModeHeld
+			}},
+		{name: "Plex reap", action: "Plex reap",
+			run: func(t *testing.T, mode func(*Manager)) bool {
+				config.SetConfigPath(t.TempDir())
+				m, err := New()
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				t.Cleanup(func() { _ = m.Stop() })
+				mode(m)
+				if m.plexReaper == nil || m.plexReaper.hold == nil {
+					t.Fatal("the Plex reaper has no hold hook")
+				}
+				return m.plexReaper.hold()
+			}},
+		{name: "deferred delete", action: "deferred delete", file: "",
+			run: func(t *testing.T, mode func(*Manager)) bool {
+				m, strg := newTestManagerForReapVerdict(t)
+				m.activeStreams = xsync.NewMap[string, *ActiveStream]()
+				mode(m)
+				e := &storage.Entry{InfoHash: "old", Name: "Show.S01E01", Protocol: config.ProtocolTorrent,
+					Files: map[string]*storage.File{"e.mkv": {Name: "e.mkv", InfoHash: "old", Size: 1, AddedOn: time.Now()}}}
+				if err := strg.AddOrUpdate(e); err != nil {
+					t.Fatal(err)
+				}
+				if err := strg.SavePendingDelete(&storage.PendingDelete{InfoHash: "old", Name: e.Name, Since: time.Now()}); err != nil {
+					t.Fatal(err)
+				}
+				deleted := false
+				r := &Repair{manager: m, logger: zerolog.Nop(), parentCtx: ctx,
+					deleteEntryFn: func(string) error { deleted = true; return nil }}
+				r.resumeIdleDeletes()
+				return !deleted
+			}},
+		{name: "superseded delete in Fix", action: "superseded delete",
+			run: func(t *testing.T, mode func(*Manager)) bool {
+				l := newSupersededLib(t, true)
+				mode(l.repair.manager)
+				if _, err := l.repair.FixBroken(ctx, []string{l.super.GetFolder()}); err != nil {
+					t.Fatalf("FixBroken: %v", err)
+				}
+				return l.superPresent(t)
+			}},
+		{name: "superseded delete in Clear replaced", action: "superseded delete",
+			run: func(t *testing.T, mode func(*Manager)) bool {
+				l := newSupersededLib(t, true)
+				mode(l.repair.manager)
+				if _, err := l.repair.ClearSuperseded(ctx); err != nil {
+					t.Fatalf("ClearSuperseded: %v", err)
+				}
+				return l.superPresent(t)
+			}},
+		{name: "superseded delete in Recheck with fix", action: "superseded delete", file: "",
+			run: func(t *testing.T, mode func(*Manager)) bool {
+				l := newSupersededLib(t, true)
+				mode(l.repair.manager)
+				if _, err := l.repair.RecheckEntry(ctx, l.super.GetFolder(), true); err != nil {
+					t.Fatalf("RecheckEntry: %v", err)
+				}
+				return l.superPresent(t)
+			}},
+		{name: "sweep heal", action: "sweep heal", followsCheckOnly: true,
+			run: func(t *testing.T, mode func(*Manager)) bool {
+				m, _ := newTestManagerForReapVerdict(t)
+				mode(m)
+				r := &Repair{manager: m, logger: zerolog.Nop(), parentCtx: ctx}
+				// A scheduled sweep: Auto-repair on when it started, and it
+				// follows the setting.
+				follows := context.WithValue(ctx, autoRepairFollowsConfigKey{}, true)
+				return !r.autoRepairStillOn(follows, true)
+			}},
+		{name: "sweep heal regrab check", action: "sweep heal", file: "film.mkv",
+			run: func(t *testing.T, mode func(*Manager)) bool {
+				fake := &fakeRadarr{byDownload: map[string][]arr.HistoryRecord{"nzb-1": {{ID: 5, DownloadID: "nzb-1", MovieID: 7}}}}
+				srv := httptest.NewServer(fake)
+				t.Cleanup(srv.Close)
+				r := newTestRepairWithRealDebrid(t)
+				r.manager.arr.AddOrUpdate(arr.New("radarr", srv.URL, "token", false, nil, "", ""))
+				mode(r.manager)
+				bf := storage.BrokenFile{FileName: "film.mkv", Reason: "usenet_segment_missing", ArrName: "radarr", MediaID: 7, ArrFileID: 101, InfoHash: "nzb-1"}
+				h := &storage.EntryHealth{EntryName: healName, Status: storage.HealthBroken, FileCount: 2, BrokenCount: 1, BrokenFiles: []storage.BrokenFile{bf}}
+				r.healBrokenEntryGuarded(ctx, &storage.RepairRun{}, &sync.Mutex{}, healName, h, false)
+				fake.mu.Lock()
+				var writes []string
+				for _, c := range fake.calls {
+					if !strings.HasPrefix(c, "GET ") {
+						writes = append(writes, c)
+					}
+				}
+				fake.mu.Unlock()
+				// An attempt counts exactly when the heal goes on to the Arr.
+				// Its callers settle check-only before they call it, so it
+				// acts in that leg too.
+				attempts := regrabAttempts(r.regrabGuard, regrabIdentityKey("radarr", 7, 0, healName))
+				if (attempts == 0) != (len(writes) == 0) {
+					t.Fatalf("%d attempt(s) recorded, Arr writes %v", attempts, writes)
+				}
+				return attempts == 0
+			}},
+		{name: "automatic repair", action: "automatic repair", file: "f.mkv",
+			run: func(t *testing.T, mode func(*Manager)) bool {
+				r := newTestRepairWithRealDebrid(t)
+				mode(r.manager)
+				out, _ := r.handleAutoDamage(ctx, RepairSourcePlayback, "e", "f.mkv", 0)
+				return out.reason == gateRefusedHold || out.reason == gateRefusedCheckOnly
+			}},
+	}
+
+	legs := []struct {
+		name             string
+		hold, autoRepair bool
+	}{
+		{"hold", true, true},
+		{"check-only", false, false},
+		{"control", false, true},
+	}
+	for _, site := range sites {
+		for _, leg := range legs {
+			t.Run(site.name+"/"+leg.name, func(t *testing.T) {
+				var buf *bytes.Buffer
+				held := site.run(t, func(m *Manager) { buf = gateMode(t, m, leg.hold, leg.autoRepair) })
+				if buf == nil {
+					t.Fatal("the site never set its mode")
+				}
+				want := leg.hold || (!leg.autoRepair && site.followsCheckOnly)
+				if held != want {
+					t.Fatalf("held back = %v, want %v; log:\n%s", held, want, buf)
+				}
+				rec := gateSiteLine(t, buf, site.action, site.file)
+				switch {
+				case leg.hold && rec == nil:
+					t.Fatalf("no gate line for %q; log:\n%s", site.action, buf)
+				case leg.hold && rec["refused_by"] != gateRefusedHold:
+					t.Fatalf("refused_by %v, want %q", rec["refused_by"], gateRefusedHold)
+				case !leg.hold && rec != nil:
+					// Check-only is not logged; the guard has room left.
+					t.Fatalf("gate line without the hold: %v", rec)
+				}
+			})
+		}
 	}
 }
 
