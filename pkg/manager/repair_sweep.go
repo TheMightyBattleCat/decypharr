@@ -1620,17 +1620,14 @@ func (r *Repair) healBrokenEntryGuarded(ctx context.Context, run *storage.Repair
 			}
 		}
 	}
+	// The caller settled check-only (autoRepairStillOn); the gate asks the
+	// hold again, then the regrab guard.
 	for _, bf := range h.BrokenFiles {
 		identity := regrabIdentityKey(bf.ArrName, bf.MediaID, bf.EpisodeID, name)
-		if allowed, guardReason, firstTrip := r.regrabGuard.checkAndRecord(identity, name); !allowed {
-			logEvt := r.logger.Debug()
-			if firstTrip {
-				logEvt = r.logger.Warn()
-			}
-			logEvt.Str("entry", name).Str("file", bf.FileName).Str("reason", guardReason).
-				Msg("Repair: stopping automatic re-grab, every candidate so far shares the same missing articles")
-			if firstTrip {
-				r.markRegrabGuardTripped(name, bf.FileName, h, guardReason)
+		if v := r.manager.destructiveGate(destructiveRequest{action: "sweep heal", target: name, file: bf.FileName,
+			regrab: &regrabRequest{guard: r.regrabGuard, identity: identity, entryName: name}}); !v.allowed() {
+			if v.firstTrip {
+				r.markRegrabGuardTripped(name, bf.FileName, h, v.reason)
 			}
 			return
 		}
@@ -1880,15 +1877,16 @@ type autoRepairFollowsConfigKey struct{}
 // given. The post-restore hold turns it off whatever the source, and so does
 // a tripped sweep brake (see sweepBrake).
 func (r *Repair) autoRepairStillOn(ctx context.Context, autoRepair bool) bool {
-	if !autoRepair || r.manager.PostRestoreHold() || sweepBrakeFrom(ctx).holding() {
-		return false
-	}
-	if ctx != nil {
+	if autoRepair && ctx != nil {
 		if follows, _ := ctx.Value(autoRepairFollowsConfigKey{}).(bool); follows {
-			return r.cfg().AutoRepair
+			autoRepair = r.cfg().AutoRepair
 		}
 	}
-	return true
+	if !r.manager.destructiveGate(destructiveRequest{
+		action: "sweep heal", checkOnly: true, autoRepair: autoRepair, quiet: true}).allowed() {
+		return false
+	}
+	return !sweepBrakeFrom(ctx).holding()
 }
 
 func (r *Repair) finalizeBrokenEntry(ctx context.Context, run *storage.RepairRun, statsMu *sync.Mutex, name string, h *storage.EntryHealth, autoRepair bool) {
@@ -2978,9 +2976,8 @@ type autoRepairOutcome struct {
 // handleAutoDamage consults decideAutoRepairAction for source and carries
 // the action out - see HandlePlaybackFailure.
 func (r *Repair) handleAutoDamage(ctx context.Context, source RepairSource, entryName, fileName string, proximity time.Duration) (autoRepairOutcome, error) {
-	if r.manager.PostRestoreHold() {
-		r.logger.Warn().Str("entry", entryName).Msg("Automatic repair paused: the post-restore hold is on")
-		return autoRepairOutcome{reason: "post-restore hold"}, nil
+	if v := r.manager.destructiveGate(destructiveRequest{action: "automatic repair", target: entryName, file: fileName}); !v.allowed() {
+		return autoRepairOutcome{reason: v.refusedBy}, nil
 	}
 	entry, err := r.manager.GetEntryByName(entryName, fileName)
 	if err != nil || entry == nil || entry.InfoHash == "" || r.manager.usenet == nil {
@@ -3540,7 +3537,8 @@ func (r *Repair) RecheckEntry(ctx context.Context, entryName string, fix bool) (
 				}
 				// A Recheck without fix only looks: it may clear the
 				// record but deletes the entry only when it may heal.
-				cleanup := r.cfg().CleanupSuperseded && fix && !r.manager.PostRestoreHold()
+				cleanup := r.cfg().CleanupSuperseded && fix &&
+					r.manager.destructiveGate(destructiveRequest{action: "superseded delete", target: entryName, quiet: true}).allowed()
 				cleared, aerr := r.applySupersession(existing, res, cleanup)
 				if aerr != nil {
 					r.logger.Warn().Err(aerr).Str("entry", entryName).Msg("Recheck: failed to apply supersession")

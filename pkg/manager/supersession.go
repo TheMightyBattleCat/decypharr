@@ -503,7 +503,8 @@ func (r *Repair) filterSupersededHealths(ctx context.Context, healths *xsync.Map
 
 	// During the post-restore hold the Arr's references and the restored
 	// records may not agree yet: clear the record, delete nothing.
-	cleanup := r.cfg().CleanupSuperseded && !r.manager.PostRestoreHold()
+	cleanup := r.cfg().CleanupSuperseded &&
+		r.manager.destructiveGate(destructiveRequest{action: "superseded delete", quiet: true}).allowed()
 	toDelete := make([]string, 0)
 	healths.Range(func(name string, h *storage.EntryHealth) bool {
 		res := classifySupersession(h, refs)
@@ -580,7 +581,8 @@ func (r *Repair) ClearSuperseded(ctx context.Context) (SupersededClearResult, er
 
 	// As in Fix: during the post-restore hold, clear records but delete no
 	// entry.
-	cleanup := r.cfg().CleanupSuperseded && !r.manager.PostRestoreHold()
+	cleanup := r.cfg().CleanupSuperseded &&
+		r.manager.destructiveGate(destructiveRequest{action: "superseded delete", quiet: true}).allowed()
 	_ = r.manager.storage.ForEachEntryHealth(func(h *storage.EntryHealth) error {
 		if h == nil || h.Status != storage.HealthBroken || len(h.BrokenFiles) == 0 {
 			return nil

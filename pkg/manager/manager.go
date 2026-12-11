@@ -354,7 +354,9 @@ func (m *Manager) init() {
 	// Plex stale-version reaper (see plex_reap.go), consulting one Arr per
 	// distinct host so an Arr configured under two names is asked once.
 	m.plexReaper = NewPlexReaper(m.arr.DistinctByHost)
-	m.plexReaper.hold = m.PostRestoreHold
+	m.plexReaper.hold = func() bool {
+		return !m.destructiveGate(destructiveRequest{action: "Plex reap", quiet: true}).allowed()
+	}
 
 	// Scheduled per-Arr wanted search; registers its jobs in StartWorker.
 	m.wantedSearch = NewWantedSearch(m.scheduler, m.arr.Get)

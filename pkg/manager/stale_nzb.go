@@ -282,10 +282,8 @@ func (r *Repair) CleanupStaleNZBs(ctx context.Context, entryIDs []string, orphan
 	}
 	start := time.Now()
 	defer r.clearStaleNZBProgress()
-	if r.manager.PostRestoreHold() {
-		err := errors.New("stale NZB cleanup is paused while the post-restore hold is on; release the hold first")
-		r.logger.Warn().Err(err).Msg("StaleNZB: cleanup refused")
-		return result, err
+	if !r.manager.destructiveGate(destructiveRequest{action: "stale NZB cleanup"}).allowed() {
+		return result, errors.New("stale NZB cleanup is paused while the post-restore hold is on; release the hold first")
 	}
 	if len(entryIDs) == 0 && len(orphanIDs) == 0 {
 		err := errors.New("no entry or orphan ids provided")

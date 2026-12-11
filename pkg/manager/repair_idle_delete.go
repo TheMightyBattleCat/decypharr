@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -65,9 +66,8 @@ func (r *Repair) resumeIdleDeletes() {
 	}
 	var pending []*storage.PendingDelete
 	_ = st.ForEachPendingDelete(func(pd *storage.PendingDelete) { pending = append(pending, pd) })
-	if len(pending) > 0 && r.manager.PostRestoreHold() {
-		r.logger.Info().Int("pending", len(pending)).
-			Msg("Repair: deferred deletes wait until the post-restore hold is released")
+	if len(pending) > 0 && !r.manager.destructiveGate(destructiveRequest{
+		action: "deferred delete", target: strconv.Itoa(len(pending)) + " pending"}).allowed() {
 		return
 	}
 	for _, pd := range pending {
