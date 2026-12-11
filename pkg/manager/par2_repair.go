@@ -2204,7 +2204,9 @@ func (p *Par2Repair) runPass(nzbID string, lane repairLane, fromSweep bool) {
 			// dead, and another indexer's NZB for it must not be imported
 			// again right after the re-grab (Under Reef S11E06 was, 4 s
 			// after its blocklist). Marked before the re-grab goes out.
-			if nntp.IsArticleNotFoundError(err) && p.manager.usenet != nil {
+			// A not-found some provider never answered for (a partial
+			// not-found) proves nothing against the posting.
+			if nntp.IsArticleNotFoundError(err) && !nntp.IsPartialNotFound(err) && p.manager.usenet != nil {
 				if marked, merr := p.manager.usenet.MarkPostingDeadByNZBID(nzbID); merr != nil || !marked {
 					p.logger.Debug().Err(merr).Str("entry", entryName).Msg("par2 repair: posting not marked dead (no persisted identity)")
 				}
@@ -2739,9 +2741,10 @@ func (p *Par2Repair) runRepair(ctx context.Context, nzbID, entryName string, pen
 		return data, nil
 	}
 	// transportFails counts PAR2 article fetches that failed without a 430
-	// (a timeout, a reset): each can drop a whole recovery volume for this
-	// pass, so a recovery shortfall that follows one says nothing about
-	// whether the recovery data exists - see recoveryShortfall.
+	// (a timeout, a reset) or with one some provider gave no answer for:
+	// each can drop a whole recovery volume for this pass, so a recovery
+	// shortfall that follows one says nothing about whether the recovery
+	// data exists - see recoveryShortfall.
 	var transportFails atomic.Int32
 	prov := newPar2Provenance()
 	fetch := countPar2TransportFails(ctx, func(fctx context.Context, messageID string) ([]byte, error) {
@@ -3687,10 +3690,10 @@ func (p *Par2Repair) runRepair(ctx context.Context, nzbID, entryName string, pen
 		// as "confirmed missing across every provider" - a false statement for
 		// the short-read case, and one that made a geometry bug on intact data
 		// indistinguishable from genuine provider damage.
-		confirmedMissing, shortRead, corrupt := sliceSource.DeadCauseCounts()
+		confirmedMissing, shortRead, corrupt, unconfirmed := sliceSource.DeadCauseCounts()
 		kindRound, cut := failedRounds.end(repairErr)
 		if stopErr := par2RoundStopError(len(newlyDamaged), kindRound, cut, k, min(int(available), par2.MaxRepairSlicesFor(idx.SliceSize)),
-			confirmedMissing, corrupt, shortRead, len(checksumBad), repairErr, ctx.Err()); stopErr != nil {
+			confirmedMissing, corrupt, shortRead, len(checksumBad), unconfirmed, repairErr, ctx.Err()); stopErr != nil {
 			return stopErr
 		}
 		p.logger.Info().
@@ -3699,6 +3702,7 @@ func (p *Par2Repair) runRepair(ctx context.Context, nzbID, entryName string, pen
 			Int("confirmed_missing", confirmedMissing).
 			Int("short_read", shortRead).
 			Int("corrupt", corrupt).
+			Int("unconfirmed", unconfirmed).
 			Int("checksum_bad", len(checksumBad)).
 			Str("providers", nntp.DescribeOutcomes(nntp.FailoverOutcomes(repairErr))).
 			Int("round", round+1).
@@ -4066,7 +4070,8 @@ func par2RoundCutShort(repairErr error) bool {
 // wraps context.DeadlineExceeded, which classifyPar2Failure checks before
 // the class, so confirmed-missing damage beyond the budget read as
 // transient. The job's own deadline or cancel still leaves it transient.
-func par2RoundStopError(newlyDamaged, round int, cut bool, k, budget, confirmedMissing, corrupt, shortRead, checksumBad int, repairErr, jobErr error) error {
+// unconfirmed is par2RoundCapError's.
+func par2RoundStopError(newlyDamaged, round int, cut bool, k, budget, confirmedMissing, corrupt, shortRead, checksumBad, unconfirmed int, repairErr, jobErr error) error {
 	stop, why := par2RoundShouldStop(newlyDamaged, round, cut, k, budget)
 	if !stop {
 		return nil
@@ -4074,7 +4079,7 @@ func par2RoundStopError(newlyDamaged, round int, cut bool, k, budget, confirmedM
 	if why == par2RoundStopOverBudget && jobErr == nil && errors.Is(repairErr, context.DeadlineExceeded) {
 		repairErr = par2ArticleDeadline{repairErr}
 	}
-	capErr := par2RoundCapError(confirmedMissing, corrupt, shortRead, checksumBad, repairErr)
+	capErr := par2RoundCapError(confirmedMissing, corrupt, shortRead, checksumBad, unconfirmed, repairErr)
 	switch why {
 	case par2RoundStopCap:
 		return par2Failf(par2Transient, "%v (transient: stopped after %d reads with the damage still inside the recovery budget, %d of %d slices)",
@@ -4102,15 +4107,19 @@ func (e par2ArticleDeadline) As(target any) bool { return errors.As(e.err, targe
 // every-provider-corrupt slice makes it terminal, a short read or bad
 // checksum alone suspect. A repairErr classed transient (the stream stopped
 // on a retryable error, such as a posted file that failed to match this
-// pass) keeps the stop transient. With no cause counted the stop has no
-// class of its own, and repairErr decides.
-func par2RoundCapError(confirmedMissing, corrupt, shortRead, checksumBad int, repairErr error) error {
+// pass) keeps the stop transient. So does any unconfirmed slice: one not
+// found, or corrupt, on the providers that answered while another gave no
+// answer. The damage over budget may then be on articles that provider
+// holds, so the pass backs off and asks again rather than calling the
+// posting unrepairable. With no cause counted the stop has no class of its
+// own, and repairErr decides.
+func par2RoundCapError(confirmedMissing, corrupt, shortRead, checksumBad, unconfirmed int, repairErr error) error {
 	class := par2Suspect
 	if confirmedMissing > 0 || corrupt > 0 {
 		class = par2Terminal
 	}
 	var classed par2Classed
-	if errors.As(repairErr, &classed) && classed.par2Class() == par2Transient {
+	if unconfirmed > 0 || errors.As(repairErr, &classed) && classed.par2Class() == par2Transient {
 		class = par2Transient
 	}
 	type cause struct {
@@ -4123,6 +4132,7 @@ func par2RoundCapError(confirmedMissing, corrupt, shortRead, checksumBad int, re
 		{corrupt, "corrupt on every provider"},
 		{shortRead, "decoded shorter than their recorded size"},
 		{checksumBad, "failed their PAR2 checksum"},
+		{unconfirmed, "not found while a provider gave no answer"},
 	} {
 		if c.n > 0 {
 			causes = append(causes, c)
@@ -5540,6 +5550,8 @@ func confirmStatMisses(
 			switch {
 			case err == nil:
 				verdicts[i] = verdictAlive
+			case nntp.IsPartialNotFound(err):
+				// Some provider gave no answer: it may hold the body.
 			case nntp.IsArticleNotFoundError(err) || nntp.IsCorruptArticleError(err):
 				f.badArticles.Store(pos.index, struct{}{})
 				verdicts[i] = verdictDead
@@ -5907,11 +5919,13 @@ func fetchVolumeBatch(
 // timeout returns: testing it instead of jobCtx skipped every timeout as if
 // the job had been cancelled, and one slow recovery article made the
 // shortfall terminal. Siblings cancelled after a real failure are counted
-// too; that is harmless, as the count only needs to be non-zero.
+// too; that is harmless, as the count only needs to be non-zero. A 430 some
+// provider gave no answer for (a partial not-found) counts as well: the
+// article may be on the provider that was not asked.
 func countPar2TransportFails(jobCtx context.Context, fetch articleFetchFunc, fails *atomic.Int32) articleFetchFunc {
 	return func(fctx context.Context, messageID string) ([]byte, error) {
 		data, err := fetch(fctx, messageID)
-		if err != nil && !nntp.IsArticleNotFoundError(err) && jobCtx.Err() == nil {
+		if err != nil && (!nntp.IsArticleNotFoundError(err) || nntp.IsPartialNotFound(err)) && jobCtx.Err() == nil {
 			fails.Add(1)
 		}
 		return data, err

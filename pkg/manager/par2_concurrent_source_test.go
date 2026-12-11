@@ -193,7 +193,7 @@ func TestConcurrentSliceSourceSplitsDeadCauses(t *testing.T) {
 		_, _ = src.ReadSlice(idx)
 	}
 
-	confirmedMissing, shortRead, corrupt := src.DeadCauseCounts()
+	confirmedMissing, shortRead, corrupt, _ := src.DeadCauseCounts()
 	wantCorrupt, wantTotal := 1, 3
 	if corrupt != wantCorrupt {
 		t.Errorf("corrupt = %d, want %d (only the every-provider CRC failure)", corrupt, wantCorrupt)

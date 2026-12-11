@@ -37,3 +37,13 @@ func NewWithNZBStorageForTest(store *overlay.Store) (*Usenet, error) {
 func (u *Usenet) AddNZBForTest(nzb *storage.NZB) error {
 	return u.nzbStorage.AddNZB(nzb)
 }
+
+// PostingDeadForTest reports whether nzoID's posting is in the dead-posting
+// cache (see MarkPostingDeadByNZBID). NOT for production use.
+func (u *Usenet) PostingDeadForTest(nzoID string) bool {
+	nzb, err := u.nzbStorage.GetNZBHeader(nzoID)
+	if err != nil || nzb == nil {
+		return false
+	}
+	return u.deadPostings.Check(nzb.ContentHash)
+}

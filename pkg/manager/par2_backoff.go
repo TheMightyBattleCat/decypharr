@@ -247,7 +247,9 @@ func classifyPar2Failure(err error) par2FailureClass {
 		}
 		return par2FailureClass{terminal: true, reason: "checksum verification failed (CRC canary) - retained recovery/intact data can't be trusted"}
 	}
-	if nntp.IsArticleNotFoundError(err) {
+	// A partial not-found (a provider gave no answer) is not confirmed: the
+	// class, or the text, decides below.
+	if nntp.IsArticleNotFoundError(err) && !nntp.IsPartialNotFound(err) {
 		return par2FailureClass{terminal: true, reason: "source article(s) confirmed missing across every provider"}
 	}
 	msg := err.Error()

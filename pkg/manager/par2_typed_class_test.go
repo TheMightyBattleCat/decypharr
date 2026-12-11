@@ -94,7 +94,7 @@ func TestPar2ClassRoundCapCauses(t *testing.T) {
 			false, false},
 	}
 	for _, tc := range cases {
-		c := classifyPar2Failure(par2RoundCapError(tc.missing, tc.corrupt, tc.short, tc.checksum, tc.repairErr))
+		c := classifyPar2Failure(par2RoundCapError(tc.missing, tc.corrupt, tc.short, tc.checksum, 0, tc.repairErr))
 		if c.terminal != tc.wantTerminal || c.suspect != tc.wantSuspect {
 			t.Errorf("%s: got terminal=%v suspect=%v, want terminal=%v suspect=%v",
 				tc.name, c.terminal, c.suspect, tc.wantTerminal, tc.wantSuspect)
