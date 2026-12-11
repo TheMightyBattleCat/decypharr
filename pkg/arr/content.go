@@ -344,14 +344,15 @@ func (a *Arr) NextEpisode(ctx context.Context, seriesId, seasonNumber, episodeNu
 		}
 		if info.HasFile {
 			var files []seriesFile
-			if _, err := a.RequestCtx(ctx, http.MethodGet, fmt.Sprintf("api/v3/episodefile?seriesId=%d", seriesId), nil, &files); err == nil {
-				for _, f := range files {
-					if f.Id == e.EpisodeFileID {
-						info.FileId = f.Id
-						info.Path = f.Path
-						info.Size = f.Size
-						break
-					}
+			if err := a.requestCtxOK(ctx, http.MethodGet, fmt.Sprintf("api/v3/episodefile?seriesId=%d", seriesId), nil, &files); err != nil {
+				return NextEpisodeInfo{}, false, err
+			}
+			for _, f := range files {
+				if f.Id == e.EpisodeFileID {
+					info.FileId = f.Id
+					info.Path = f.Path
+					info.Size = f.Size
+					break
 				}
 			}
 		}

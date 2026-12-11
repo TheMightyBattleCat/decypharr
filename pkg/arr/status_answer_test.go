@@ -102,6 +102,43 @@ func TestNextEpisodeReportsARefusedList(t *testing.T) {
 	}
 }
 
+// A refused episode-file list is an error, not an episode that has a file
+// with no path.
+func TestNextEpisodeReportsARefusedFileList(t *testing.T) {
+	episodes := map[string]string{
+		"GET /api/v3/episode": `[{"id":7,"seasonNumber":1,"episodeNumber":2,"episodeFileId":5}]`,
+	}
+	for _, status := range []int{http.StatusNotFound, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			_, srv := newRefusingArr(t, status, episodes)
+			a := New("sonarr", srv.URL, "k", false, nil, "", "manual")
+			next, found, err := a.NextEpisode(context.Background(), 3, 1, 1)
+			if err == nil {
+				t.Fatalf("NextEpisode = %+v, found %v, no error; want the file list's failure", next, found)
+			}
+			if found || next.HasFile || next.Path != "" {
+				t.Fatalf("NextEpisode = %+v, found %v; want nothing reported on a failure", next, found)
+			}
+		})
+	}
+}
+
+// An answered episode-file list fills in the file's path and size.
+func TestNextEpisodeFillsInTheFile(t *testing.T) {
+	_, srv := newRefusingArr(t, http.StatusNotFound, map[string]string{
+		"GET /api/v3/episode":     `[{"id":7,"seasonNumber":1,"episodeNumber":2,"episodeFileId":5}]`,
+		"GET /api/v3/episodefile": `[{"id":4,"path":"/lib/e01.mkv","size":1},{"id":5,"path":"/lib/e02.mkv","size":42}]`,
+	})
+	a := New("sonarr", srv.URL, "k", false, nil, "", "manual")
+	next, found, err := a.NextEpisode(context.Background(), 3, 1, 1)
+	if err != nil || !found {
+		t.Fatalf("NextEpisode = found %v, err %v; want the episode", found, err)
+	}
+	if !next.HasFile || next.FileId != 5 || next.Path != "/lib/e02.mkv" || next.Size != 42 {
+		t.Fatalf("NextEpisode = %+v; want file 5's path and size", next)
+	}
+}
+
 // A refused bulk delete falls back to one DELETE per file id.
 func TestDeleteFilesFallsBackPerIDOnARefusedBulkDelete(t *testing.T) {
 	for _, tc := range []struct{ kind, bulk, single string }{
