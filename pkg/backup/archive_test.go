@@ -234,6 +234,8 @@ func TestRestoreFromArchiveCapsSizeAndCount(t *testing.T) {
 }
 
 func TestRestoreFromArchiveRefusedDBLeavesConfigUntouched(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
 	cases := map[string][]tarEntry{
 		"newer format":   {infoEntry(t, storage.DBFormat+1), reg("config.json", "new"), reg("db/entries", "x")},
 		"no format info": {reg("config.json", "new"), reg("db/entries", "x")},
