@@ -205,11 +205,8 @@ func (p *RARParser) Process(ctx context.Context, group *FileGroup, password stri
 	}
 	// Before the reorder below: volumes carry group.Files indices only until
 	// group.Files is replaced in true volume order.
-	if dropped := droppedVolumes(group, volumes); len(dropped) > 0 {
-		p.logger.Warn().
-			Str("group", group.BaseName).
-			Strs("files", dropped).
-			Msg("Archive files left out: their article lists have holes, duplicate numbers or blank message IDs")
+	if err := checkNoDroppedVolumes(group, volumes); err != nil {
+		return nil, err
 	}
 
 	filename := group.BaseName

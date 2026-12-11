@@ -85,6 +85,9 @@ func (p *ZIPParser) Process(ctx context.Context, group *FileGroup, password stri
 	if len(volumes) == 0 {
 		return nil, fmt.Errorf("no volumes built from group")
 	}
+	if err := checkNoDroppedVolumes(group, volumes); err != nil {
+		return nil, err
+	}
 
 	baseSegments, volumeInfos, _ := buildBaseSegments(group)
 	if len(baseSegments) == 0 {
