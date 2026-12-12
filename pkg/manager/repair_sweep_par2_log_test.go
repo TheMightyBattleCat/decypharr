@@ -81,3 +81,34 @@ func TestSweepHealLogsColdPar2Pass(t *testing.T) {
 		t.Errorf("the warm pass did not decline: this did not exercise the cold path")
 	}
 }
+
+// The warm check got through, but a pass that fetched from the news server
+// was already running: the heal waits for it, and the line must not say the
+// resolution was cache-only.
+func TestSweepHealLabelsAJoinedFetchingPassCold(t *testing.T) {
+	servers, fx := newP2eEnv(t, 1)
+	h, _ := warmHarness(t, servers[0], fx, "p2e-log-joined", nil)
+
+	// A running pass, as the other session's cold pass would leave it.
+	h.p.runningMu.Lock()
+	h.p.running[h.nzbID] = &runningJob{done: make(chan struct{})}
+	h.p.runningMu.Unlock()
+	st := h.p.progress.Start(h.nzbID, "Entry")
+	st.AddUsenetBytes(1 << 20)
+	st.AddPostedFetchBytes(1 << 20)
+	st.SetPhase(Par2PhaseCompleted)
+
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		for _, s := range h.dead {
+			if err := h.u.OverlayWritePatch(h.nzbID, s.file.name, s.idx, s.file.payloads[s.idx]); err != nil {
+				t.Errorf("OverlayWritePatch: %v", err)
+			}
+		}
+		h.p.runningMu.Lock()
+		delete(h.p.running, h.nzbID)
+		h.p.runningMu.Unlock()
+	}()
+
+	healAndCheckPassLogged(t, h, coldResolvedMsg)
+}

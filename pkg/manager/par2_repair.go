@@ -342,6 +342,9 @@ type Par2Repair struct {
 	// nzbID is ever active regardless of lane.
 	runningMu sync.Mutex
 	running   map[string]*runningJob
+	// joinedSweep holds the releases whose last sweep wait joined a pass
+	// already running (see runNowAndWait), for the sweep's log label.
+	joinedSweep sync.Map
 
 	// pendingDamage overrides pendingDeadSegments' overlay lookup. Nil in
 	// production; tests that build a Par2Repair without a Usenet client set
@@ -2738,6 +2741,7 @@ func (p *Par2Repair) runRepair(ctx context.Context, nzbID, entryName string, pen
 			n := int64(len(data))
 			atomic.AddInt64(readBytes, n)
 			progress.AddUsenetBytes(n)
+			progress.AddPostedFetchBytes(n)
 		}
 		return data, nil
 	}
@@ -3215,6 +3219,7 @@ func (p *Par2Repair) runRepair(ctx context.Context, nzbID, entryName string, pen
 			n := int64(len(data))
 			atomic.AddInt64(readBytes, n)
 			progress.AddUsenetBytes(n)
+			progress.AddPostedFetchBytes(n)
 		}
 		return data, host, err
 	})

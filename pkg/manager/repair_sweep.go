@@ -1747,6 +1747,18 @@ func (r *Repair) healBrokenEntry(ctx context.Context, run *storage.RepairRun, st
 			}
 		}
 		warm = r.warmSweepRepair(ctx, damaged)
+		// A heal that joined a pass already running did not run its own
+		// cache-only pass: if that pass fetched the release's articles
+		// from the news server, say so (a pass of its own is warm).
+		cold = make(map[string]struct{})
+		for hash := range warm {
+			if _, joined := r.manager.par2Repair.joinedSweep.LoadAndDelete(hash); !joined {
+				continue
+			}
+			if snap, ok := r.manager.par2Repair.Progress(hash); ok && snap.PostedFetchBytes > 0 {
+				cold[hash] = struct{}{}
+			}
+		}
 
 		// Opt-in: a normal PAR2 pass for what the warm pass could not fix.
 		// Whatever it doesn't complete is re-grabbed below, in this sweep.
@@ -1756,7 +1768,9 @@ func (r *Repair) healBrokenEntry(ctx context.Context, run *storage.RepairRun, st
 				rest = append(rest, bf)
 			}
 		}
-		cold = r.coldSweepRepair(ctx, rest)
+		for hash := range r.coldSweepRepair(ctx, rest) {
+			cold[hash] = struct{}{}
+		}
 	}
 	if len(warm)+len(cold) > 0 {
 		var pendingAfter func(string) (map[string][]overlay.DeadSegment, error)

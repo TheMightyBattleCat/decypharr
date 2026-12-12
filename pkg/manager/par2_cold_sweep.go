@@ -211,12 +211,14 @@ func (p *Par2Repair) runNowAndWait(ctx context.Context, nzbID string) bool {
 	}
 	prior, _ := p.Progress(nzbID)
 	priorStart := prior.StartedAt
+	p.joinedSweep.Delete(nzbID)
 	if _, err := p.runNow(nzbID, true); err != nil {
 		if !p.IsRunning(nzbID) && !p.IsQueued(nzbID) {
 			return false
 		}
 		// A pass is already running or queued. Returning false would let
 		// the caller re-grab under it, so wait for it to end.
+		p.joinedSweep.Store(nzbID, struct{}{})
 		return p.waitForInFlightPass(ctx, nzbID)
 	}
 
