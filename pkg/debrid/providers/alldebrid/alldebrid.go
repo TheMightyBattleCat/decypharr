@@ -194,6 +194,10 @@ func (ad *AllDebrid) addTorrentFile(torrent *types.Torrent) (*types.Torrent, err
 		return nil, fmt.Errorf("alldebrid API error: Status: %d", resp.StatusCode)
 	}
 
+	if data.Status != "success" || data.Error != nil {
+		return nil, envelopeError(data.Status, data.Error)
+	}
+
 	files := data.Data.Files
 	if len(files) == 0 {
 		return nil, fmt.Errorf("error adding torrent file: no files returned")
@@ -217,6 +221,10 @@ func (ad *AllDebrid) addMagnetLink(torrent *types.Torrent) (*types.Torrent, erro
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("alldebrid API error: Status: %d", resp.StatusCode)
+	}
+
+	if data.Status != "success" || data.Error != nil {
+		return nil, envelopeError(data.Status, data.Error)
 	}
 
 	magnets := data.Data.Magnets

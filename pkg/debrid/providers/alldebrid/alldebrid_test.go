@@ -15,6 +15,7 @@ import (
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/request"
+	"github.com/sirrobot01/decypharr/internal/utils"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
 )
 
@@ -341,5 +342,59 @@ func TestGetTorrentsReadsSuccessAnswer(t *testing.T) {
 	}
 	if len(torrents) != 1 || torrents[0].Id != "2" || torrents[0].InfoHash != "ABC" {
 		t.Fatalf("GetTorrents() = %#v, want magnet 2", torrents)
+	}
+}
+
+func TestSubmitMagnetTypesErrorEnvelope(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+
+	body := `{"status":"error","error":{"code":"MAGNET_INVALID_URI","message":"bad uri"}}`
+	paths := map[string]*utils.Magnet{
+		"magnet": {Link: "magnet:?xt=urn:btih:abc"},
+		"file":   {File: []byte("torrent bytes")},
+	}
+	for name, magnet := range paths {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, body)
+			}))
+			t.Cleanup(server.Close)
+
+			_, err := testAllDebrid(server.URL).SubmitMagnet(&debridTypes.Torrent{Magnet: magnet})
+			if err == nil || !strings.Contains(err.Error(), "MAGNET_INVALID_URI") || !strings.Contains(err.Error(), "bad uri") {
+				t.Fatalf("SubmitMagnet() error = %v, want AllDebrid's own code and message", err)
+			}
+			if !errors.Is(err, customerror.ProviderTransientError) {
+				t.Errorf("SubmitMagnet() error = %v, want a transient class", err)
+			}
+		})
+	}
+}
+
+func TestSubmitMagnetReadsSuccessAnswer(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+
+	bodies := map[string]string{
+		"magnet": `{"status":"success","data":{"magnets":[{"id":7}]}}`,
+		"file":   `{"status":"success","data":{"files":[{"id":7}]}}`,
+	}
+	paths := map[string]*utils.Magnet{
+		"magnet": {Link: "magnet:?xt=urn:btih:abc"},
+		"file":   {File: []byte("torrent bytes")},
+	}
+	for name, magnet := range paths {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, bodies[name])
+			}))
+			t.Cleanup(server.Close)
+
+			got, err := testAllDebrid(server.URL).SubmitMagnet(&debridTypes.Torrent{Magnet: magnet})
+			if err != nil || got.Id != "7" {
+				t.Fatalf("SubmitMagnet() = %v, %v, want id 7", got, err)
+			}
+		})
 	}
 }
