@@ -118,6 +118,16 @@ func (r *Repair) reconcileStickyFailed(ctx context.Context, c *candidate, entry 
 	if r.manager.usenet.OverlayVerdict(nzbID, name) != overlay.VerdictFailed {
 		return res, false
 	}
+	// Once the sweep brake holds, the sample's BODY reads are the traffic
+	// the brake stops, and no heal could follow them. The file is left as
+	// it is (still failed) and reported not checked, as probeFile does.
+	if sweepBrakeFrom(ctx).holding() {
+		res.healthy = false
+		res.reason = reasonSweepBrakeHolding
+		r.logger.Debug().Str("entry", entry.Name).Str("file", name).
+			Msg("Repair: sweep brake holding; sticky-failed file not sampled")
+		return res, true
+	}
 	// Failed with every dead segment patched: PAR2 already repaired it, so
 	// there is nothing to sample and nothing to re-grab.
 	if cleared, err := r.manager.usenet.OverlayUnfailRepaired(nzbID); err == nil && slices.Contains(cleared, name) {
