@@ -32,7 +32,8 @@ var (
 	// so nothing is known about the link (503).
 	ErrDatabaseUnreadable = errors.New("backup: database not readable, try again")
 	// ErrRecordUndecodable is an item record the database read but could not
-	// decode. Only that record's links are skipped; the run carries on.
+	// decode, or whose stored bytes failed their checksum. Only that record's
+	// links are skipped; the run carries on.
 	ErrRecordUndecodable = errors.New("backup: item record cannot be decoded")
 	// ErrLinkCheckBusy is returned when a link check is already running. It
 	// matches ErrBusy (409).

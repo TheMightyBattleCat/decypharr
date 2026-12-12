@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sirrobot01/decypharr/internal/config"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -134,4 +135,61 @@ func TestCleanupKeepsALinkWhoseItemRecordCannotBeDecoded(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(e.tv, "Show", "S01E03.mkv")); !os.IsNotExist(err) {
 		t.Errorf("the entry_gone link was kept: %v", err)
 	}
+}
+
+// Links skipped because their item record cannot be read count as present:
+// a check that skips them does not say the live links fell, and a real fall
+// after it still does.
+func TestLinksDroppedAlertCountsSkippedLinksAsPresent(t *testing.T) {
+	e, te := cleanupService(t)
+	te.cfg.PreAction.Enabled = false
+	te.cfg.LinkCheck.DroppedPercent = 10
+	e.lk.files["EntryX"] = map[string]bool{"x.mkv": true}
+	var xs []string
+	for i := range 3 {
+		p := filepath.Join(e.tv, "Other", fmt.Sprintf("S01E0%d.mkv", i+1))
+		mustLink(t, e.mount+"/__all__/EntryX/x.mkv", p)
+		xs = append(xs, p)
+	}
+	ctx := context.Background()
+	dropped := func() int {
+		n := 0
+		for _, ev := range te.events() {
+			if ev == config.EventLinksDropped {
+				n++
+			}
+		}
+		return n
+	}
+	check := func(label string, wantLive, wantSkipped, wantDropped int) {
+		t.Helper()
+		te.tick()
+		st, err := te.svc.LinksCheck(ctx)
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		live := -1
+		if n := len(st.Trend); n > 0 {
+			live = st.Trend[n-1].Live
+		}
+		if live != wantLive || st.Undecodable != wantSkipped {
+			t.Errorf("%s: live %d, skipped %d; want %d, %d", label, live, st.Undecodable, wantLive, wantSkipped)
+		}
+		if got := dropped(); got != wantDropped {
+			t.Errorf("%s: links-dropped alerts = %d, want %d", label, got, wantDropped)
+		}
+	}
+
+	check("all readable", 4, 0, 0)
+	te.svc.deps.Lookup = undecodableLookup{fakeLookup: e.lk, broken: map[string]bool{"EntryX": true}}
+	check("EntryX unreadable", 1, 3, 0)
+	check("EntryX still unreadable", 1, 3, 0)
+	te.svc.deps.Lookup = e.lk
+	check("EntryX readable again", 4, 0, 0)
+	for _, p := range xs[:2] {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("two links removed", 2, 0, 1)
 }

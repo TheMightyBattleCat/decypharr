@@ -105,7 +105,10 @@ type BackupService struct {
 	checkDone    chan struct{}
 	lastManifest *Manifest
 	lastLinks    LinksStatusResponse
-	lastLive     int
+	// lastLive is the last check's live links plus the links it skipped
+	// because their item record could not be read: the "links fell" alert
+	// compares against it.
+	lastLive int
 	// checkedAt is when LinksCheck last finished. A snapshot also records a
 	// manifest, but does not move it: a cleanup takes one before it applies.
 	checkedAt time.Time
@@ -634,7 +637,7 @@ func (s *BackupService) recordCheck(m *Manifest) LinksStatusResponse {
 	prevLive, hadPrev := s.lastLive, s.lastManifest != nil
 	prevMissing := s.lastLinks.Missing
 	s.lastManifest = m
-	s.lastLive = res.Live
+	s.lastLive = res.Live + res.Undecodable
 	s.trend = append(s.trend, res.Trend())
 	if len(s.trend) > 500 {
 		s.trend = s.trend[len(s.trend)-500:]
@@ -644,9 +647,12 @@ func (s *BackupService) recordCheck(m *Manifest) LinksStatusResponse {
 	s.linkMu.Unlock()
 
 	pct := s.cfg().LinkCheck.DroppedPercent
-	if hadPrev && pct > 0 && prevLive > 0 && res.Live < prevLive && (prevLive-res.Live)*100 > prevLive*pct {
+	// A link skipped because its item record could not be read counts as
+	// present: what it points at is unknown, not gone.
+	live := res.Live + res.Undecodable
+	if hadPrev && pct > 0 && prevLive > 0 && live < prevLive && (prevLive-live)*100 > prevLive*pct {
 		s.notify(config.EventLinksDropped, "warning",
-			fmt.Sprintf("Live library links fell from %d to %d since the last check", prevLive, res.Live), nil)
+			fmt.Sprintf("Live library links fell from %d to %d since the last check", prevLive, live), nil)
 	}
 	if res.Missing > 0 && res.Missing != prevMissing {
 		s.notify(config.EventBackupLinksMissing, "warning",
@@ -973,7 +979,7 @@ func (s *BackupService) dropRemovedLinks(paths []string) {
 	}
 	res := Summarise(&m, at)
 	s.lastManifest = &m
-	s.lastLive = res.Live
+	s.lastLive = res.Live + res.Undecodable
 	s.lastLinks.Roots = res.Roots
 	if n := len(s.trend); n > 0 {
 		s.trend[n-1].Live, s.trend[n-1].Dead = res.Live, res.Dead

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/pkg/arr"
 	"google.golang.org/protobuf/proto"
 )
@@ -318,10 +319,12 @@ func classifyTarget(target, mountRoot string, lk EntryLookup) (state LinkState, 
 	return LinkLive, entry, file, entryID, nil
 }
 
-// lookupError tells a record that could not be decoded from a database that
-// could not be read.
+// lookupError tells a record that could not be decoded, or whose stored
+// bytes fail their checksum, from a database that could not be read. Both
+// record faults belong to that one record: a closed store or a failed disk
+// read is neither.
 func lookupError(entry string, err error) error {
-	if errors.Is(err, proto.Error) {
+	if errors.Is(err, proto.Error) || errors.Is(err, appendstore.ErrCorruptedData) {
 		return fmt.Errorf("%w: %s: %w", ErrRecordUndecodable, entry, err)
 	}
 	return fmt.Errorf("%w: %w", ErrDatabaseUnreadable, err)
