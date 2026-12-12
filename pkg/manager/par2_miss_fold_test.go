@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/rs/zerolog"
@@ -27,6 +28,11 @@ func TestClassifyPar2Miss(t *testing.T) {
 	}
 	timeout := &nntp.Error{Type: nntp.ErrorTypeTimeout, Message: "timeout"}
 	gone := &nntp.Error{Type: nntp.ErrorTypeArticleNotFound, Message: "430"}
+	// A 430 that failover settled on while a provider gave no answer, wrapped
+	// the way MatchFiles records a skip. The unasked provider may hold it.
+	partial := fmt.Errorf("computing MD5-16k for posted file %q: %w", "a1b2c3",
+		&nntp.PartialNotFoundError{Err: gone, Unasked: []string{"block.example:563"}})
+	goneWrapped := fmt.Errorf("computing MD5-16k for posted file %q: %w", "a1b2c3", gone)
 
 	cases := []struct {
 		name     string
@@ -38,6 +44,9 @@ func TestClassifyPar2Miss(t *testing.T) {
 		{"estimated size, skipped for a timeout", []storage.PostedFileRef{near}, map[string]error{"a1b2c3": timeout}, false},
 		{"estimated size, not skipped (another volume)", []storage.PostedFileRef{near}, nil, true},
 		{"estimated size, head confirmed gone", []storage.PostedFileRef{near}, map[string]error{"a1b2c3": gone}, true},
+		{"estimated size, head gone on every provider (wrapped)", []storage.PostedFileRef{near}, map[string]error{"a1b2c3": goneWrapped}, true},
+		{"estimated size, head not found while a provider gave no answer", []storage.PostedFileRef{near}, map[string]error{"a1b2c3": partial}, false},
+		{"exact length, skipped on a partial not-found", []storage.PostedFileRef{{Name: "x", Size: 256}}, map[string]error{"x": partial}, false},
 		{"exact length, unmatched", []storage.PostedFileRef{{Name: "x", Size: 256}}, nil, false},
 	}
 	for _, c := range cases {
@@ -74,6 +83,28 @@ func TestFoldUncoveredFiles(t *testing.T) {
 		_, err := foldUncoveredFiles(zerolog.Nop(), "e", idx, [][16]byte{fileID}, map[int64]struct{}{}, 1, structural)
 		if err == nil || !classifyPar2Failure(err).terminal {
 			t.Fatalf("err = %v, want a terminal failure", err)
+		}
+	})
+	t.Run("skip on a partial not-found over budget is not terminal", func(t *testing.T) {
+		gone := &nntp.Error{Type: nntp.ErrorTypeArticleNotFound, Message: "430"}
+		classify := func(skipErr error) func([16]byte) (string, bool) {
+			source := []storage.PostedFileRef{{Name: "release.nfo", Size: 128}}
+			return func(fid [16]byte) (string, bool) {
+				return classifyPar2Miss(idx, fid, source, map[string]error{"release.nfo": skipErr})
+			}
+		}
+		partial := &nntp.PartialNotFoundError{Err: gone, Unasked: []string{"block.example:563"}}
+		_, err := foldUncoveredFiles(zerolog.Nop(), "e", idx, [][16]byte{fileID}, map[int64]struct{}{}, 1, classify(partial))
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if class := classifyPar2Failure(err); class.terminal {
+			t.Fatalf("a partial not-found skip went terminal: %q", class.reason)
+		}
+		// Control: the same skip on a 430 every provider gave stays terminal.
+		_, err = foldUncoveredFiles(zerolog.Nop(), "e", idx, [][16]byte{fileID}, map[int64]struct{}{}, 1, classify(gone))
+		if err == nil || !classifyPar2Failure(err).terminal {
+			t.Fatalf("err = %v, want a terminal failure for a complete 430", err)
 		}
 	})
 	t.Run("transient miss over budget is not terminal", func(t *testing.T) {
