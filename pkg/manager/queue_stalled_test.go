@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -218,5 +219,61 @@ func TestStatusPassRecordsProgressTime(t *testing.T) {
 	}
 	if got := pass(30); time.Since(got) > time.Minute {
 		t.Errorf("progress 0%% -> 30%% left the progress time at %v", got)
+	}
+}
+
+// A stalled NZB row's staged .queued file goes with the row; a torrent row
+// has no staged file and a file outside usenet/nzbs is never touched.
+func TestQueueDeleteStalledRemovesStagedNZB(t *testing.T) {
+	q := newStalledQueue(t, "1h")
+	stagedDir := filepath.Join(config.GetMainPath(), "usenet", "nzbs")
+	if err := os.MkdirAll(stagedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path string) string {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("<nzb/>"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	old := time.Now().Add(-3 * time.Hour)
+	stalledNZB := write(filepath.Join(stagedDir, "stalled.queued"))
+	freshNZB := write(filepath.Join(stagedDir, "fresh.queued"))
+	foreign := write(filepath.Join(t.TempDir(), "foreign.queued"))
+	rows := []*storage.Entry{
+		{InfoHash: "h-stalled", Name: "stalled", Protocol: config.ProtocolNZB, Magnet: stalledNZB,
+			State: storage.EntryStateError, Status: debridTypes.TorrentStatusError, AddedOn: old},
+		{InfoHash: "h-fresh", Name: "fresh", Protocol: config.ProtocolNZB, Magnet: freshNZB,
+			State: storage.EntryStateError, Status: debridTypes.TorrentStatusError, AddedOn: time.Now()},
+		{InfoHash: "h-foreign", Name: "foreign", Protocol: config.ProtocolNZB, Magnet: foreign,
+			State: storage.EntryStateError, Status: debridTypes.TorrentStatusError, AddedOn: old},
+		{InfoHash: "h-torrent", Name: "torrent", Magnet: "magnet:?xt=urn:btih:abc",
+			Status: debridTypes.TorrentStatusError, AddedOn: old},
+	}
+	for _, e := range rows {
+		e.Category = "sonarr"
+		if err := q.Add(e); err != nil {
+			t.Fatalf("add %s: %v", e.Name, err)
+		}
+	}
+	if err := q.DeleteStalled(true, func(string) bool { return false }, nil); err != nil {
+		t.Fatalf("delete stalled: %v", err)
+	}
+	exists := func(p string) bool { _, err := os.Stat(p); return err == nil }
+	if exists(stalledNZB) {
+		t.Errorf("staged NZB of a deleted stalled row is still there")
+	}
+	if !exists(freshNZB) {
+		t.Errorf("staged NZB of a row that is not stalled was removed")
+	}
+	if !exists(foreign) {
+		t.Errorf("a file outside usenet/nzbs was removed")
+	}
+	if _, err := q.GetTorrent("h-stalled"); err == nil {
+		t.Errorf("stalled row was not deleted")
+	}
+	if _, err := q.GetTorrent("h-torrent"); err == nil {
+		t.Errorf("stalled torrent row was not deleted")
 	}
 }

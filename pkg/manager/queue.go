@@ -478,6 +478,7 @@ func (q *Queue) DeleteStalled(restored bool, pending func(infoHash string) bool,
 		}
 		return false
 	}, func(t *storage.Entry) error {
+		q.removeStagedNZB(t)
 		if t.Status == debridTypes.TorrentStatusDownloading && removeFromProvider != nil {
 			q.logger.Info().Str("entry", t.Name).Dur("remove_stalled_after", q.removeStalledAfter).
 				Msg("Removing a download that made no progress")
