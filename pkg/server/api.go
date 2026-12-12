@@ -284,11 +284,15 @@ func (s *Server) handleDeleteTorrents(w http.ResponseWriter, r *http.Request) {
 	hashes := strings.Split(hashesStr, ",")
 	var cleanup func(torrent *storage.Entry) error
 	if removeFromDebrid {
+		remove := s.removeEntry
+		if remove == nil {
+			remove = func(h string) error { return s.manager.DeleteEntry(h, true) }
+		}
 		cleanup = func(t *storage.Entry) error {
 			exists, _ := s.manager.EntryExists(t.InfoHash)
 			if exists {
 				// Remove the entry from manager fully, which will handle removing from debrid and deleting the entry
-				return s.manager.DeleteEntry(t.InfoHash, true)
+				return remove(t.InfoHash)
 			}
 			go s.manager.RemoveTorrentPlacements(t)
 			return nil
@@ -297,13 +301,42 @@ func (s *Server) handleDeleteTorrents(w http.ResponseWriter, r *http.Request) {
 	if s.preActionRefused(w, r, backup.ActionDeleteEntries) {
 		return
 	}
-	if err := s.manager.Queue().DeleteWhere("", config.ProtocolAll, "", hashes, cleanup); err != nil {
+	res, err := s.manager.Queue().DeleteWhereResult("", config.ProtocolAll, "", hashes, cleanup)
+	if err != nil {
 		s.logger.Error().Err(err).Msg("Failed to delete torrents")
 		http.Error(w, "Failed to delete torrents", http.StatusInternalServerError)
 		return
 	}
+	// A row whose record stayed, or whose debrid removal failed, is failed:
+	// the other rows were still deleted, so the answer lists both.
+	resp := DeleteTorrentsResult{Deleted: res.Deleted, Failed: slices.Clone(res.Failed)}
+	for _, f := range res.CleanupFailed {
+		s.logger.Error().Err(f.Err).Str("name", f.Entry.Name).Str("hash", f.Entry.InfoHash).
+			Msg("Removing the entry from the debrid failed; its queue row is deleted")
+		resp.Failed = append(resp.Failed, strings.ToLower(f.Entry.InfoHash))
+	}
+	if res.Err != nil {
+		s.logger.Error().Err(res.Err).Msg("Failed to delete torrents")
+	}
+	if resp.Deleted == nil {
+		resp.Deleted = []string{}
+	}
+	if resp.Failed == nil {
+		resp.Failed = []string{}
+	}
+	if len(resp.Deleted) == 0 && len(resp.Failed) > 0 {
+		utils.JSONResponse(w, resp, http.StatusInternalServerError)
+		return
+	}
+	utils.JSONResponse(w, resp, http.StatusOK)
+}
 
-	w.WriteHeader(http.StatusOK)
+// DeleteTorrentsResult answers the bulk delete: the lower-case hashes
+// removed whole, and those that failed (the queue row stayed, or the debrid
+// removal failed).
+type DeleteTorrentsResult struct {
+	Deleted []string `json:"deleted"`
+	Failed  []string `json:"failed"`
 }
 
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {

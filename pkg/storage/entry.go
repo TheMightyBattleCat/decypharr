@@ -450,10 +450,34 @@ func (s *Storage) FilterQueued(filter func(*Entry) bool) ([]*Entry, error) {
 	return entries, nil
 }
 
+// QueuedDeleteResult is what DeleteWhereQueuedResult did, by lower-case
+// hash. Deleted had its record deleted and its cleanup (if any) succeed.
+// Failed kept its record. CleanupFailed lost its record but its cleanup
+// failed, so its files or provider copy may remain; Err joins the failed
+// record deletes.
+type QueuedDeleteResult struct {
+	Deleted       []string
+	Failed        []string
+	CleanupFailed []CleanupFailure
+	Err           error
+}
+
+// CleanupFailure is one cleanup that failed for an entry already deleted.
+type CleanupFailure struct {
+	Entry *Entry
+	Err   error
+}
+
 // DeleteWhereQueued deletes matching queued entries. cleanup runs only for
 // entries whose record was deleted, after all the deletes: a record that
 // stays (a full disk) keeps its files. The failed deletes are returned.
 func (s *Storage) DeleteWhereQueued(predicate func(*Entry) bool, cleanup func(*Entry) error) error {
+	return s.DeleteWhereQueuedResult(predicate, cleanup).Err
+}
+
+// DeleteWhereQueuedResult is DeleteWhereQueued reporting each entry's
+// outcome, including the cleanups that failed.
+func (s *Storage) DeleteWhereQueuedResult(predicate func(*Entry) bool, cleanup func(*Entry) error) QueuedDeleteResult {
 	type match struct {
 		key   string
 		entry *Entry
@@ -470,24 +494,31 @@ func (s *Storage) DeleteWhereQueued(predicate func(*Entry) bool, cleanup func(*E
 		return nil
 	})
 
+	var res QueuedDeleteResult
 	var errs []error
-	var deleted []*Entry
+	var deleted []match
 	for _, m := range matches {
 		if err := s.queue.Delete(m.key); err != nil {
 			// Already gone: whoever deleted it decided about its files.
 			if !errors.Is(err, appendstore.ErrKeyNotFound) {
 				errs = append(errs, fmt.Errorf("delete queued %s: %w", m.key, err))
+				res.Failed = append(res.Failed, m.key)
 			}
 			continue
 		}
-		deleted = append(deleted, m.entry)
+		deleted = append(deleted, m)
 	}
-	if cleanup != nil {
-		for _, entry := range deleted {
-			_ = cleanup(entry)
+	for _, m := range deleted {
+		if cleanup != nil {
+			if err := cleanup(m.entry); err != nil {
+				res.CleanupFailed = append(res.CleanupFailed, CleanupFailure{Entry: m.entry, Err: err})
+				continue
+			}
 		}
+		res.Deleted = append(res.Deleted, m.key)
 	}
-	return errors.Join(errs...)
+	res.Err = errors.Join(errs...)
+	return res
 }
 
 // deleteKeys deletes every key from store and returns the failed deletes. A

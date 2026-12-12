@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/md5"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -229,5 +230,65 @@ func TestDeletePackWhoseRowIsGone(t *testing.T) {
 	f.server.handleDeleteTorrent(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("second delete: status %d (%s), want 404", rec.Code, rec.Body)
+	}
+}
+
+// The bulk delete with removeFromDebrid answers the hashes deleted and the
+// hashes that failed. A debrid removal that fails is logged at error with the
+// entry name and listed as failed, though the queue row is gone and the other
+// rows are deleted (200). Every row failing answers 500 with the same lists.
+func TestDeleteQueueRowsReportsFailedDebridRemovals(t *testing.T) {
+	a, b, c := queueDeleteRows[0].hash, queueDeleteRows[1].hash, queueDeleteRows[2].hash
+	for name, tc := range map[string]struct {
+		failing           map[string]bool
+		code              int
+		wantDel, wantFail []string
+	}{
+		"control, all ok": {failing: nil, code: http.StatusOK, wantDel: []string{a, b, c}, wantFail: []string{}},
+		"one removal fails": {failing: map[string]bool{b: true}, code: http.StatusOK,
+			wantDel: []string{a, c}, wantFail: []string{b}},
+		"every removal fails": {failing: map[string]bool{a: true, b: true, c: true}, code: http.StatusInternalServerError,
+			wantDel: []string{}, wantFail: []string{a, b, c}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newQueueDeleteFixture(t, false)
+			var logs strings.Builder
+			f.server.logger = zerolog.New(&logs)
+			f.server.removeEntry = func(h string) error {
+				if tc.failing[h] {
+					return fmt.Errorf("debrid refused %s", h)
+				}
+				return f.mgr.DeleteEntry(h, true)
+			}
+			rec := httptest.NewRecorder()
+			f.server.handleDeleteTorrents(rec, httptest.NewRequest(http.MethodDelete,
+				"/api/torrents?removeFromDebrid=true&hashes="+a+","+b+","+c, nil))
+			if rec.Code != tc.code {
+				t.Fatalf("status %d (%s), want %d", rec.Code, rec.Body, tc.code)
+			}
+			var got DeleteTorrentsResult
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatalf("body %q: %v", rec.Body, err)
+			}
+			slices.Sort(got.Deleted)
+			slices.Sort(got.Failed)
+			if !slices.Equal(got.Deleted, tc.wantDel) || !slices.Equal(got.Failed, tc.wantFail) {
+				t.Errorf("deleted %v failed %v, want %v and %v", got.Deleted, got.Failed, tc.wantDel, tc.wantFail)
+			}
+			for h := range tc.failing {
+				name := ""
+				for _, r := range queueDeleteRows {
+					if r.hash == h {
+						name = r.name
+					}
+				}
+				if !strings.Contains(logs.String(), `"level":"error"`) || !strings.Contains(logs.String(), name) {
+					t.Errorf("no error log naming %s: %q", name, logs.String())
+				}
+			}
+			if len(tc.failing) == 0 && logs.Len() != 0 {
+				t.Errorf("control logged %q", logs.String())
+			}
+		})
 	}
 }

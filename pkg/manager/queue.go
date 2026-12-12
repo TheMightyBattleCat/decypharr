@@ -391,6 +391,17 @@ func (q *Queue) splitSeasonRows(isPack func(*storage.Entry) bool) []*storage.Ent
 }
 
 func (q *Queue) DeleteWhere(category string, protocol config.Protocol, state storage.TorrentState, hashes []string, cleanup func(t *storage.Entry) error) error {
+	res, err := q.DeleteWhereResult(category, protocol, state, hashes, cleanup)
+	if err != nil {
+		return err
+	}
+	return res.Err
+}
+
+// DeleteWhereResult is DeleteWhere reporting each row's outcome: the rows
+// deleted, the rows that stayed, and the cleanups that failed. A returned
+// error means nothing was attempted.
+func (q *Queue) DeleteWhereResult(category string, protocol config.Protocol, state storage.TorrentState, hashes []string, cleanup func(t *storage.Entry) error) (storage.QueuedDeleteResult, error) {
 	match := q.ListFilterFunc(category, protocol, state, hashes)
 	if match != nil {
 		// The seasons split out of a matched pack go with it (see Delete).
@@ -405,7 +416,7 @@ func (q *Queue) DeleteWhere(category string, protocol config.Protocol, state sto
 	}
 	rows, err := q.storage.FilterQueued(match)
 	if err != nil {
-		return err
+		return storage.QueuedDeleteResult{}, err
 	}
 	// The storage deletes every record before the first cleanup, so by then
 	// the rows this delete removed are those no longer queued. A row whose
@@ -422,13 +433,13 @@ func (q *Queue) DeleteWhere(category string, protocol config.Protocol, state sto
 		}
 		return gone[strings.ToLower(e.InfoHash)]
 	}
-	return q.storage.DeleteWhereQueued(match, func(entry *storage.Entry) error {
+	return q.storage.DeleteWhereQueuedResult(match, func(entry *storage.Entry) error {
 		q.deleteEntryFilesExcept(entry, going)
 		if cleanup != nil {
 			return cleanup(entry)
 		}
 		return nil
-	})
+	}), nil
 }
 
 // DeleteStalled removes entries that made no progress for

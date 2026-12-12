@@ -489,9 +489,19 @@ class TorrentDashboard {
             const url = `/api/torrents?hashes=${hashes}&removeFromDebrid=${removeFromDebrid}`;
             const response = await window.decypharrUtils.fetcher(url, {method: 'DELETE'});
 
-            if (!response.ok) throw new Error('Failed to delete items');
+            // The answer lists the ids deleted and those that failed; the
+            // 500 (every id failed) carries the same lists.
+            let result = null;
+            try { result = await response.json(); } catch (e) { /* no lists */ }
+            const failed = result && Array.isArray(result.failed) ? result.failed.length : 0;
+            const deleted = result && Array.isArray(result.deleted) ? result.deleted.length : 0;
+            if (!response.ok && !result) throw new Error('Failed to delete items');
 
-            window.decypharrUtils.createToast(`Deleted ${this.state.selectedEntries.size} items successfully`);
+            if (failed > 0) {
+                window.decypharrUtils.createToast(`Deleted ${deleted} items, ${failed} failed (see the log)`, 'error');
+            } else {
+                window.decypharrUtils.createToast(`Deleted ${deleted} items successfully`);
+            }
             this.state.selectedEntries.clear();
             this.loadTorrents();
         } catch (error) {

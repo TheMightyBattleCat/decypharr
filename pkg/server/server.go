@@ -72,6 +72,10 @@ type Server struct {
 	urlBase     string
 	restartFunc func()
 
+	// removeEntry removes a stored entry and its debrid placements; nil is
+	// the manager's DeleteEntry. Tests replace it to fail one removal.
+	removeEntry func(infoHash string) error
+
 	// signedOut is loaded on first use; see signedOutSet.
 	signedOutOnce sync.Once
 	signedOut     *signedOutSessions
