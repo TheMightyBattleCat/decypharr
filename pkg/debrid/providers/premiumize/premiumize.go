@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -46,9 +47,11 @@ type Premiumize struct {
 	autoExpiresLinksAfter time.Duration
 	logger                zerolog.Logger
 	config                config.Debrid
-	profile               *types.Profile
-	profileLastFetched    time.Time
-	validateFileAllowed   func(string, int64) error
+	// profileMu guards profile and profileLastFetched.
+	profileMu           sync.Mutex
+	profile             *types.Profile
+	profileLastFetched  time.Time
+	validateFileAllowed func(string, int64) error
 }
 
 func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Premiumize, error) {
@@ -568,16 +571,23 @@ func (pm *Premiumize) CheckFile(ctx context.Context, infohash, fileID string) er
 }
 
 func (pm *Premiumize) GetProfile() (*types.Profile, error) {
+	pm.profileMu.Lock()
 	if pm.profile != nil && time.Since(pm.profileLastFetched) < profileCacheDuration {
-		return pm.profile, nil
+		cp := *pm.profile
+		pm.profileMu.Unlock()
+		return &cp, nil
 	}
+	pm.profileMu.Unlock()
 	profile, err := pm.getClientProfile(pm.client)
 	if err != nil {
 		return nil, err
 	}
+	pm.profileMu.Lock()
 	pm.profile = profile
 	pm.profileLastFetched = time.Now()
-	return profile, nil
+	pm.profileMu.Unlock()
+	cp := *profile
+	return &cp, nil
 }
 
 func (pm *Premiumize) getClientProfile(client *request.Client) (*types.Profile, error) {

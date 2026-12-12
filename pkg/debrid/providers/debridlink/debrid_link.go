@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	json "github.com/bytedance/sonic"
@@ -35,7 +36,9 @@ type DebridLink struct {
 	logger                zerolog.Logger
 	config                config.Debrid
 
-	Profile *types.Profile `json:"profile,omitempty"`
+	// profileMu guards profile.
+	profileMu sync.Mutex
+	profile   *types.Profile
 }
 
 func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*DebridLink, error) {
@@ -647,9 +650,13 @@ func (dl *DebridLink) GetAvailableSlots() (int, error) {
 }
 
 func (dl *DebridLink) GetProfile() (*types.Profile, error) {
-	if dl.Profile != nil {
-		return dl.Profile, nil
+	dl.profileMu.Lock()
+	if dl.profile != nil {
+		cp := *dl.profile
+		dl.profileMu.Unlock()
+		return &cp, nil
 	}
+	dl.profileMu.Unlock()
 	var res UserInfo
 
 	resp, err := dl.doGet("/account/infos", nil, &res)
@@ -682,8 +689,11 @@ func (dl *DebridLink) GetProfile() (*types.Profile, error) {
 	} else {
 		profile.Type = "free"
 	}
-	dl.Profile = profile
-	return profile, nil
+	dl.profileMu.Lock()
+	dl.profile = profile
+	dl.profileMu.Unlock()
+	cp := *profile
+	return &cp, nil
 }
 
 func (dl *DebridLink) AccountManager() *account.Manager {

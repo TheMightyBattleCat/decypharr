@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -34,9 +35,11 @@ type AllDebrid struct {
 	noPeerRetryBackoff    []time.Duration
 	client                *request.Client
 	repairClient          *request.Client
-	Profile               *types.Profile `json:"profile"`
-	logger                zerolog.Logger
-	config                config.Debrid
+	// profileMu guards profile.
+	profileMu sync.Mutex
+	profile   *types.Profile
+	logger    zerolog.Logger
+	config    config.Debrid
 }
 
 func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*AllDebrid, error) {
@@ -688,9 +691,13 @@ func (ad *AllDebrid) GetAvailableSlots() (int, error) {
 }
 
 func (ad *AllDebrid) GetProfile() (*types.Profile, error) {
-	if ad.Profile != nil {
-		return ad.Profile, nil
+	ad.profileMu.Lock()
+	if ad.profile != nil {
+		cp := *ad.profile
+		ad.profileMu.Unlock()
+		return &cp, nil
 	}
+	ad.profileMu.Unlock()
 	var res UserProfileResponse
 
 	resp, err := ad.doRequest(context.Background(), ad.client, "/user", nil, &res)
@@ -727,8 +734,11 @@ func (ad *AllDebrid) GetProfile() (*types.Profile, error) {
 	} else {
 		profile.Type = "free"
 	}
-	ad.Profile = profile
-	return profile, nil
+	ad.profileMu.Lock()
+	ad.profile = profile
+	ad.profileMu.Unlock()
+	cp := *profile
+	return &cp, nil
 }
 
 func (ad *AllDebrid) AccountManager() *account.Manager {

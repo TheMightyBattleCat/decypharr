@@ -45,7 +45,10 @@ type Torbox struct {
 	client                *request.Client
 	submitClient          *request.Client
 	logger                zerolog.Logger
-	Profile               *types.Profile
+	// profileMu guards profile: the slot check and the stats collector
+	// both call GetProfile.
+	profileMu             sync.Mutex
+	profile               *types.Profile
 	config                config.Debrid
 	downloadPresentCache  sync.Map
 	downloadPresentMu     sync.Mutex
@@ -742,9 +745,13 @@ func (tb *Torbox) GetAvailableSlots() (int, error) {
 }
 
 func (tb *Torbox) GetProfile() (*types.Profile, error) {
-	if tb.Profile != nil {
-		return tb.Profile, nil
+	tb.profileMu.Lock()
+	if tb.profile != nil {
+		cp := *tb.profile
+		tb.profileMu.Unlock()
+		return &cp, nil
 	}
+	tb.profileMu.Unlock()
 	var data ProfileResponse
 
 	resp, err := tb.doGet("/api/user/me", map[string]string{"settings": "true"}, &data)
@@ -785,9 +792,12 @@ func (tb *Torbox) GetProfile() (*types.Profile, error) {
 		profile.Type = "free"
 	}
 
-	tb.Profile = profile
+	tb.profileMu.Lock()
+	tb.profile = profile
+	tb.profileMu.Unlock()
 
-	return profile, nil
+	cp := *profile
+	return &cp, nil
 }
 
 func (tb *Torbox) AccountManager() *account.Manager {
