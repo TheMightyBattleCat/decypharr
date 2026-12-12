@@ -212,10 +212,12 @@ func TestSelectedFilesWithoutEnoughLinksIsAnError(t *testing.T) {
 	}
 }
 
-// A stored side file must not stand in for a movie that cannot be mapped: when
-// no media member qualifies, the archive itself is listed. Both members are
-// copies of proof4.rar's one member under names of the same length.
-func TestRarFallsBackWhenNoMediaMemberQualifies(t *testing.T) {
+// A stored side file or sample must not stand in for a movie that cannot be
+// mapped: when the largest selected media file does not qualify, the archive
+// itself is listed. Every member is a copy of proof4.rar's one member under a
+// name of the same length; the selected sizes set which media file is the
+// movie.
+func TestRarFallsBackWhenTheMovieDoesNotQualify(t *testing.T) {
 	archive := rarFixture(t, "proof4.rar")
 	plain := rarProvider(t, archive, len(archive), true)
 	reader, err := rar.NewReader(plain.Host + "/archive")
@@ -235,14 +237,14 @@ func TestRarFallsBackWhenNoMediaMemberQualifies(t *testing.T) {
 		t.Fatalf("member path %q not found in its header, or not 9 bytes", member.Path)
 	}
 	// build lays out the marker and main header, one copy of the member per
-	// name, and the end block. compressMovie sets the movie copy's method to
-	// a compressed one.
-	build := func(compressMovie bool, names ...string) []byte {
+	// name, and the end block. The copy named compressed gets a compressed
+	// method.
+	build := func(compressed string, names ...string) []byte {
 		out := slices.Clone(archive[:header])
 		for _, name := range names {
 			b := slices.Clone(block)
 			copy(b[nameAt:], name)
-			if compressMovie && name == "proof.mkv" {
+			if name == compressed {
 				b[25] = 0x33
 			}
 			out = append(out, b...)
@@ -250,14 +252,20 @@ func TestRarFallsBackWhenNoMediaMemberQualifies(t *testing.T) {
 		return append(out, archive[end:]...)
 	}
 	size := int(member.Size)
+	movie := func(n int) rdSelected { return rdSelected{"proof.mkv", n} }
+	sample := func(n int) rdSelected { return rdSelected{"smple.mkv", n} }
+	nfo := rdSelected{"proof.nfo", size}
 
 	for _, tc := range []struct {
 		name     string
 		archive  []byte
-		fallback bool
+		selected []rdSelected
+		want     []string // mapped names; none means the archive alone
 	}{
-		{"compressed movie beside a stored nfo", build(true, "proof.mkv", "proof.nfo"), true},
-		{"stored movie beside a stored nfo", build(false, "proof.mkv", "proof.nfo"), false},
+		{"compressed movie beside a stored nfo", build("proof.mkv", "proof.mkv", "proof.nfo"), []rdSelected{movie(size), nfo}, nil},
+		{"stored movie beside a stored nfo", build("", "proof.mkv", "proof.nfo"), []rdSelected{movie(size), nfo}, []string{"proof.mkv", "proof.nfo"}},
+		{"compressed movie beside a stored sample", build("proof.mkv", "proof.mkv", "smple.mkv"), []rdSelected{movie(size * 20), sample(size)}, nil},
+		{"stored movie beside a compressed sample", build("smple.mkv", "proof.mkv", "smple.mkv"), []rdSelected{movie(size), sample(size / 2)}, []string{"proof.mkv"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := rarProvider(t, tc.archive, len(tc.archive), true)
@@ -266,22 +274,22 @@ func TestRarFallsBackWhenNoMediaMemberQualifies(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, err := check.GetFiles()
-			if err != nil || len(got) != 2 || got[0].Name() != "proof.mkv" || got[1].Name() != "proof.nfo" {
-				t.Fatalf("fixture members = %v, %v; want proof.mkv and proof.nfo", got, err)
+			if err != nil || len(got) != 2 || got[0].Name() != tc.selected[0].name || got[1].Name() != tc.selected[1].name {
+				t.Fatalf("fixture members = %v, %v; want %s and %s", got, err, tc.selected[0].name, tc.selected[1].name)
 			}
-			data := rarTorrentInfo(t, oneLink, rdSelected{"proof.mkv", size}, rdSelected{"proof.nfo", size})
+			data := rarTorrentInfo(t, oneLink, tc.selected...)
 			files, err := r.getSelectedFiles(&types.Torrent{Id: "id", Name: "Release"}, data)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.fallback {
+			if tc.want == nil {
 				wantArchiveOnly(t, files, len(tc.archive))
 				return
 			}
-			if len(files) != 2 {
-				t.Fatalf("files = %#v, want proof.mkv and proof.nfo", files)
+			if len(files) != len(tc.want) {
+				t.Fatalf("files = %#v, want %v", files, tc.want)
 			}
-			for _, name := range []string{"proof.mkv", "proof.nfo"} {
+			for _, name := range tc.want {
 				file, ok := files[name]
 				if !ok || file.ByteRange == nil {
 					t.Fatalf("%s: listed %v, range %v; want a byte range", name, ok, file.ByteRange)

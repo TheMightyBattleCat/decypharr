@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -404,19 +403,27 @@ func (r *RealDebrid) handleRarArchive(t *types.Torrent, data torrentInfo, select
 		r.logger.Warn().Msgf("No valid files found in RAR archive for torrent: %s", t.Name)
 		return r.handleRarFallback(t, data, downloadLinkObj), nil
 	}
-	// Side files alone would complete the torrent with nothing to import.
-	if !hasMedia(files) && slices.ContainsFunc(selectedFiles, func(f types.File) bool { return utils.IsMediaFile(f.Name) }) {
-		r.logger.Warn().Msgf("No media file in the RAR archive of torrent %s can be served from its byte range", t.Name)
+	// Side files or a sample alone would complete the torrent without the movie.
+	if missingLargerMedia(selectedFiles, files) {
+		r.logger.Warn().Msgf("The largest media file in the RAR archive of torrent %s cannot be served from its byte range", t.Name)
 		return r.handleRarFallback(t, data, downloadLinkObj), nil
 	}
 	r.logger.Info().Msgf("Unpacked RAR archive for torrent: %s with %d files", t.Name, len(files))
 	return files, nil
 }
 
-// hasMedia reports whether any of files is a media file.
-func hasMedia(files map[string]types.File) bool {
-	for name := range files {
-		if utils.IsMediaFile(name) {
+// missingLargerMedia reports whether a selected media file left out of mapped
+// is larger than every mapped media file (or no media file was mapped): the
+// movie is missing and a sample or side file cannot stand in for it.
+func missingLargerMedia(selected []types.File, mapped map[string]types.File) bool {
+	largest := int64(-1)
+	for name, f := range mapped {
+		if utils.IsMediaFile(name) && f.Size > largest {
+			largest = f.Size
+		}
+	}
+	for _, f := range selected {
+		if _, ok := mapped[f.Name]; !ok && utils.IsMediaFile(f.Name) && f.Size > largest {
 			return true
 		}
 	}
