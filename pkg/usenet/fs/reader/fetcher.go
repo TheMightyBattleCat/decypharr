@@ -302,6 +302,11 @@ type SegmentFetcher struct {
 	// Concurrency control
 	semaphore chan struct{} // Limits concurrent downloads
 
+	// lostMarkFetching, when set (tests only), runs in doFetch after a
+	// failed MarkFetching and before the slot's state is read, so a test
+	// can land another read's state change in that window.
+	lostMarkFetching func(segIdx int)
+
 	// Request deduplication
 	inFlight   map[int]*fetchPromise
 	inFlightMu sync.Mutex
@@ -624,6 +629,9 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 
 	// Try to mark as fetching (atomic transition Empty -> Fetching)
 	if !sf.cache.MarkFetching(segIdx) {
+		if sf.lostMarkFetching != nil {
+			sf.lostMarkFetching(segIdx)
+		}
 		// Someone else is fetching or it's already cached
 		state := sf.cache.GetState(segIdx)
 		switch state {
@@ -664,6 +672,18 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 			// Wait for the punch to finish, then retry the fetch into the
 			// released range.
 			if err := sf.cache.WaitForEvictionRelease(ctx, segIdx); err != nil {
+				return err
+			}
+			return sf.doFetch(ctx, segIdx)
+		case StateEmpty:
+			// Another read reset or released the slot after this one's
+			// MarkFetching failed. Going on would download with the slot
+			// still Empty, unowned, so a third read could fetch it too:
+			// go again and take it.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := sf.ctx.Err(); err != nil {
 				return err
 			}
 			return sf.doFetch(ctx, segIdx)
