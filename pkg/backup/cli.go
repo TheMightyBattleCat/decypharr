@@ -464,6 +464,21 @@ func RunCLI(ctx context.Context, args []string, env CLIEnv) int {
 		if (*linksPlan || *linksApply) && strings.TrimSpace(*only) == "" {
 			comps = []Component{ComponentLinks}
 		}
+		withLinks := *linksPlan || *linksApply
+		for _, c := range comps {
+			if c == ComponentLinks {
+				withLinks = true
+			}
+		}
+		// The links step loads the config from the target. With no
+		// config.json there and none coming from this restore, it would
+		// write a default config.json and auth.json, so refuse first.
+		if withLinks && !wanted(comps, ComponentConfig) {
+			if _, serr := os.Lstat(filepath.Join(*dataDir, "config.json")); errors.Is(serr, os.ErrNotExist) {
+				fmt.Fprintln(env.Err, "backup: the target has no config.json: restore config first, or add --only config,links")
+				return 2
+			}
+		}
 		// The locks stay held until the restore and the database swap are
 		// done; they are released before the links step opens the stores.
 		releaseStores, err := CheckStoresFree(*dataDir)
@@ -474,12 +489,6 @@ func RunCLI(ctx context.Context, args []string, env CLIEnv) int {
 		id, err := ResolveSnapshotID(ctx, repo, *snapshot)
 		if err != nil {
 			return fail(err)
-		}
-		withLinks := *linksPlan || *linksApply
-		for _, c := range comps {
-			if c == ComponentLinks {
-				withLinks = true
-			}
 		}
 		rep, err := RestoreToDataDir(ctx, repo, RestoreOptions{SnapshotID: id, DataDir: *dataDir, Only: comps, ApplyDB: true})
 		if duringRestoreHook != nil {

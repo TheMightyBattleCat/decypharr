@@ -153,3 +153,38 @@ func TestCLILinksFlagsRefusals(t *testing.T) {
 		assertConfigUntouched(t, cfgPath)
 	})
 }
+
+// A links flag into a folder with no config.json, when the restore does not
+// bring a config, is refused and writes nothing: the links step would load a
+// default config and leave a default config.json and auth.json behind.
+func TestCLILinksFlagsRefusedWithoutConfig(t *testing.T) {
+	a := newAutoEnv(t, config.BackupAutoRecreate{})
+	id := a.linksAndConfigSnapshot(t)
+
+	for _, args := range [][]string{
+		{"--links-plan"},
+		{"--links-apply"},
+		{"--only", "links", "--links-plan"},
+		{"--only", "links,nzb", "--links-apply"},
+	} {
+		data := t.TempDir()
+		argv := append([]string{"restore", "--repo", a.repoDir, "--snapshot", id, "--config", data}, args...)
+		code, out, e := a.runCLI(t, argv...)
+		if code != 2 || !strings.Contains(e, "restore config first") {
+			t.Fatalf("%v: %d %q %q", args, code, out, e)
+		}
+		if ents, _ := os.ReadDir(data); len(ents) != 0 {
+			t.Fatalf("%v: data folder = %v", args, ents)
+		}
+		if a.exists(a.e4) || a.exists(a.e5) {
+			t.Fatalf("%v: links created", args)
+		}
+	}
+
+	// A restore that brings the config is allowed.
+	data := t.TempDir()
+	code, out, e := a.runCLI(t, "restore", "--repo", a.repoDir, "--snapshot", id, "--config", data, "--only", "config,links", "--links-plan")
+	if code != 0 {
+		t.Fatalf("with config: %d %q %q", code, out, e)
+	}
+}
