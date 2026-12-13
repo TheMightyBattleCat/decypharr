@@ -19,9 +19,14 @@ const (
 	ActionClearPar2History        = "clear_par2_history"
 	ActionStaleNZBCleanup         = "stale_nzb_cleanup"
 	ActionReplaceUnverified       = "replace_unverified"
+	ActionFixBroken               = "fix_broken"
+	ActionFixDebridGone           = "fix_debrid_gone"
+	ActionClearBroken             = "clear_broken"
+	ActionClearSuperseded         = "clear_superseded"
 	ActionDeleteEntry             = "delete_entry"
 	ActionDeleteEntries           = "delete_entries"
 	ActionLinksCleanup            = "links_cleanup"
+	ActionPlexReapApply           = "plex_reap_apply"
 	ActionUpgrade                 = "upgrade"
 )
 

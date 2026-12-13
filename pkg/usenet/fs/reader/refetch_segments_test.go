@@ -36,6 +36,7 @@ func TestRefetchSegmentsServesPatchAfterPad(t *testing.T) {
 	if err != nil {
 		t.Fatalf("overlay.NewStore: %v", err)
 	}
+	t.Cleanup(store.Close)
 	store.SetPolicy(overlay.Policy{MaxRunSegments: 10, MaxTotalSegments: 10, MaxByteRatio: 1.0})
 
 	cfg := DefaultConfig()

@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -46,9 +47,11 @@ type Premiumize struct {
 	autoExpiresLinksAfter time.Duration
 	logger                zerolog.Logger
 	config                config.Debrid
-	profile               *types.Profile
-	profileLastFetched    time.Time
-	validateFileAllowed   func(string, int64) error
+	// profileMu guards profile and profileLastFetched.
+	profileMu           sync.Mutex
+	profile             *types.Profile
+	profileLastFetched  time.Time
+	validateFileAllowed func(string, int64) error
 }
 
 func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Premiumize, error) {
@@ -74,6 +77,7 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Premiumize
 		request.WithMaxRetries(cfg.Retries),
 		request.WithRateLimiter(ratelimits["main"]),
 		request.WithRetryableStatus(http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout),
+		request.WithSkipTLSVerify(dc.TLSSkipVerify),
 	}
 	if dc.Proxy != "" {
 		opts = append(opts, request.WithProxy(dc.Proxy))
@@ -212,14 +216,15 @@ func (pm *Premiumize) applySubmittedTorrent(t *types.Torrent, data transferCreat
 	}
 }
 
-func (pm *Premiumize) CheckStatus(t *types.Torrent) (*types.Torrent, error) {
-	return pm.UpdateAndReturnTorrent(t)
+func (pm *Premiumize) CheckStatus(ctx context.Context, t *types.Torrent) (*types.Torrent, error) {
+	if err := pm.UpdateTorrent(t); err != nil {
+		return t, customerror.NewProviderTransientError(err)
+	}
+	return pm.statusResult(t)
 }
 
-func (pm *Premiumize) UpdateAndReturnTorrent(t *types.Torrent) (*types.Torrent, error) {
-	if err := pm.UpdateTorrent(t); err != nil {
-		return t, err
-	}
+// statusResult turns a freshly read status into CheckStatus's answer.
+func (pm *Premiumize) statusResult(t *types.Torrent) (*types.Torrent, error) {
 	if t.Status == types.TorrentStatusDownloaded {
 		return t, nil
 	}
@@ -316,15 +321,23 @@ func (pm *Premiumize) GetTorrents() ([]*types.Torrent, error) {
 		return nil, err
 	}
 	torrents := make([]*types.Torrent, 0, len(transfers))
+	skipped := 0
 	for _, tr := range transfers {
 		torrent, err := pm.transferToTorrent(tr, "")
 		if err != nil {
 			pm.logger.Warn().Err(err).Str("transfer_id", tr.ID).Msg("Skipping Premiumize transfer")
+			skipped++
 			continue
 		}
-		if torrent.Status == types.TorrentStatusDownloaded {
+		// A finished transfer with no linked files yet reads as downloading; it
+		// is still on the account, so it stays on the list.
+		if mapStatus(tr.Status) == types.TorrentStatusDownloaded {
 			torrents = append(torrents, torrent)
 		}
+	}
+	if skipped > 0 {
+		// A transfer that could not be read is still on the account.
+		return torrents, fmt.Errorf("premiumize: %d of %d transfers could not be read: %w", skipped, len(transfers), types.ErrTorrentListIncomplete)
 	}
 	return torrents, nil
 }
@@ -558,16 +571,23 @@ func (pm *Premiumize) CheckFile(ctx context.Context, infohash, fileID string) er
 }
 
 func (pm *Premiumize) GetProfile() (*types.Profile, error) {
+	pm.profileMu.Lock()
 	if pm.profile != nil && time.Since(pm.profileLastFetched) < profileCacheDuration {
-		return pm.profile, nil
+		cp := *pm.profile
+		pm.profileMu.Unlock()
+		return &cp, nil
 	}
+	pm.profileMu.Unlock()
 	profile, err := pm.getClientProfile(pm.client)
 	if err != nil {
 		return nil, err
 	}
+	pm.profileMu.Lock()
 	pm.profile = profile
 	pm.profileLastFetched = time.Now()
-	return profile, nil
+	pm.profileMu.Unlock()
+	cp := *profile
+	return &cp, nil
 }
 
 func (pm *Premiumize) getClientProfile(client *request.Client) (*types.Profile, error) {

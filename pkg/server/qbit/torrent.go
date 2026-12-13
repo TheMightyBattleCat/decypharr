@@ -2,6 +2,7 @@ package qbit
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -19,6 +20,10 @@ import (
 // All torrent-related helpers goes here
 func (q *QBit) addMagnet(ctx context.Context, url string, arr *arr.Arr, debrid string, action config.DownloadAction, callbackURL string, rmTrackerUrls, skipMultiSeason bool) error {
 	magnet, err := utils.GetMagnetFromUrl(ctx, url, rmTrackerUrls)
+	if errors.Is(err, utils.ErrTorrentFetch) {
+		// A slow or unreachable indexer: the same link may work later.
+		return customerror.NewError(fmt.Errorf("error fetching torrent file: %w", err), http.StatusBadGateway, "torrent_fetch_failed", false, false).Retryable()
+	}
 	if err != nil {
 		return customerror.NewError(fmt.Errorf("error parsing magnet link: %w", err), http.StatusBadRequest, "invalid_magnet", false, false).Permanent()
 	}
@@ -94,22 +99,24 @@ func (q *QBit) setTorrentTags(t *storage.Entry, tags []string) {
 		if !utils.Contains(t.Tags, tag) {
 			t.Tags = append(t.Tags, tag)
 		}
-		if !utils.Contains(q.Tags, tag) {
-			q.Tags = append(q.Tags, tag)
-		}
 	}
+	q.addTags(tags)
 	_ = q.manager.Queue().Update(t)
 }
 
 func (q *QBit) removeTorrentTags(t *storage.Entry, tags []string) bool {
 	newTorrentTags := utils.RemoveItem(t.Tags, tags...)
+	q.mu.Lock()
 	q.Tags = utils.RemoveItem(q.Tags, tags...)
+	q.mu.Unlock()
 	t.Tags = newTorrentTags
 	_ = q.manager.Queue().Update(t)
 	return true
 }
 
 func (q *QBit) addTags(tags []string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	for _, tag := range tags {
 		if tag == "" {
 			continue

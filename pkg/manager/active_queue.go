@@ -187,7 +187,7 @@ func (m *Manager) rebuildQueuedNZBJob(entry *storage.Entry) (*Job, error) {
 
 func downloadFolderForEntry(fallback string, entry *storage.Entry) string {
 	if entry != nil && entry.SavePath != "" {
-		return filepath.Dir(entry.SavePath)
+		return filepath.Dir(entryCategoryFolder(entry))
 	}
 	return fallback
 }

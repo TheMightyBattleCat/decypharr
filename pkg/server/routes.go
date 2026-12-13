@@ -5,6 +5,8 @@ import (
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
+
+	"github.com/sirrobot01/decypharr/pkg/server/webdav"
 )
 
 func (s *Server) WebRoutes() http.Handler {
@@ -30,7 +32,6 @@ func (s *Server) WebRoutes() http.Handler {
 	r.Get("/setup", s.SetupHandler)
 	r.Group(func(r chi.Router) {
 		r.Use(s.setupAuthMiddleware)
-		r.Post("/skip-auth", s.skipAuthHandler)
 		r.Post("/api/setup/complete", s.setupCompleteHandler)
 		r.Post("/api/setup/restore/snapshots", s.setupRestoreListHandler)
 		r.Post("/api/setup/restore", s.setupRestoreHandler)
@@ -49,6 +50,8 @@ func (s *Server) WebRoutes() http.Handler {
 		r.Get("/links", s.LinksHandler)
 		r.Get("/stats", s.StatsHandler)
 		r.Get("/settings", s.ConfigHandler)
+		// POST only, so the cross-site check covers it.
+		r.Post("/logout", s.LogoutHandler)
 
 		// API routes
 		r.Route("/api", func(r chi.Router) {
@@ -77,9 +80,13 @@ func (s *Server) WebRoutes() http.Handler {
 			r.Get("/repair/runs", s.handleListRepairRuns)
 			r.Get("/repair/runs/{id}", s.handleGetRepairRun)
 			r.Delete("/repair/runs", s.handleClearRepairRuns)
-			r.Get("/repair/health", s.handleListEntryHealth)
-			r.Get("/repair/health/{name}", s.handleGetEntryHealth)
-			r.Post("/repair/health/{name}/check", s.handleRecheckEntry)
+			r.Route("/repair/health", func(r chi.Router) {
+				// Entry names are matched escaped and decoded once.
+				r.Use(webdav.EscapedRoutePath)
+				r.Get("/", s.handleListEntryHealth)
+				r.Get("/{name}", s.handleGetEntryHealth)
+				r.Post("/{name}/check", s.handleRecheckEntry)
+			})
 
 			// Overlay management (playback padding / PAR2 patch state)
 			r.Get("/overlay/files", s.handleListOverlayFiles)
@@ -109,8 +116,8 @@ func (s *Server) WebRoutes() http.Handler {
 			// Plex server settings - gates Precache's read-ahead behind an
 			// active "now playing" session (see PlexConfig's doc comment)
 			r.Get("/plex/config", s.handleGetPlexConfig)
-			r.Put("/plex/config", s.handleUpdatePlexConfig)
-			r.Post("/plex/test", s.handlePlexTestConnection)
+			r.With(s.requireSession).Put("/plex/config", s.handleUpdatePlexConfig)
+			r.With(s.requireSession).Post("/plex/test", s.handlePlexTestConnection)
 
 			// Plex stale-version reaper (see manager.PlexReaper)
 			r.Get("/plex/reap/status", s.handlePlexReapStatus)
@@ -156,6 +163,8 @@ func (s *Server) WebRoutes() http.Handler {
 
 			// Browse - WebDAV-style hierarchical file browser
 			r.Route("/browse", func(r chi.Router) {
+				// Names are matched escaped and decoded once by the handlers.
+				r.Use(webdav.EscapedRoutePath)
 				// Hierarchical browse endpoints
 				r.Get("/", s.handleBrowseMount)                                    // Mount: groups (__all__, __bad__, etc.)
 				r.Get("/{group}", s.handleBrowseGroup)                             // Group: torrents
@@ -189,6 +198,7 @@ func (s *Server) WebRoutes() http.Handler {
 			r.Post("/mount/cache/purge", s.handlePurgeMountCache)
 			r.With(s.requireSession).Post("/refresh-token", s.handleRefreshAPIToken)
 			r.With(s.requireSession).Post("/update-auth", s.handleUpdateAuth)
+			r.With(s.requireSession).Post("/sign-out-everywhere", s.handleSignOutEverywhere)
 			r.With(s.requireSession).Post("/webhook-token/refresh", s.handleRefreshWebhookToken)
 			r.Post("/webhook-teardown", s.handleUpdateWebhookTeardown)
 		})

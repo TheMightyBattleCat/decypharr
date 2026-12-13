@@ -136,8 +136,8 @@ type fsEntry struct {
 	reader        fs.PrefetchableReaderAt // Shared reader with prefetch capability
 	readerSize    int64                   // Size of the volume
 	readerCleanup func()                  // Cleanup function for reader
-	readerOnce    sync.Once               // Ensures reader is created exactly once
-	readerErr     error                   // Error from reader creation (if any)
+	readerMu      sync.Mutex              // Serialises reader creation
+	readerBuilt   bool                    // Set once a reader has been created
 	refCount      atomic.Int32
 	lastAccessed  atomic.Int64 // Unix timestamp
 
@@ -150,7 +150,7 @@ type fsEntry struct {
 
 	// streaming is the reader as a *reader.StreamingReader, once created -
 	// published atomically so RefreshRepairedSegments can reach a live
-	// reader without racing getOrCreateReader's Once. nil for the
+	// reader without taking readerMu, which a build holds. nil for the
 	// multi-volume reader, which has no segment cache or overlay.
 	streaming atomic.Pointer[reader.StreamingReader]
 
@@ -195,9 +195,13 @@ func (fe *fsEntry) claimForCleanup() bool {
 }
 
 // getOrCreateReader returns the shared reader, creating it lazily on first use.
-// Uses sync.Once to ensure the reader is created exactly once even under concurrent access.
+// Concurrent callers share one reader. A failed creation is not remembered (a
+// full disk passes): the error is returned and the next call tries again.
 func (fe *fsEntry) getOrCreateReader() (fs.PrefetchableReaderAt, int64, error) {
-	fe.readerOnce.Do(func() {
+	fe.readerMu.Lock()
+	defer fe.readerMu.Unlock()
+
+	if !fe.readerBuilt {
 		var readerAt fs.PrefetchableReaderAt
 		var size int64
 		var cleanup func()
@@ -212,30 +216,26 @@ func (fe *fsEntry) getOrCreateReader() (fs.PrefetchableReaderAt, int64, error) {
 			var plainReaderAt io.ReaderAt
 			plainReaderAt, size, cleanup, err = fe.fs.CreateReaderAt()
 			if err != nil {
-				fe.readerErr = err
-				return
+				return nil, 0, err
 			}
 			// Wrap in a no-op prefetchable reader
 			readerAt = &noPrefetchReader{ReaderAt: plainReaderAt}
 		}
 
 		if err != nil {
-			fe.readerErr = err
-			return
+			return nil, 0, err
 		}
 
 		fe.reader = readerAt
 		fe.readerSize = size
 		fe.readerCleanup = cleanup
+		fe.readerBuilt = true
 		if sr, ok := readerAt.(*reader.StreamingReader); ok {
 			fe.streaming.Store(sr)
 		}
-	})
-
-	if fe.readerErr != nil {
-		return nil, 0, fe.readerErr
 	}
-	// cleanup() nils the reader after the Once has fired; a caller racing a
+
+	// cleanup() nils the reader once it has been built; a caller racing a
 	// shutdown-path cleanup must get an error, not a nil interface.
 	if fe.reader == nil {
 		return nil, 0, fmt.Errorf("reader has been closed")
@@ -786,6 +786,25 @@ func (u *Usenet) RefreshRepairedSegments(nzoID, filename string, segIdx []int) b
 	return true
 }
 
+// RefreshPaddedSegments makes a live reader of filename fetch again every
+// segment it holds as zero-fill (see reader.StreamingReader.
+// RefetchPaddedSegments), for when the overlay's records of those pads were
+// just removed. Returns how many it dropped; 0 when no reader is open.
+func (u *Usenet) RefreshPaddedSegments(nzoID, filename string) int {
+	if u == nil || u.fs == nil {
+		return 0
+	}
+	entry, ok := u.fs.Load(fsKey(nzoID, filename))
+	if !ok {
+		return 0
+	}
+	sr := entry.streaming.Load()
+	if sr == nil {
+		return 0
+	}
+	return sr.RefetchPaddedSegments()
+}
+
 // releaseFS releases an fs entry using a pre-computed key (avoids redundant allocation).
 func (u *Usenet) releaseFS(key string) {
 	entry, ok := u.fs.Load(key)
@@ -854,10 +873,6 @@ func (u *Usenet) Parse(ctx context.Context, name string, content []byte, categor
 // ParseWithID parses an NZB using a caller-provided ID. Supplying the ID lets
 // the manager expose a queued entry before the active-download worker starts.
 func (u *Usenet) ParseWithID(ctx context.Context, id, name string, content []byte, category string) (*storage.NZB, map[string]*parser.FileGroup, error) {
-	if len(content) == 0 {
-		return nil, nil, fmt.Errorf("NZB content is empty")
-	}
-
 	// Validate NZB content
 	if err := validateNZB(content); err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidNZB, err)
@@ -1439,16 +1454,19 @@ func (u *Usenet) RunDamageSample(ctx context.Context, nzoID, filename string, op
 		segments = append(segments, SegmentRef{Index: i, MessageID: seg.MessageID})
 	}
 
-	fetchBody := func(ctx context.Context, seg SegmentRef) error {
-		_, err := u.FetchArticle(ctx, seg.MessageID)
-		return err
-	}
-
-	result := SampleFileDamage(ctx, segments, recordedDead, fetchBody, opts)
+	result := SampleFileDamage(ctx, segments, recordedDead, u.sampleFetchBody, opts)
 	if u.overlay != nil && result.CoverageFraction > 0 {
 		_ = u.overlay.SetCoverageFraction(nzoID, filename, result.CoverageFraction)
 	}
 	return result, nil
+}
+
+// sampleFetchBody is RunDamageSample's fetch: one article through failover.
+// A stored message ID that cannot be sent is a dead article, not an
+// unanswered fetch.
+func (u *Usenet) sampleFetchBody(ctx context.Context, seg SegmentRef) error {
+	_, err := u.FetchArticle(ctx, seg.MessageID)
+	return nntp.BadMessageIDAsNotFound(err)
 }
 
 // FetchArticle downloads and yEnc-decodes a single NNTP article, returning
@@ -1480,7 +1498,7 @@ func (u *Usenet) FetchArticleChecked(ctx context.Context, messageID string, chec
 		if err != nil {
 			return err
 		}
-		return u.refuseForeign(messageID, meta, check)
+		return u.refuseForeign(conn.Host(), messageID, meta, check)
 	})
 	if err != nil {
 		return nil, err
@@ -1491,15 +1509,16 @@ func (u *Usenet) FetchArticleChecked(ctx context.Context, messageID string, chec
 }
 
 // refuseForeign applies check to an article's yEnc headers: nil to accept
-// it, or the error that makes failover ask the next provider.
-func (u *Usenet) refuseForeign(messageID string, meta *nntp.YencMetadata, check ArticleCheck) error {
+// it, or the error that makes failover ask the next provider. host is the
+// provider that served the article.
+func (u *Usenet) refuseForeign(host, messageID string, meta *nntp.YencMetadata, check ArticleCheck) error {
 	if check == nil {
 		return nil
 	}
 	if reason := check(meta); reason != "" {
-		u.logger.Debug().Str("message_id", messageID).Str("reason", reason).
+		u.logger.Debug().Str("provider", host).Str("message_id", messageID).Str("reason", reason).
 			Msg("Provider returned a different upload's article; trying the next provider")
-		return nntp.NewForeignArticleError(reason)
+		return nntp.NewForeignArticleError(host, reason)
 	}
 	return nil
 }
@@ -1541,7 +1560,7 @@ func (u *Usenet) fetchArticleExcept(ctx context.Context, messageID string, excep
 		if err != nil {
 			return err
 		}
-		return u.refuseForeign(messageID, meta, check)
+		return u.refuseForeign(conn.Host(), messageID, meta, check)
 	})
 	if err != nil {
 		return nil, "", err
@@ -1945,6 +1964,10 @@ func (u *Usenet) Close() error {
 	})
 	u.fs.Clear()
 
+	// After the readers are gone: write the pad decisions the overlay still
+	// holds in memory.
+	u.overlay.Close()
+
 	u.logger.Info().Msg("Usenet closed")
 	return nil
 }
@@ -2070,7 +2093,7 @@ func (u *Usenet) ClearFailedEntry(nzoID string) {
 // ContextForVerificationRead marks ctx so the segment fetcher treats a
 // confirmed-dead segment as a hard failure instead of padding/patching it -
 // see reader.ContextWithoutPadding. Callers pass the returned context into
-// Stream for internal-bearer-token reads (ffprobe import/sweep checks), so a
+// Stream for probe-token reads (ffprobe import/sweep checks), so a
 // broken grab can never look healthy by way of the very padding that makes
 // it playable during real playback.
 func ContextForVerificationRead(ctx context.Context) context.Context {
@@ -2182,6 +2205,26 @@ func (u *Usenet) NotePlaybackWait(nzoID, filename string, d time.Duration) {
 		return
 	}
 	s.NotePlaybackWait(d, time.Now())
+}
+
+// NotePlaybackTouch records that a client read of nzoID/filename was served
+// from the buffer in front of this package (the DFS mount's cache) without
+// waiting. The file is being played, so its read-ahead keeps going while
+// other files stall - see reader.StreamingReader.NotePlaybackTouch. It only
+// marks a reader that already exists: a file played from the cache alone
+// needs none, and building one here would cost a reader per cached play.
+//
+// The entry is not acquired: that would refresh its idle time, and a file
+// played from the cache would keep its reader for as long as it plays. A
+// mark on a reader being torn down is harmless.
+func (u *Usenet) NotePlaybackTouch(nzoID, filename string) {
+	entry, ok := u.fs.Load(fsKey(nzoID, filename))
+	if !ok {
+		return
+	}
+	if sr := entry.streaming.Load(); sr != nil {
+		sr.NotePlaybackTouch(time.Now())
+	}
 }
 
 // Stream streams a file using the new streaming system with caching and worker limiting

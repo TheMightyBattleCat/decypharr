@@ -16,7 +16,8 @@ var _ HoldReleaser = (*BackupService)(nil)
 func (s *BackupService) HoldActive() bool { return PostRestoreHoldActive(s.deps.DataDir) }
 
 // ReleaseHold ends the post-restore hold, which lets overlay reap, Plex
-// reap, repair auto-fix, stale-NZB cleanup and webhook deletes run again.
+// reap, repair auto-fix, stale-NZB cleanup, webhook deletes and deferred
+// deletes run again.
 func (s *BackupService) ReleaseHold() error {
 	if !s.HoldActive() {
 		return nil
@@ -25,5 +26,8 @@ func (s *BackupService) ReleaseHold() error {
 		return fmt.Errorf("backup: releasing the post-restore hold: %w", err)
 	}
 	s.log.Info().Msg("Post-restore hold released")
+	if s.deps.OnHoldReleased != nil {
+		s.deps.OnHoldReleased()
+	}
 	return nil
 }

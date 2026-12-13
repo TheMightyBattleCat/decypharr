@@ -1,6 +1,7 @@
 package alldebrid
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/request"
+	"github.com/sirrobot01/decypharr/internal/utils"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
 )
 
@@ -141,7 +143,7 @@ func TestCheckStatusRestartsStatusSeven(t *testing.T) {
 
 	ad := testAllDebrid(server.URL + "/v4.1")
 	torrent := &debridTypes.Torrent{Id: "42", DownloadUncached: true}
-	got, err := ad.CheckStatus(torrent)
+	got, err := ad.CheckStatus(context.Background(), torrent)
 	if err != nil {
 		t.Fatalf("CheckStatus() error = %v", err)
 	}
@@ -177,7 +179,7 @@ func TestCheckStatusBoundsStatusSevenRetries(t *testing.T) {
 
 	ad := testAllDebrid(server.URL)
 	torrent := &debridTypes.Torrent{Id: "42", DownloadUncached: true}
-	got, err := ad.CheckStatus(torrent)
+	got, err := ad.CheckStatus(context.Background(), torrent)
 	if err == nil || !strings.Contains(err.Error(), "remained at status code 7") {
 		t.Fatalf("CheckStatus() error = %v, want bounded status code 7 error", err)
 	}
@@ -210,7 +212,7 @@ func TestCheckStatusDoesNotRestartTerminalStatus(t *testing.T) {
 
 	ad := testAllDebrid(server.URL)
 	torrent := &debridTypes.Torrent{Id: "42", DownloadUncached: true}
-	got, err := ad.CheckStatus(torrent)
+	got, err := ad.CheckStatus(context.Background(), torrent)
 	if err == nil || !strings.Contains(err.Error(), "status code 10") {
 		t.Fatalf("CheckStatus() error = %v, want terminal status code 10 error", err)
 	}
@@ -235,5 +237,164 @@ func TestAvailabilityReportsUnsupported(t *testing.T) {
 	result, err := (&AllDebrid{}).IsAvailable([]string{"hash"})
 	if err != debridTypes.ErrAvailabilityUnsupported || result != nil {
 		t.Fatalf("IsAvailable = %v, %v", result, err)
+	}
+}
+
+func TestErrorEnvelopeServedAs200IsTyped(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+
+	tests := map[string]struct {
+		body      string
+		transient bool
+		notFound  bool
+		auth      bool
+	}{
+		"maintenance":      {body: `{"status":"error","error":{"code":"MAINTENANCE","message":"down"}}`, transient: true},
+		"unknown code":     {body: `{"status":"error","error":{"code":"GENERIC","message":"error"}}`, transient: true},
+		"no status":        {body: `{}`, transient: true},
+		"bad key":          {body: `{"status":"error","error":{"code":"AUTH_BAD_APIKEY","message":"invalid"}}`, transient: true, auth: true},
+		"unknown magnet":   {body: `{"status":"error","error":{"code":"MAGNET_INVALID_ID","message":"no such id"}}`, notFound: true},
+		"success, missing": {body: `{"status":"success","data":{"magnets":[]}}`, notFound: true},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, tt.body)
+			}))
+			t.Cleanup(server.Close)
+
+			torrent := &debridTypes.Torrent{Id: "42", Status: debridTypes.TorrentStatusDownloading, DownloadUncached: true}
+			got, err := testAllDebrid(server.URL).CheckStatus(context.Background(), torrent)
+			if errors.Is(err, customerror.ProviderTransientError) != tt.transient {
+				t.Errorf("CheckStatus() error = %v, want transient = %v", err, tt.transient)
+			}
+			if errors.Is(err, customerror.TorrentNotFoundError) != tt.notFound {
+				t.Errorf("CheckStatus() error = %v, want not found = %v", err, tt.notFound)
+			}
+			if errors.Is(err, customerror.ProviderAuthError) != tt.auth {
+				t.Errorf("CheckStatus() error = %v, want auth = %v", err, tt.auth)
+			}
+			if got.Status != debridTypes.TorrentStatusDownloading {
+				t.Errorf("CheckStatus() status = %q, want it left %q", got.Status, debridTypes.TorrentStatusDownloading)
+			}
+		})
+	}
+}
+
+func TestGetTorrentAndGetTorrentsTypeErrorEnvelope(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+
+	tests := map[string]struct {
+		body      string
+		transient bool
+		notFound  bool
+		auth      bool
+	}{
+		"maintenance":    {body: `{"status":"error","error":{"code":"MAINTENANCE","message":"down"}}`, transient: true},
+		"no status":      {body: `{}`, transient: true},
+		"bad key":        {body: `{"status":"error","error":{"code":"AUTH_BAD_APIKEY","message":"invalid"}}`, transient: true, auth: true},
+		"unknown magnet": {body: `{"status":"error","error":{"code":"MAGNET_INVALID_ID","message":"no such id"}}`, notFound: true},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, tt.body)
+			}))
+			t.Cleanup(server.Close)
+			ad := testAllDebrid(server.URL)
+
+			_, oneErr := ad.GetTorrent("42")
+			_, listErr := ad.GetTorrents()
+			for call, err := range map[string]error{"GetTorrent": oneErr, "GetTorrents": listErr} {
+				if err == nil {
+					t.Errorf("%s() error = nil, want an error", call)
+				}
+				if errors.Is(err, customerror.ProviderTransientError) != tt.transient {
+					t.Errorf("%s() error = %v, want transient = %v", call, err, tt.transient)
+				}
+				if errors.Is(err, customerror.TorrentNotFoundError) != tt.notFound {
+					t.Errorf("%s() error = %v, want not found = %v", call, err, tt.notFound)
+				}
+				if errors.Is(err, customerror.ProviderAuthError) != tt.auth {
+					t.Errorf("%s() error = %v, want auth = %v", call, err, tt.auth)
+				}
+			}
+		})
+	}
+}
+
+func TestGetTorrentsReadsSuccessAnswer(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"magnets":[{"id":2,"filename":"Release.mkv","statusCode":4,"hash":"ABC"}]}}`)
+	}))
+	t.Cleanup(server.Close)
+
+	torrents, err := testAllDebrid(server.URL).GetTorrents()
+	if err != nil {
+		t.Fatalf("GetTorrents() error = %v", err)
+	}
+	if len(torrents) != 1 || torrents[0].Id != "2" || torrents[0].InfoHash != "ABC" {
+		t.Fatalf("GetTorrents() = %#v, want magnet 2", torrents)
+	}
+}
+
+func TestSubmitMagnetTypesErrorEnvelope(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+
+	body := `{"status":"error","error":{"code":"MAGNET_INVALID_URI","message":"bad uri"}}`
+	paths := map[string]*utils.Magnet{
+		"magnet": {Link: "magnet:?xt=urn:btih:abc"},
+		"file":   {File: []byte("torrent bytes")},
+	}
+	for name, magnet := range paths {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, body)
+			}))
+			t.Cleanup(server.Close)
+
+			_, err := testAllDebrid(server.URL).SubmitMagnet(&debridTypes.Torrent{Magnet: magnet})
+			if err == nil || !strings.Contains(err.Error(), "MAGNET_INVALID_URI") || !strings.Contains(err.Error(), "bad uri") {
+				t.Fatalf("SubmitMagnet() error = %v, want AllDebrid's own code and message", err)
+			}
+			if !errors.Is(err, customerror.ProviderTransientError) {
+				t.Errorf("SubmitMagnet() error = %v, want a transient class", err)
+			}
+		})
+	}
+}
+
+func TestSubmitMagnetReadsSuccessAnswer(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+
+	bodies := map[string]string{
+		"magnet": `{"status":"success","data":{"magnets":[{"id":7}]}}`,
+		"file":   `{"status":"success","data":{"files":[{"id":7}]}}`,
+	}
+	paths := map[string]*utils.Magnet{
+		"magnet": {Link: "magnet:?xt=urn:btih:abc"},
+		"file":   {File: []byte("torrent bytes")},
+	}
+	for name, magnet := range paths {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, bodies[name])
+			}))
+			t.Cleanup(server.Close)
+
+			got, err := testAllDebrid(server.URL).SubmitMagnet(&debridTypes.Torrent{Magnet: magnet})
+			if err != nil || got.Id != "7" {
+				t.Fatalf("SubmitMagnet() = %v, %v, want id 7", got, err)
+			}
+		})
 	}
 }

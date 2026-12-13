@@ -415,7 +415,7 @@ class RepairManager {
                 <div class="${stats.healthy ? 'text-success' : ''}">Healthy: <strong>${stats.healthy ?? 0}</strong></div>
                 <div class="${stats.repaired ? 'text-success' : ''}">Repaired: <strong>${stats.repaired ?? 0}</strong></div>
                 <div class="${stats.repair_failed ? 'text-error' : ''}">Repair fail: <strong>${stats.repair_failed ?? 0}</strong></div>
-                <div class="${stats.decode_skipped ? 'text-warning' : ''}" title="Entries only shallow-checked because their decode fingerprint still matched. Re-run with 'Force decode verification' to deep-check these.">Decode skipped: <strong>${stats.decode_skipped ?? 0}</strong></div>
+                <div class="${stats.decode_skipped ? 'text-warning' : ''}" title="Entries only shallow-checked because their decode fingerprint still matched. Each is decoded again at its first check after the decode verify TTL (30 days by default) runs out; to deep-check a title now, use Recheck with 'Force decode verification'.">Decode skipped: <strong>${stats.decode_skipped ?? 0}</strong></div>
             </div>
             ${run.error ? `<div class="mt-2 text-error text-xs">${this.escape(run.error)}</div>` : ''}
         `;
@@ -424,7 +424,7 @@ class RepairManager {
     escape(s) {
         const div = document.createElement('div');
         div.textContent = s == null ? '' : String(s);
-        return div.innerHTML;
+        return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
 
     async runNow() {
@@ -856,10 +856,10 @@ class RepairManager {
                 <td class="text-xs">${lastChecked}</td>
                 <td class="text-xs">${lastRepair}</td>
                 <td class="text-right whitespace-nowrap">
-                    <button class="btn btn-xs btn-outline" data-action="recheck" data-name="${this.escapeAttr(h.entry_name)}" aria-label="Recheck ${this.escape(h.entry_name)}">
+                    <button class="btn btn-xs btn-outline" data-action="recheck" data-name="${this.escapeAttr(h.entry_name)}" aria-label="Recheck ${this.escapeAttr(h.entry_name)}">
                         <i class="bi bi-search-heart"></i>
                     </button>
-                    <button class="btn btn-xs btn-error btn-outline" data-action="fix" data-name="${this.escapeAttr(h.entry_name)}" aria-label="Fix ${this.escape(h.entry_name)}">
+                    <button class="btn btn-xs btn-error btn-outline" data-action="fix" data-name="${this.escapeAttr(h.entry_name)}" aria-label="Fix ${this.escapeAttr(h.entry_name)}">
                         <i class="bi bi-bandaid"></i>
                     </button>
                 </td>
@@ -892,7 +892,7 @@ class RepairManager {
                 tr.querySelector('[data-action="fix"]'),
                 () => [h.entry_name],
                 'delete & re-search',
-                () => this.fixOne(h.entry_name),
+                () => this.fixOne(h.entry_name, h.broken_files),
             );
         }
         this.renderBrokenPagination();
@@ -1270,30 +1270,58 @@ class RepairManager {
             : `Replace all${total ? ` (${total})` : ''}`;
     }
 
-    async replaceUnverified(names) {
+    // fileIDs is the set of info hashes of the files a row lists. Sent with
+    // an action on the row, it lets the server refuse (409) when the entry was
+    // re-grabbed or checked again since the page loaded and lists other files.
+    fileIDs(files) {
+        return [...new Set((files || []).map((f) => f.info_hash).filter(Boolean))].sort();
+    }
+
+    async replaceUnverified(names, force = false) {
         const btn = document.getElementById('replaceUnverifiedBtn');
         if (btn) btn.disabled = true;
+        let again = [];
+        const shown = new Map(this.unverifiedState.items.map((h) => [h.entry_name, h]));
+        const ids = {};
+        for (const n of names) {
+            if (shown.has(n)) ids[n] = this.fileIDs(shown.get(n).unverified_files);
+        }
         try {
             const res = await fetch(`${this.api}/repair/unverified/replace`, {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({names, limit: names.length}),
+                body: JSON.stringify({names, ids, limit: names.length, force}),
             });
             const text = await res.text();
-            if (!res.ok) throw new Error(text.trim() || `HTTP ${res.status}`);
+            if (!res.ok) {
+                // A row changed since the page loaded: show the list as it is now.
+                if (res.status === 409) this.loadUnverified();
+                throw new Error(text.trim() || `HTTP ${res.status}`);
+            }
             const data = text ? JSON.parse(text) : {};
             const queued = data.queued?.length ?? 0;
             const reordered = data.reordered?.length ?? 0;
+            const deferred = data.deferred ?? [];
             const plural = (n) => `${n} entr${n === 1 ? 'y' : 'ies'}`;
             const parts = [];
             if (reordered) parts.push(`Put the volumes of ${plural(reordered)} back in order in place, nothing re-grabbed`);
-            if (queued || !reordered) parts.push(`Replacing ${plural(queued)}: deleting and re-searching through their Arr, releases kept`);
-            this.toast(parts.join('. '), 'success');
+            if (queued || (!reordered && !deferred.length)) parts.push(`Replacing ${plural(queued)}: deleting and re-searching through their Arr, releases kept`);
+            // Left unverified: Replace cannot act on these now.
+            if (deferred.length) parts.push(`Not replaced now: ${deferred.map((d) => `${d.name} (${d.reason})`).join(', ')}`);
+            this.toast(parts.join('. '), deferred.length ? 'warning' : 'success');
             await Promise.all([this.loadStatus(), this.loadHistory(), this.loadUnverified()]);
+            // The Arr brought the same posting back after a re-grab away
+            // from it: another re-grab most likely lands it again.
+            again = deferred.filter((d) => d.forceable).map((d) => d.name);
         } catch (e) {
             this.toast(`Replace failed: ${e.message}`, 'error');
         } finally {
             this.updateReplaceUnverifiedButton();
+        }
+        if (again.length && window.confirm(
+            `The Arr brought back the same posting, still assembled wrong, for: ${again.join(', ')}.\n\n`
+            + 'Re-grabbing it again will most likely bring the same posting back. Replace anyway?')) {
+            await this.replaceUnverified(again, true);
         }
     }
 
@@ -1317,15 +1345,20 @@ class RepairManager {
         }
     }
 
-    // fixOne is fixBroken for a single row of the broken-entries modal.
-    async fixOne(name) {
+    // fixOne is fixBroken for a single row of the broken-entries modal; files
+    // are the broken files the row lists (see fileIDs).
+    async fixOne(name, files) {
         try {
             const res = await fetch(`${this.api}/repair/fix`, {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({names: [name]}),
+                body: JSON.stringify({names: [name], ids: {[name]: this.fileIDs(files)}}),
             });
-            if (!res.ok) throw new Error((await res.text()).trim() || `HTTP ${res.status}`);
+            if (!res.ok) {
+                // A row changed since the page loaded: show the list as it is now.
+                if (res.status === 409) this.loadBroken();
+                throw new Error((await res.text()).trim() || `HTTP ${res.status}`);
+            }
             this.toast(`Fix started for ${name}`, 'success');
             await Promise.all([this.loadStatus(), this.loadHistory()]);
         } catch (e) {
@@ -1350,7 +1383,7 @@ class RepairManager {
     }
 
     escapeAttr(s) {
-        return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     }
 
     formatBytes(n) {
@@ -2138,6 +2171,7 @@ class RepairManager {
                 <td>
                     <div class="font-mono text-xs break-all">${this.escape(f.file)}</div>
                     <div class="text-[10px] opacity-60 break-all">${this.escape(f.entry)}</div>
+                    ${f.arr_not_referenced ? '<div class="text-[10px] text-warning" title="The Arr file list (refreshed every 5 minutes) does not name this copy">not in the Arr file list</div>' : ''}
                 </td>
                 <td>${this.overlayVerdictBadge(f.verdict)}</td>
                 <td class="text-xs whitespace-nowrap">
@@ -2277,6 +2311,13 @@ class RepairManager {
                 headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({entry: f.entry, file: f.file, nzb_id: f.nzb_id}),
             });
+            if (res.status === 409) {
+                // A re-grab replaced this row's copy: nothing was done.
+                window.decypharrUtils.createToast((await res.text()).trim() || 'This copy was replaced; reload', 'warning');
+                this.overlaySelected.delete(this.overlayKey(f));
+                await this.loadOverlayFiles();
+                return;
+            }
             const data = await this.parseJSONSafe(res);
             if (!res.ok) throw new Error((data && (data.error || data.message)) || `HTTP ${res.status}`);
             window.decypharrUtils.createToast(`Blocklisted and re-searching for ${f.entry}`, 'success');
@@ -2416,7 +2457,7 @@ class RepairManager {
         }
 
         window.decypharrUtils.createToast(`Deleting & re-searching ${items.length} file(s)…`, 'info');
-        let ok = 0, fail = 0;
+        let ok = 0, fail = 0, replaced = 0;
         for (const f of items) {
             try {
                 const res = await fetch(`${this.api}/overlay/research`, {
@@ -2424,6 +2465,7 @@ class RepairManager {
                     headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify({entry: f.entry, file: f.file, nzb_id: f.nzb_id, skip_repair: true}),
                 });
+                if (res.status === 409) { replaced++; this.overlaySelected.delete(this.overlayKey(f)); continue; }
                 if (!res.ok) throw new Error(await res.text() || `HTTP ${res.status}`);
                 ok++;
                 this.overlaySelected.delete(this.overlayKey(f));
@@ -2432,14 +2474,14 @@ class RepairManager {
                 console.error('Bulk delete & re-search failed for', f.file, e);
             }
         }
-        window.decypharrUtils.createToast(`Delete & re-search: ${ok} started, ${fail} failed`, fail ? 'warning' : 'success');
+        window.decypharrUtils.createToast(`Delete & re-search: ${ok} started, ${fail} failed` + (replaced ? `, ${replaced} skipped (replaced since the list loaded)` : ''), fail || replaced ? 'warning' : 'success');
         this.clearOverlaySelection();
         await this.loadOverlayFiles();
     }
 
     async runOverlayBulkResearch(items) {
         window.decypharrUtils.createToast(`Re-searching ${items.length} file(s)…`, 'info');
-        let ok = 0, fail = 0;
+        let ok = 0, fail = 0, replaced = 0;
         for (const f of items) {
             try {
                 const res = await fetch(`${this.api}/overlay/research`, {
@@ -2447,6 +2489,7 @@ class RepairManager {
                     headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify({entry: f.entry, file: f.file, nzb_id: f.nzb_id}),
                 });
+                if (res.status === 409) { replaced++; this.overlaySelected.delete(this.overlayKey(f)); continue; }
                 if (!res.ok) throw new Error(await res.text() || `HTTP ${res.status}`);
                 ok++;
                 this.overlaySelected.delete(this.overlayKey(f));
@@ -2455,7 +2498,7 @@ class RepairManager {
                 console.error('Bulk research failed for', f.file, e);
             }
         }
-        window.decypharrUtils.createToast(`Re-search: ${ok} started, ${fail} failed`, fail ? 'warning' : 'success');
+        window.decypharrUtils.createToast(`Re-search: ${ok} started, ${fail} failed` + (replaced ? `, ${replaced} skipped (replaced since the list loaded)` : ''), fail || replaced ? 'warning' : 'success');
         await this.loadOverlayFiles();
     }
 
@@ -2873,7 +2916,7 @@ class RepairManager {
                 const reason = c.reason ? `<div class="text-xs opacity-70">${this.escape(this.plexReapReasonLabel(c.reason))}</div>` : '';
                 const detail = c.detail ? `<div class="text-xs opacity-50 break-all">${this.escape(c.detail)}</div>` : '';
                 return `<tr>
-                    <td>${selectable ? `<input type="checkbox" class="checkbox checkbox-sm" data-rating-key="${this.escape(c.rating_key)}" ${checked}>` : ''}</td>
+                    <td>${selectable ? `<input type="checkbox" class="checkbox checkbox-sm" data-rating-key="${this.escapeAttr(c.rating_key)}" ${checked}>` : ''}</td>
                     <td class="text-sm">${this.escape(c.title)}</td>
                     <td class="text-xs">${this.escape(c.section_title)}</td>
                     <td class="font-mono text-xs break-all">${staleFiles.map((f) => this.escape(f.split('/').pop())).join('<br>')}</td>

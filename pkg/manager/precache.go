@@ -316,7 +316,7 @@ func (p *Precache) checkSessionProgress() {
 	}
 	threshold := int64(pc.ThresholdPercent())
 
-	p.plexChecker.refresh(cfg.Plex)
+	p.plexChecker.refresh(cfg.Plex, true)
 	for path, prog := range p.plexChecker.sessionProgress() {
 		if prog.duration <= 0 {
 			p.progressSkip(path, "zero-duration").Msg("progress trigger skipped: zero duration")
@@ -461,13 +461,8 @@ func (p *Precache) Observe(entry *storage.Entry, filename string, start, size in
 		return
 	}
 	cfg := p.cfg()
-	if !p.plexChecker.isPlexWatching(entry, filename) {
-		// Plex gate configured and this file isn't part of an active
-		// playing session (e.g. a library scan or thumbnail-generation
-		// read) - don't let it trigger a read-ahead burst.
-		p.logGateDeny(key, "plex_gate", entry.Name, filename)
-		return
-	}
+	// The cheap checks come before the Plex gate, so a read that could start
+	// nothing never asks it.
 	threshold := int64(cfg.ThresholdPercent())
 	if start*100 < size*threshold {
 		return
@@ -477,6 +472,18 @@ func (p *Precache) Observe(entry *storage.Entry, filename string, start, size in
 	// (which lands at ~99% of the file) from tripping read-ahead the way a real
 	// playback position would.
 	if start*100 > size*98 {
+		return
+	}
+	if p.triggeredAndWalked(key) {
+		return
+	}
+	// The marks below are claimed only after the gate: a scan read it denies
+	// must leave them for the file's real playback.
+	if !p.plexChecker.isPlexWatching(entry, filename) {
+		// Plex gate configured and this file isn't part of an active
+		// playing session (e.g. a library scan or thumbnail-generation
+		// read) - don't let it trigger a read-ahead burst.
+		p.logGateDeny(key, "plex_gate", entry.Name, filename)
 		return
 	}
 
@@ -508,6 +515,17 @@ func (p *Precache) tryMarkTriggered(key string) bool {
 	p.triggered[key] = now
 	p.pruneLocked(now)
 	return true
+}
+
+// triggeredAndWalked reports whether key already holds both the trigger and
+// the walk mark, so Observe has nothing left to start for it. It claims
+// nothing.
+func (p *Precache) triggeredAndWalked(key string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, triggered := p.triggered[key]
+	_, walked := p.walked[key]
+	return triggered && walked
 }
 
 // pruneLocked drops dedup entries older than precacheTriggeredTTL. Caller
@@ -595,20 +613,31 @@ func (p *Precache) keyPaused(infoHash, filename string) bool {
 	return ok
 }
 
+// unclaim forgets both of key's marks, for a read-ahead that was claimed but
+// returned without doing anything, so the file's next play starts one.
+func (p *Precache) unclaim(key string) {
+	p.mu.Lock()
+	delete(p.triggered, key)
+	delete(p.walked, key)
+	p.mu.Unlock()
+}
+
 // readAhead runs the aggressive read-ahead burst for one file, then checks
 // for damage it may have surfaced.
 func (p *Precache) readAhead(entry *storage.Entry, filename string, from, size int64) {
+	key := entry.InfoHash + ":" + filename
 	if p.manager.usenet == nil {
+		p.unclaim(key)
 		p.logger.Debug().Str("entry", entry.Name).Str("file", filename).
 			Msg("read-ahead precache skipped: usenet client not ready")
 		return
 	}
 	if p.keyPaused(entry.InfoHash, filename) {
-		p.logger.Debug().Str("entry", entry.Name).Str("file", filename).
-			Msg("read-ahead precache skipped: paused")
+		p.unclaim(key)
+		// Every read of a paused file now gets this far, so log it once.
+		p.logGateDeny(key+":paused", "paused", entry.Name, filename)
 		return
 	}
-	key := entry.InfoHash + ":" + filename
 	p.markInflight(key)
 	defer p.unmarkInflight(key)
 
@@ -708,10 +737,11 @@ func (p *Precache) readAhead(entry *storage.Entry, filename string, from, size i
 
 // stillWatched returns the check a read-ahead makes before each chunk (see
 // burstOpts.keep): it fails with errViewerLeft once Plex has shown no
-// session for the file for viewerLeftGrace. Plex is asked only before the
-// burst waits for its turn; with the turn in hand the session list is read
-// as it stands. Without the Plex gate, or while Plex is unreachable, it
-// never fails - there is no telling whether anyone is watching.
+// session for the file for viewerLeftGrace. The session list is always read
+// as it stands; a stale one starts a background refresh only before the
+// burst waits for its turn, not with the turn in hand. Without the Plex
+// gate, or while Plex is unreachable, it never fails - there is no telling
+// whether anyone is watching.
 func (p *Precache) stillWatched(entry *storage.Entry, filename string) func(holding bool) error {
 	watch := &viewerWatch{}
 	return func(holding bool) error {
@@ -734,8 +764,17 @@ func (p *Precache) playedBurstFile(entry *storage.Entry, filename string, from i
 	p.maybePrecacheNextEpisodes(entry, filename)
 }
 
-// onPlayedBurst runs playedBurst, or playedBurstFile when unset.
+// onPlayedBurst runs playedBurst, or playedBurstFile when unset. While
+// pre-cache is paused it gives the walk mark back instead: the pause skips
+// every episode of the walk, and a used-up mark kept the play after Resume
+// from moving the walk on.
 func (p *Precache) onPlayedBurst(entry *storage.Entry, filename string, from int64) {
+	if p.Paused() {
+		p.mu.Lock()
+		delete(p.walked, entry.InfoHash+":"+filename)
+		p.mu.Unlock()
+		return
+	}
 	if p.playedBurst != nil {
 		p.playedBurst(entry, filename, from)
 		return
@@ -1070,12 +1109,13 @@ type PurgeFailure struct {
 // still short of 1.0 (see EpisodeReadiness.CacheCoverage), groups them by
 // the (infoHash, entryName) cache directory they actually live in, and, when
 // execute is true, removes each directory once via
-// Repair.RemoveEntryCacheDir - the same path the stale-NZB sweep already
+// Repair.PurgeEntryCacheDir - the same path the stale-NZB sweep already
 // uses, so it keeps that path's safeguards (won't touch a directory another
-// healthy entry still shares, won't leave the configured cache root). A
-// directory with any file a burst is actively writing into (see
-// InflightHas) is always skipped, dry-run or not, so this is safe to call
-// while precache/read-ahead is running.
+// healthy entry still shares, won't leave the configured cache root), and
+// it evicts the directory's idle DFS cache items first. A directory with
+// any file a burst is actively writing into (see InflightHas) or any file
+// open in the DFS cache is always skipped, dry-run or not, so this is safe
+// to call while precache/read-ahead is running.
 //
 // execute=false previews what would be deleted without touching disk -
 // freedBytes is then the candidates' last-known CachedBytes rather than what
@@ -1118,9 +1158,12 @@ func (p *Precache) PurgeIncomplete(execute bool) (deleted, skippedInflight []str
 	}
 	p.readinessMu.Unlock()
 
+	use, _ := p.manager.MountManager().(dfsEntryCacheUse)
 	for _, gKey := range order {
 		g := groups[gKey]
-		if g.inflightAny {
+		// A file open in the DFS cache can't be evicted, so its directory
+		// is not removed: preview and execute both list it here.
+		if g.inflightAny || (use != nil && use.EntryCacheInUse(g.entryName)) {
 			skippedInflight = append(skippedInflight, g.entryName)
 			continue
 		}
@@ -1133,7 +1176,7 @@ func (p *Precache) PurgeIncomplete(execute bool) (deleted, skippedInflight []str
 			failed = append(failed, PurgeFailure{Name: g.entryName, Reason: "repair service unavailable"})
 			continue
 		}
-		freed, ok := p.manager.repair.RemoveEntryCacheDir(g.entryName, g.infoHash)
+		freed, ok := p.manager.repair.PurgeEntryCacheDir(g.entryName, g.infoHash)
 		if !ok {
 			failed = append(failed, PurgeFailure{Name: g.entryName, Reason: "could not be removed (shared with another entry, in use, or already gone)"})
 			continue

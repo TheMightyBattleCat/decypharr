@@ -3,34 +3,15 @@ package server
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"fmt"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/sirrobot01/decypharr/internal/config"
 )
 
-func (s *Server) skipAuthHandler(w http.ResponseWriter, r *http.Request) {
-	cfg := config.Get()
-	// Only allow skipping auth during initial setup (before setup is complete)
-	if err := cfg.SetupComplete(); err == nil {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
-	_, err := config.Update(func(next *config.Config) error {
-		if err := next.SetupComplete(); err == nil {
-			return fmt.Errorf("setup is already complete")
-		}
-		next.UseAuth = false
-		return nil
-	})
-	if err != nil {
-		s.logger.Error().Err(err).Msg("failed to save config")
-		http.Error(w, "failed to save config", http.StatusInternalServerError)
-		return
-	}
-	http.Redirect(w, r, "/", http.StatusSeeOther)
-}
+// errNoLogin: there is no stored login to put a new API token in.
+var errNoLogin = errors.New("no login is set up")
 
 // isValidAPIToken checks if the request contains a valid API token
 func (s *Server) isValidAPIToken(r *http.Request) bool {
@@ -66,22 +47,23 @@ func (s *Server) generateAPIToken() (string, error) {
 	return hex.EncodeToString(bytes), nil
 }
 
-// refreshAPIToken generates a new API token and saves it
-func (s *Server) refreshAPIToken() (string, error) {
+// refreshAPIToken generates a new API token and saves it. It also returns
+// the config it saved, whose session version the new token changed.
+func (s *Server) refreshAPIToken() (string, *config.Config, error) {
 	token, err := s.generateAPIToken()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	_, err = config.Update(func(next *config.Config) error {
+	updated, err := config.Update(func(next *config.Config) error {
 		auth := next.GetAuth()
 		if auth == nil {
-			return fmt.Errorf("authentication not configured")
+			return errNoLogin
 		}
 		auth.APIToken = token
 		return next.SaveAuth(auth)
 	})
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return token, nil
+	return token, updated, nil
 }

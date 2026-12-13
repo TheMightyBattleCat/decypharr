@@ -2,9 +2,7 @@ package manager
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/tls"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -19,7 +17,9 @@ import (
 	"github.com/go-co-op/gocron/v2"
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/logger"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/arr"
@@ -53,7 +53,6 @@ type Manager struct {
 	streamClient *http.Client
 
 	// Migration jobs tracking
-	migrationJobs   *xsync.Map[string, *storage.SwitcherJob]
 	refreshInterval time.Duration
 
 	config *config.Config
@@ -86,13 +85,8 @@ type Manager struct {
 	downloader *Downloader
 	usenet     *usenet.Usenet
 
-	// internalToken is a random, in-memory, per-process credential the repair
-	// sweep's ffprobe check presents to the WebDAV auth middleware instead of
-	// the user's WebDAV password: that password is only ever stored as a
-	// bcrypt hash, so there is no plaintext credential available to hand to an
-	// external process. Regenerated (and any prior value invalidated) on
-	// every restart; never persisted.
-	internalToken string
+	// mountRefresh refreshes the mount after entry-store changes.
+	mountRefresh *mountRefresher
 
 	// probeTokens are the per-probe bearer tokens our own ffprobe checks
 	// present on the internal WebDAV path (see probe_token.go).
@@ -127,6 +121,13 @@ type Manager struct {
 	// duplicate goroutines from processing the same entry when the scheduler
 	// re-fires before the previous pass has updated the queue row.
 	processingEntries *xsync.Map[string, struct{}]
+
+	// Finished downloads whose entry could not be written to the data
+	// disk: they stay queued and are tried again after a back-off.
+	entrySave entrySaveState
+
+	// failMu makes failEntry's read of the queue row and its write one step.
+	failMu sync.Mutex
 
 	// Set when restoreActiveDownloadJobs has resubmitted the persisted queue.
 	// Until then a Queued entry may still be waiting for its job.
@@ -163,26 +164,10 @@ type Manager struct {
 	padRangeCache sync.Map // nzbID+"\x00"+file -> padRangeCacheEntry
 }
 
-// New creates a new Manager instance
-func New() *Manager {
-	cfg := config.Get()
-	_logger := logger.New("manager")
-
-	if err := backup.ApplyPendingRestore(config.GetMainPath()); err != nil {
-		_logger.Error().Err(err).Msg("Failed to apply the pending database restore")
-		panic(fmt.Errorf("failed to apply pending database restore: %w", err))
-	}
-
-	strg, err := storage.NewStorage(filepath.Join(config.GetMainPath(), "db"))
-	if err != nil {
-		panic(fmt.Errorf("failed to create manager storage: %w", err))
-	}
-
-	// Initialize debrid registry
-	ctx := context.Background()
-
-	// Optimized transport for high-performance streaming with HTTP/2 multiplexing
-	// DNS resolver with caching
+// newStreamClient builds the client that reads file bytes from debrid
+// download hosts. Those are public CDNs, so their certificates are always
+// verified, whatever a debrid's tls_skip_verify says about its API.
+func newStreamClient() *http.Client {
 	dialer := &net.Dialer{
 		Timeout:   5 * time.Second,  // Fast connection timeout
 		KeepAlive: 30 * time.Second, // Keep connections alive
@@ -190,7 +175,6 @@ func New() *Manager {
 
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true,
 			MinVersion:         tls.VersionTLS12,
 			ClientSessionCache: tls.NewLRUClientSessionCache(200),
 		},
@@ -207,10 +191,32 @@ func New() *Manager {
 		ReadBufferSize:         32 << 10, // 32KB read buffer
 	}
 
-	streamClient := &http.Client{
+	return &http.Client{
 		Timeout:   0,
 		Transport: transport,
 	}
+}
+
+// New creates a new Manager instance. An error means the database could not
+// be restored or opened, and nothing is left running.
+func New() (*Manager, error) {
+	cfg := config.Get()
+	_logger := logger.New("manager")
+
+	if err := backup.ApplyPendingRestore(config.GetMainPath()); err != nil {
+		_logger.Error().Err(err).Msg("Failed to apply the pending database restore")
+		return nil, fmt.Errorf("failed to apply pending database restore: %w", err)
+	}
+
+	strg, err := storage.NewStorage(filepath.Join(config.GetMainPath(), "db"))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create manager storage: %w", err)
+	}
+
+	// Initialize debrid registry
+	ctx := context.Background()
+
+	streamClient := newStreamClient()
 
 	usenetTimeout, err := utils.ParseDuration(cfg.Usenet.ProcessingTimeout)
 	if err != nil {
@@ -221,7 +227,6 @@ func New() *Manager {
 		storage:                strg,
 		clients:                xsync.NewMap[string, debrid.Client](),
 		logger:                 _logger,
-		migrationJobs:          xsync.NewMap[string, *storage.SwitcherJob](),
 		config:                 cfg,
 		arr:                    arr.NewStorage(),
 		queue:                  newQueue(strg, cfg.RemoveStalledAfter),
@@ -232,25 +237,13 @@ func New() *Manager {
 		debridSpeedTestResults: xsync.NewMap[string, debridTypes.SpeedTestResult](),
 		activeStreams:          xsync.NewMap[string, *ActiveStream](),
 		processingEntries:      xsync.NewMap[string, struct{}](),
-		internalToken:          generateInternalToken(),
 		torrentSubmissions:     newTorrentSubmissionGate(torrentSubmissionDedupWindow),
-	}
-
-	if instance.internalToken == "" {
-		// Defense-in-depth: generateInternalToken only returns "" on a
-		// crypto/rand failure, which should never happen. If it does, the
-		// sweep's ffprobe reads carry no bearer, webdav.Handler.isInternalBearer
-		// never matches, and ContextForVerificationRead is never activated -
-		// so dead segments get papered over by padding/PAR2 during the very
-		// read meant to catch them. Fire loudly at startup rather than
-		// degrade sweep accuracy silently.
-		instance.logger.Warn().Msg("internal bearer token is empty; sweep ffprobe verification reads will not be identified as internal")
 	}
 
 	instance.init()
 
 	// Create migrator
-	return instance
+	return instance, nil
 }
 
 func (m *Manager) init() {
@@ -362,7 +355,9 @@ func (m *Manager) init() {
 	// Plex stale-version reaper (see plex_reap.go), consulting one Arr per
 	// distinct host so an Arr configured under two names is asked once.
 	m.plexReaper = NewPlexReaper(m.arr.DistinctByHost)
-	m.plexReaper.hold = m.PostRestoreHold
+	m.plexReaper.hold = func() bool {
+		return !m.destructiveGate(destructiveRequest{action: "Plex reap", quiet: true}).allowed()
+	}
 
 	// Scheduled per-Arr wanted search; registers its jobs in StartWorker.
 	m.wantedSearch = NewWantedSearch(m.scheduler, m.arr.Get)
@@ -398,6 +393,9 @@ func (m *Manager) initLinkService() {
 }
 
 func (m *Manager) initJobQueue() {
+	// A restart in the same process restores again: until it has, the
+	// stalled sweep must not run on the previous start's flag.
+	m.queueRestored.Store(false)
 	m.jobQueue = NewJobQueue(m.ctx, m.config.MaxActiveDownloads, m.processJob)
 	// Restore persisted active/queued downloads in the background. With large
 	// queues this re-parses thousands of NZBs over the network, and running it
@@ -457,13 +455,12 @@ func (m *Manager) processJob(ctx context.Context, job *Job) {
 		}
 		m.logger.Error().Err(err).Str("job_id", job.ID).Str("type", string(job.Type)).Msg("Active download failed")
 		if job.Entry != nil {
-			job.Entry.MarkAsError(err)
-			_ = m.queue.Update(job.Entry)
+			_ = m.failEntry(job.Entry, err)
 			// A failed import (commonly a body-dead re-grab rejected by the
 			// parser) means this release is done and blocklisted. Release any
 			// playback-repair cooldown for it so the next playback can trigger
 			// the next candidate immediately instead of waiting out the timer.
-			if m.repair != nil {
+			if m.repair != nil && customerror.ClassOf(err) != customerror.ClassLocal {
 				m.repair.ClearPlaybackRepairCooldown(job.Entry.Name)
 			}
 		}
@@ -650,6 +647,9 @@ func (m *Manager) Stop() error {
 
 	m.downloadTasks.Wait()
 
+	// No library-change refresh may reach a mount that is being stopped.
+	m.mountRefresh.stop()
+
 	// Downloads have saved their final or resumable state.
 	if m.mountManager != nil {
 		m.logger.Info().Msg("Stopping mount manager")
@@ -696,6 +696,13 @@ func (m *Manager) Stop() error {
 		m.repair.Stop()
 	}
 
+	// Repair was the last worker that notifies: send what is still queued.
+	// Reset relies on this to retire the old service before it builds a new
+	// one.
+	if m.Notifications != nil {
+		m.Notifications.Stop()
+	}
+
 	// Close storage
 	if m.storage != nil {
 		m.logger.Info().Msg("Closing storage database")
@@ -735,37 +742,6 @@ func (m *Manager) Reset() error {
 	return nil
 }
 
-func (m *Manager) GetStats() (map[string]any, error) {
-	count, err := m.storage.Count()
-	if err != nil {
-		return nil, err
-	}
-
-	diskSize := m.storage.DiskSize()
-	activeJobs := 0
-	completedJobs := 0
-	failedJobs := 0
-	m.migrationJobs.Range(func(_ string, job *storage.SwitcherJob) bool {
-		switch job.Status {
-		case storage.SwitcherStatusPending, storage.SwitcherStatusInProgress:
-			activeJobs++
-		case storage.SwitcherStatusCompleted:
-			completedJobs++
-		case storage.SwitcherStatusFailed, storage.SwitcherStatusCancelled:
-			failedJobs++
-		}
-		return true
-	})
-
-	return map[string]any{
-		"total_torrents": count,
-		"storage_stats":  map[string]any{"total_size": diskSize},
-		"active_jobs":    activeJobs,
-		"completed_jobs": completedJobs,
-		"failed_jobs":    failedJobs,
-	}, nil
-}
-
 func (m *Manager) IsReady() chan struct{} {
 	return m.ready
 }
@@ -776,24 +752,6 @@ func (m *Manager) Uptime() time.Duration {
 
 func (m *Manager) StartTime() time.Time {
 	return m.startTime
-}
-
-// InternalToken returns the process-lifetime bearer credential the WebDAV
-// auth middleware accepts in place of the (unrecoverable, bcrypt-hashed)
-// WebDAV password. Used by the repair sweep's ffprobe check to authenticate
-// its own reads when WebDAV auth is enabled.
-func (m *Manager) InternalToken() string {
-	return m.internalToken
-}
-
-// generateInternalToken creates a random, per-process token. Never persisted;
-// a fresh value is generated on every restart.
-func generateInternalToken() string {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		return ""
-	}
-	return hex.EncodeToString(b)
 }
 
 // CRUD operations
@@ -848,8 +806,17 @@ func (m *Manager) GetEntryByName(torrentName, filename string) (*storage.Entry, 
 
 func (m *Manager) AddOrUpdate(entry *storage.Entry, callback func(t *storage.Entry)) error {
 	entry.UpdatedAt = time.Now()
+	// A rename moves the entry's export folder: read the stored record
+	// first so its old folder's .strm files can be removed.
+	var before *storage.Entry
+	if m.strm != nil && config.Get().Strm.Active() {
+		before, _ = m.storage.Get(entry.InfoHash)
+	}
 	if err := m.storage.AddOrUpdate(entry); err != nil {
 		return err
+	}
+	if before != nil && before.GetFolder() != entry.GetFolder() {
+		m.strm.RemoveEntryAsync(before)
 	}
 	// Keep .strm files derived state: any post-completion update (repair,
 	// refresh, provider switch) re-syncs them. Cheap and idempotent.
@@ -939,8 +906,11 @@ func (m *Manager) deleteEntry(infohash string, removePlacements bool) error {
 		}
 	}
 
-	// Entry is gone for good - forget any library paths recorded for it.
-	m.arrLibraryMap.removeEntry(torr.Name)
+	// Entry is gone for good - forget the library paths it recorded, never
+	// a same-name twin's.
+	m.arrLibraryMap.removeEntry(torr.Name, torr.InfoHash, func() bool {
+		return m.entriesNamed(torr.GetFolder(), torr.InfoHash) > 0
+	})
 
 	if err := m.storage.Delete(infohash); err != nil {
 		return err
@@ -968,21 +938,41 @@ func (m *Manager) deleteEntry(infohash string, removePlacements bool) error {
 	return nil
 }
 
-func (m *Manager) DeleteTorrents(infohashes []string, removeFromDebrid bool) error {
-	for _, infohash := range infohashes {
-		if err := m.DeleteEntry(infohash, removeFromDebrid); err != nil {
-			return err
-		}
-	}
-	return nil
+// BatchDeleteResult says what DeleteTorrents did with each id it was given.
+type BatchDeleteResult struct {
+	Deleted  []string `json:"deleted"`
+	NotFound []string `json:"not_found"`
+	Failed   []string `json:"failed"`
 }
 
-func (m *Manager) GetMigrationJob(jobID string) (*storage.SwitcherJob, error) {
-	job, exists := m.migrationJobs.Load(jobID)
-	if !exists {
-		return nil, fmt.Errorf("migration job not found: %s", jobID)
+// DeleteTorrents deletes every listed entry. An id that is not stored, or one
+// that fails to delete, does not stop the ids after it.
+func (m *Manager) DeleteTorrents(infohashes []string, removeFromDebrid bool) BatchDeleteResult {
+	// Empty slices, not nil: the API answers [] rather than null.
+	res := BatchDeleteResult{Deleted: []string{}, NotFound: []string{}, Failed: []string{}}
+	for _, infohash := range infohashes {
+		err := m.deleteEntry(infohash, removeFromDebrid)
+		switch {
+		case err == nil:
+			res.Deleted = append(res.Deleted, infohash)
+		case errors.Is(err, appendstore.ErrKeyNotFound):
+			res.NotFound = append(res.NotFound, infohash)
+		default:
+			m.logger.Error().Err(err).Str("infohash", infohash).Msg("Failed to delete entry")
+			res.Failed = append(res.Failed, infohash)
+		}
 	}
-	return job, nil
+	// Once for the whole batch. A failed delete may have removed the entry
+	// before its error, so it counts too.
+	if len(res.Deleted)+len(res.Failed) > 0 {
+		m.InvalidateEntryCache()
+		go func() {
+			if err := m.RefreshMount(); err != nil {
+				m.logger.Error().Err(err).Msg("Mount refresh after entry deletion failed")
+			}
+		}()
+	}
+	return res
 }
 
 // SubmitJob submits an import to the unified active-download queue.
@@ -993,10 +983,6 @@ func (m *Manager) SubmitJob(job *Job) error {
 	return m.jobQueue.Submit(job)
 }
 
-// notifyOverlayFileFailed is the overlay store's failed-verdict callback
-// (see Usenet.SetOverlayFailedNotifier) - fired whenever a file's damage
-// freshly exceeds the padding caps (or it isn't a paddable container),
-// meaning it now needs a re-grab rather than continuing to play degraded.
 // repairStreamedFailure starts the playback repair for a file that just went
 // past the pad caps while someone streams it. A viewer's reads keep padding
 // past the caps (see overlay.DecideForViewer), so no read fails and the
@@ -1042,7 +1028,7 @@ func (m *Manager) repairStreamedFailure(nzoID, entryName, file string) {
 		cancel()
 		m.logger.Info().Err(err).Str("entry", entryName).Str("nzb_id", nzoID).Str("file", file).
 			Bool("acted", out.acted).Bool("retry", out.retry).Str("reason", out.reason).
-			Msg("Streamed file passed the pad caps; kept padding for the viewer and handed it to repair")
+			Msg("Streamed file has damage past the pad caps; handed it to repair")
 		if out.acted {
 			m.streamedRepaired.Store(key, time.Now())
 		}
@@ -1093,6 +1079,11 @@ func (m *Manager) onViewerPaddedFailedFile(nzoID, file string) {
 	}()
 }
 
+// notifyOverlayFileFailed is the overlay store's failed-verdict callback
+// (see Usenet.SetOverlayFailedNotifier) - fired whenever a file's damage
+// freshly exceeds the padding caps (or it isn't a paddable container). A
+// release with PAR2 gets a pass (failedFilePar2); otherwise the file needs a
+// re-grab rather than continuing to play degraded.
 func (m *Manager) notifyOverlayFileFailed(nzoID, file string) {
 	entryName := nzoID
 	if entry, err := m.GetEntry(nzoID); err == nil && entry != nil {
@@ -1102,12 +1093,48 @@ func (m *Manager) notifyOverlayFileFailed(nzoID, file string) {
 	// off this goroutine.
 	go m.repairStreamedFailure(nzoID, entryName, file)
 	go m.markHealthDirty(nzoID, "overlay_failed")
-	if m.Notifications == nil {
-		return
+	go func() {
+		par2 := m.failedFilePar2(nzoID, file)
+		if m.Notifications == nil {
+			return
+		}
+		msg := fmt.Sprintf("%q needs re-grab: %q has damage that playback padding cannot cover", entryName, file)
+		if par2 {
+			msg = fmt.Sprintf("%q: %q has damage that playback padding cannot cover; a PAR2 repair is queued", entryName, file)
+		}
+		m.Notifications.Notify(notifications.Event{
+			Type:    config.EventOverlayFileFailed,
+			Status:  "warning",
+			Message: msg,
+		})
+	}()
+}
+
+// failedFilePar2 queues the PAR2 pass for a file whose damage just went
+// past the pad caps (a dead article in its header region, say, fails the
+// read instead of padding it). It is the pass a padded read queues, with
+// the same gates (AutoEnqueue: par2_repair, par2_repair_mode, usable PAR2
+// data). repair_on_playback_failure gates only the re-grab: when it lets
+// repairStreamedFailure act, that route picks PAR2 itself when the release
+// has it, so nothing is queued here. Reports whether a PAR2 pass is queued,
+// running or about to be.
+func (m *Manager) failedFilePar2(nzoID, file string) bool {
+	p := m.par2Repair
+	if p == nil {
+		return false
 	}
-	m.Notifications.Notify(notifications.Event{
-		Type:    config.EventOverlayFileFailed,
-		Status:  "warning",
-		Message: fmt.Sprintf("%q needs re-grab: %q exceeded the playback-padding damage caps", entryName, file),
-	})
+	cfg := config.Get().Repair
+	if cfg.Enabled && cfg.AutoRepair && cfg.RepairOnPlaybackFailure && m.Streaming(nzoID, file) {
+		usable, _ := p.par2Usable(nzoID)
+		return usable
+	}
+	dead := 0
+	if m.usenet != nil {
+		if pending, err := m.usenet.OverlayPendingRepair(nzoID); err == nil {
+			for _, segs := range pending {
+				dead += len(segs)
+			}
+		}
+	}
+	return p.autoEnqueue(nzoID, dead)
 }

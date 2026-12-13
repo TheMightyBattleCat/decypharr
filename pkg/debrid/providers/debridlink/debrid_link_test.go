@@ -39,7 +39,7 @@ func TestTorrentResponses(t *testing.T) {
 				var torrent *types.Torrent
 				if list {
 					var torrents []*types.Torrent
-					torrents, err = provider.getTorrents(1, 100)
+					_, torrents, err = provider.getTorrents(1, 100)
 					if err == nil && len(torrents) == 1 {
 						torrent = torrents[0]
 					}
@@ -66,5 +66,46 @@ func TestTorrentResponses(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Pages end on one with no items, not on one with no finished torrent: a
+// page of torrents still downloading must not hide the older pages.
+func TestGetTorrentsReadsPastAPageWithNoFinishedTorrent(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	config.Get().AllowedExt = []string{"mkv"}
+	page := func(id string, status int) string {
+		return fmt.Sprintf(`{"id":%q,"hashString":"hash-%s","status":%d,"files":[{"id":"f-%s","name":"%s.mkv","size":1000,"downloadUrl":"https://files.example/%s"}]}`, id, id, status, id, id, id)
+	}
+	pages := map[string]string{
+		"0": `{"success":true,"value":[` + page("a", 100) + `]}`,
+		"1": `{"success":true,"value":[` + page("b", 4) + `]}`, // still downloading
+		"2": `{"success":true,"value":[` + page("c", 100) + `]}`,
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, ok := pages[r.URL.Query().Get("page")]
+		if !ok {
+			body = `{"success":true,"value":[]}`
+		}
+		fmt.Fprint(w, body)
+	}))
+	defer server.Close()
+	provider, err := New(config.Debrid{Name: "debridlink", APIKey: "token"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.Host = server.URL
+	got, err := provider.GetTorrents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]bool{}
+	for _, tr := range got {
+		ids[tr.Id] = true
+	}
+	if len(got) != 2 || !ids["a"] || !ids["c"] {
+		t.Fatalf("got %v, want the finished torrents a and c", ids)
 	}
 }

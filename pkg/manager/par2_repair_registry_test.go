@@ -139,6 +139,7 @@ func TestPar2RepairAutoEnqueueUsesTheUrgentLane(t *testing.T) {
 	enabled := true
 	cfg.Repair.Par2Repair = &enabled
 	cfg.Repair.Par2RepairMode = config.Par2RepairModeAutoAll
+	addBackfillableNZBs(t, p, "nzb1")
 
 	p.AutoEnqueue("nzb1", 5)
 
@@ -167,12 +168,17 @@ func TestPar2RepairAutoEnqueueDeferredWhileSweepActive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("overlay.NewStore: %v", err)
 	}
-	p.manager.usenet = usenet.NewWithOverlayForTest(overlayStore)
+	u, err := usenet.NewWithNZBStorageForTest(overlayStore)
+	if err != nil {
+		t.Fatalf("NewWithNZBStorageForTest: %v", err)
+	}
+	p.manager.usenet = u
 
 	cfg := config.Get()
 	enabled := true
 	cfg.Repair.Par2Repair = &enabled
 	cfg.Repair.Par2RepairMode = config.Par2RepairModeAutoAll
+	addBackfillableNZBs(t, p, "nzb1", "nzb3")
 
 	p.manager.usenet.OverlayMarkSweepEntry("nzb1")
 	p.AutoEnqueue("nzb1", 5)

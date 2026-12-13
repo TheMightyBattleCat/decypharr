@@ -89,6 +89,9 @@ func TestContentNamedMediaFilesSharingABaseNameStaySeparate(t *testing.T) {
 }
 
 // True parts of one file still join: a split .mkv.001/.mkv.002 is one file.
+// Part 2 is Unknown, as content detection passes it on (only part 1's bytes
+// look like media); TestSplitMediaPartsImportAsOneWholeFile runs the real
+// detection.
 func TestSplitMediaPartsStillJoin(t *testing.T) {
 	p := &NZBParser{logger: zerolog.Nop()}
 	groups := p.groupProcessedFiles([]contentResult{

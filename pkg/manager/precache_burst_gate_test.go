@@ -273,6 +273,76 @@ func TestBurstChunksBudgetEndsASlowBurst(t *testing.T) {
 	}
 }
 
+// failingSource fetches good chunks, then fails every fetch after them.
+type failingSource struct {
+	*scratchSource
+	good int
+}
+
+var errFetchFailed = errors.New("fetch failed")
+
+func (s *failingSource) ReadAheadRange(ctx context.Context, id, name string, off, length int64, c int) error {
+	if s.good == 0 {
+		return errFetchFailed
+	}
+	s.good--
+	return s.scratchSource.ReadAheadRange(ctx, id, name, off, length, c)
+}
+
+func (s *failingSource) ReadAhead(context.Context, string, string, int64, int) error {
+	return errFetchFailed
+}
+
+// A burst that ends on its deadline or an error reports only the chunks
+// whose fetch finished: the one that ended it is not counted as fetched.
+func TestBurstChunksDoNotCountAChunkThatFailed(t *testing.T) {
+	const filename = "film.mkv"
+	const size = 10 * burstSegSize
+
+	cases := []struct {
+		name    string
+		file    string // asked for; one the NZB lacks takes the plain read-ahead
+		src     burstSource
+		budget  time.Duration
+		wantErr error
+		want    int64
+	}{
+		{
+			name:    "deadline during the first chunk",
+			file:    filename,
+			src:     &slowSource{scratchSource: newScratchSource(filename, 10, 4), delay: time.Second},
+			budget:  20 * time.Millisecond,
+			wantErr: context.DeadlineExceeded,
+		},
+		{
+			name:    "error on the third chunk",
+			file:    filename,
+			src:     &failingSource{scratchSource: newScratchSource(filename, 10, 4), good: 2},
+			wantErr: errFetchFailed,
+			want:    2 * alignedChunk,
+		},
+		{
+			name:    "no segment map",
+			file:    "other.mkv",
+			src:     &failingSource{scratchSource: newScratchSource(filename, 10, 4)},
+			wantErr: errFetchFailed,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newDurableStore()
+			res, err := burstChunks(context.Background(), tc.src, store, store, "Entry", "hash", tc.file,
+				0, size, 4, burstChunk, zerolog.Nop(), burstOpts{budget: tc.budget})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if res.fetched != tc.want {
+				t.Fatalf("fetched = %d, want %d", res.fetched, tc.want)
+			}
+		})
+	}
+}
+
 // keep ending the burst stops it before the next chunk is fetched, hands
 // back the turn, and leaves what was already persisted.
 func TestBurstChunksStopWhenKeepFails(t *testing.T) {

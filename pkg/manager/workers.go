@@ -2,11 +2,13 @@ package manager
 
 import (
 	"context"
+	"strings"
 
 	"github.com/go-co-op/gocron/v2"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
+	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
 // runInitialCalls performs any initial calls of worker functions
@@ -15,6 +17,24 @@ func (m *Manager) runInitialCalls(ctx context.Context) {
 	go m.refreshDownloadLinks(ctx)
 	m.startDownloadTask(m.processQueuedEntries)
 	go m.syncAccounts()
+}
+
+// ownsDownload reports whether downloadID (an Arr queue item's downloadId)
+// is one of decypharr's downloads: an entry or a queued download with that
+// NZB ID or torrent hash. The Arr may report a torrent hash in upper case,
+// so the lower-case form is tried too. An unreadable store answers false.
+func (m *Manager) ownsDownload(downloadID string) bool {
+	id := strings.TrimSpace(downloadID)
+	if id == "" || m.storage == nil {
+		return false
+	}
+	for _, key := range []string{id, strings.ToLower(id)} {
+		if ok, err := m.storage.Exists(key); err == nil && ok {
+			return true
+		}
+	}
+	_, err := m.storage.GetQueued(id)
+	return err == nil
 }
 
 func (m *Manager) syncAccounts() {
@@ -39,10 +59,39 @@ func (m *Manager) refreshDownloadLinks(ctx context.Context) {
 	})
 }
 
+// defaultQueueProcessorInterval is the refresh_interval default (config.go).
+const defaultQueueProcessorInterval = "30s"
+
+// queueProcessorInterval returns the interval the queue-processing job runs
+// on: the configured one when the scheduler can use it (a duration above
+// zero, a clock time or a cron expression), otherwise the default with ok
+// false. Without the fallback a value such as "30" or "0s" left queued
+// downloads with no job to retry them.
+func queueProcessorInterval(configured string) (interval string, ok bool) {
+	if strings.TrimSpace(configured) == "" {
+		return defaultQueueProcessorInterval, true
+	}
+	if d, err := utils.ParseDuration(configured); err == nil {
+		if d > 0 {
+			return configured, true
+		}
+		return defaultQueueProcessorInterval, false
+	}
+	if _, err := utils.ConvertToJobDef(configured); err == nil {
+		return configured, true
+	}
+	return defaultQueueProcessorInterval, false
+}
+
 func (m *Manager) addQueueProcessorJob(ctx context.Context) error {
 	// This function is responsible for starting queue processing scheduled tasks
 
-	if jd, err := utils.ConvertToJobDef(m.config.RefreshInterval); err != nil {
+	interval, ok := queueProcessorInterval(m.config.RefreshInterval)
+	if !ok {
+		m.logger.Warn().Str("refresh_interval", m.config.RefreshInterval).Str("using", interval).
+			Msg("refresh_interval is not a duration above zero, a time or a cron expression; using the default")
+	}
+	if jd, err := utils.ConvertToJobDef(interval); err != nil {
 		m.logger.Error().Err(err).Msg("Failed to convert queue processing interval to job definition")
 	} else {
 		// Schedule the job
@@ -51,19 +100,21 @@ func (m *Manager) addQueueProcessorJob(ctx context.Context) error {
 		}), gocron.WithContext(ctx)); err != nil {
 			m.logger.Error().Err(err).Msg("Failed to create slots tracking job")
 		} else {
-			m.logger.Debug().Msgf("Queue processing job scheduled for every %s", m.config.RefreshInterval)
+			m.logger.Debug().Msgf("Queue processing job scheduled for every %s", interval)
 		}
 	}
 
-	if m.config.RemoveStalledAfter != "" {
+	if m.queue.RemovesStalled() {
 		// Stalled torrents removal job
 		if jd, err := utils.ConvertToJobDef("1m"); err != nil {
 			m.logger.Error().Err(err).Msg("Failed to convert remove stalled torrents interval to job definition")
 		} else {
 			// Schedule the job
 			if _, err := m.scheduler.NewJob(jd, gocron.NewTask(func() {
-				err := m.queue.DeleteStalled(func(infoHash string) bool {
-					return !m.queueRestored.Load() || m.jobQueue.FindJob(infoHash) != nil
+				err := m.queue.DeleteStalled(m.queueRestored.Load(), func(infoHash string) bool {
+					return m.jobQueue.FindJob(infoHash) != nil
+				}, func(t *storage.Entry) {
+					_ = m.RemoveFromProvider(t.GetActiveProvider())
 				})
 				if err != nil {
 					m.logger.Error().Err(err).Msg("Failed to process remove stalled torrents")
@@ -182,14 +233,28 @@ func (m *Manager) StartWorker(ctx context.Context) error {
 		}
 	}
 
+	// Daily retry of torrent entries marked Bad (all their re-inserts
+	// failed): a debrid may have the torrent cached again.
+	if m.fixer != nil {
+		if jd, err := utils.ConvertToJobDef(badEntryRetryTime); err != nil {
+			m.logger.Error().Err(err).Msg("Failed to convert bad entry retry time to job definition")
+		} else if _, err := m.scheduler.NewJob(jd, gocron.NewTask(func() {
+			m.retryBadEntries(ctx, badEntryRetryLimit)
+		}), gocron.WithContext(ctx), gocron.WithName("bad-entry-retry")); err != nil {
+			m.logger.Error().Err(err).Msg("Failed to create bad entry retry job")
+		} else {
+			m.logger.Debug().Msgf("Bad entry retry job scheduled daily at %s", badEntryRetryTime)
+		}
+	}
+
 	// Arr monitoring job
 	if jd, err := utils.ConvertToJobDef("10s"); err != nil {
 		m.logger.Error().Err(err).Msg("Failed to convert arr monitoring interval to job definition")
 	} else {
 		// Schedule the job
 		if _, err := m.scheduler.NewJob(jd, gocron.NewTask(func() {
-			// Reset invalid download links map at midnight CET
-			m.arr.Monitor()
+			// Clean up the Arr queues, acting only on decypharr's own downloads
+			m.arr.Monitor(m.ownsDownload)
 		}), gocron.WithContext(ctx)); err != nil {
 			m.logger.Error().Err(err).Msg("Failed to create arr monitoring job")
 		} else {

@@ -5,6 +5,7 @@ import (
 	"math"
 	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
@@ -82,6 +83,10 @@ type Entry struct {
 	UpdatedAt   time.Time  `msgpack:"updated_at" json:"updated_at"`                         // Last update time
 	CompletedAt *time.Time `msgpack:"completed_at,omitempty" json:"completed_at,omitempty"` // When completed
 	ImportedAt  *time.Time `msgpack:"imported_at,omitempty" json:"imported_at,omitempty"`   // When imported by Arr
+	// LastProgressAt is when the provider last reported a different
+	// progress for a queued download (zero: never; AddedOn stands in).
+	// remove_stalled_after measures a stalled download from it.
+	LastProgressAt time.Time `msgpack:"last_progress_at,omitempty" json:"last_progress_at,omitzero"`
 
 	// Import Request Data (for processing)
 	Action           config.DownloadAction `msgpack:"action,omitempty" json:"action,omitempty"`                       // symlink, download, strm none
@@ -700,6 +705,12 @@ func GetTorrentFolder(folderNaming config.WebDavFolderNaming, entry *Entry) stri
 		folder = entry.InfoHash
 	default:
 		folder = path.Clean(entry.Name)
+	}
+	// A folder must be one name the mount and WebDAV can list and open: an
+	// empty or dot name (path.Clean gives ".") or one holding '/' (stored
+	// before names were cleaned) uses the infohash instead.
+	if (folder == "." || folder == ".." || strings.Contains(folder, "/")) && entry.InfoHash != "" {
+		folder = entry.InfoHash
 	}
 	return folder
 }

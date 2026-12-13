@@ -21,12 +21,13 @@ import (
 // record for each, keyed by the infohash folder, plus health records for
 // the extra names given (entries the snapshot does not hold).
 func checkRepo(t *testing.T, dbFormat int, extraHealth ...string) string {
-	return checkRepoWith(t, dbFormat, true, extraHealth...)
+	return checkRepoWith(t, dbFormat, true, nil, extraHealth...)
 }
 
 // checkRepoWith is checkRepo; withConfig false leaves the config out of
-// the snapshot, as a database-only job saves it.
-func checkRepoWith(t *testing.T, dbFormat int, withConfig bool, extraHealth ...string) string {
+// the snapshot, as a database-only job saves it, and extraItems adds item
+// records no entry owns.
+func checkRepoWith(t *testing.T, dbFormat int, withConfig bool, extraItems []string, extraHealth ...string) string {
 	t.Helper()
 	config.SetConfigPath(t.TempDir())
 	t.Cleanup(config.Reset)
@@ -55,8 +56,13 @@ func checkRepoWith(t *testing.T, dbFormat int, withConfig bool, extraHealth ...s
 	if n := st.StoreCounts()["repair_state"]; n != 2+len(extraHealth) {
 		t.Fatalf("source has %d health records, want %d", n, 2+len(extraHealth))
 	}
-	if n := st.StoreCounts()["items"]; n != 2 {
-		t.Fatalf("source has %d items, want 2", n)
+	for _, name := range extraItems {
+		if err := st.UpdateItem(&storage.EntryItem{Name: name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := st.StoreCounts()["items"]; n != 2+len(extraItems) {
+		t.Fatalf("source has %d items, want %d", n, 2+len(extraItems))
 	}
 
 	dir := t.TempDir()
@@ -154,20 +160,62 @@ func TestCLIRestoreCheckKeepsHealthRecordsUnderSnapshotNaming(t *testing.T) {
 	}
 }
 
-// A health record whose entry is not in the snapshot is dropped by the
-// restore: the check says how many were kept and exits non-zero.
+// Item and health records whose entry is not in the snapshot are leftovers
+// the restore drops on purpose: the check counts them as notes and passes.
 func TestCLIRestoreCheckReportsDroppedHealthRecords(t *testing.T) {
-	repo := checkRepo(t, storage.DBFormat, "Ghost")
+	repo := checkRepoWith(t, storage.DBFormat, true, []string{"Gone"}, "Ghost", "Spook")
 	tmp, cwd := checkSandbox(t)
 
 	code, out, e := runCLI("restore", "--check", "--repo", repo)
+	if code != 0 {
+		t.Fatalf("exit %d, want 0\n%s%s", code, out, e)
+	}
+	for _, want := range []*regexp.Regexp{
+		row("items", 3, 2), row("health records", 4, 2),
+		regexp.MustCompile(`(?m)^note: dropped 1 item records whose entry is not in the snapshot$`),
+		regexp.MustCompile(`(?m)^note: dropped 2 health records whose entry is not in the snapshot$`),
+		regexp.MustCompile(`(?m)^result: ok$`),
+	} {
+		if !want.MatchString(out) {
+			t.Fatalf("output lacks %s:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "mismatch") {
+		t.Fatalf("reported a mismatch:\n%s", out)
+	}
+	assertEmpty(t, "system temp folder", tmp)
+	assertEmpty(t, "working folder", cwd)
+}
+
+// Leftover drops do not hide a real loss: a snapshot whose records do not
+// add up still fails the check.
+func TestCLIRestoreCheckStillFailsOnALossBesideDrops(t *testing.T) {
+	dir := checkRepo(t, storage.DBFormat, "Ghost")
+	ctx := context.Background()
+	repo, err := backup.OpenRepo(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := repo.ReadSnapshot(ctx, "20260101-000000-check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := snap.Components[backup.ComponentDB]
+	db.Records++
+	snap.Components[backup.ComponentDB] = db
+	snap.ID = "20260102-000000-check"
+	if err := repo.WriteSnapshot(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	tmp, cwd := checkSandbox(t)
+
+	code, out, e := runCLI("restore", "--check", snap.ID, "--repo", dir)
 	if code != 1 {
 		t.Fatalf("exit %d, want 1\n%s%s", code, out, e)
 	}
 	for _, want := range []*regexp.Regexp{
-		row("health records", 3, 2),
-		regexp.MustCompile(`(?m)^mismatch: health records: 2 of 3 kept$`),
 		regexp.MustCompile(`(?m)^note: dropped 1 health records whose entry is not in the snapshot$`),
+		regexp.MustCompile(`(?m)^mismatch: the snapshot recorded 8 records but holds 7$`),
 		regexp.MustCompile(`(?m)^result: MISMATCH$`),
 	} {
 		if !want.MatchString(out) {
@@ -214,7 +262,7 @@ func TestCLIRestoreCheckRefusesDataFolderOptions(t *testing.T) {
 // folders, but a database-only restore runs under the install's own naming,
 // so the check notes it and does not fail.
 func TestCLIRestoreCheckNotesUnknownNamingWithoutConfig(t *testing.T) {
-	repo := checkRepoWith(t, storage.DBFormat, false)
+	repo := checkRepoWith(t, storage.DBFormat, false, nil)
 	tmp, cwd := checkSandbox(t)
 
 	code, out, e := runCLI("restore", "--check", "--repo", repo)
@@ -225,6 +273,7 @@ func TestCLIRestoreCheckNotesUnknownNamingWithoutConfig(t *testing.T) {
 		row("items", 2, 2), row("health records", 2, 2),
 		regexp.MustCompile(`folder_naming "filename", the snapshot has no config.json, so the default`),
 		regexp.MustCompile(`(?m)^note: 2 entries would open blank under folder_naming "filename"; the snapshot has no config.json`),
+		regexp.MustCompile(`(?m)^entries indexed under a folder with no item record \(2\):\n  One \(aaa\)\n  Two \(bbb\)$`),
 		regexp.MustCompile(`(?m)^result: ok$`),
 	} {
 		if !want.MatchString(out) {

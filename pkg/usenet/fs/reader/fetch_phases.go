@@ -2,9 +2,14 @@ package reader
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/sirrobot01/decypharr/internal/nntp"
 )
 
 // Where a slow segment fetch spent its time. A playback stall is logged as
@@ -30,6 +35,57 @@ type fetchPhases struct {
 	exec     time.Duration // the whole ExecuteWithFailover call
 	onConn   time.Duration // holding a connection, over every provider tried
 	store    time.Duration // of onConn: writing the article into the scratch cache
+	tries    []fetchTry    // each provider asked, in order (at most maxFetchTries)
+}
+
+// fetchTry is one provider's turn at a fetch: who, how long it held the
+// connection, and what it answered. On 2026-12-13, 25 slow fetches spent
+// 10.0-10.9 s in "server" with no error, and the line could not say whether
+// that was one slow provider or a quick 430 followed by a slow failover.
+type fetchTry struct {
+	host    string
+	took    time.Duration
+	outcome string
+}
+
+// maxFetchTries caps the provider turns one fetch records. Eleven providers
+// with retries can take more turns than are useful on one log line.
+const maxFetchTries = 8
+
+// noteTry records one provider's turn.
+func (p *fetchPhases) noteTry(host string, took time.Duration, err error) {
+	if len(p.tries) >= maxFetchTries {
+		return
+	}
+	p.tries = append(p.tries, fetchTry{host: host, took: took, outcome: tryOutcome(err)})
+}
+
+// tryOutcome names a provider's answer briefly: "ok", the NNTP error type,
+// "timeout" or "cancelled" for the fetch's own context, else "error".
+func tryOutcome(err error) string {
+	var nntpErr *nntp.Error
+	switch {
+	case err == nil:
+		return "ok"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.As(err, &nntpErr):
+		return strings.ToLower(nntpErr.Type.String())
+	default:
+		return "error"
+	}
+}
+
+// triesField formats the provider turns for the log line, e.g.
+// "news.example.com 0.04s article_not_found, other.example.net 10.41s ok".
+func (p fetchPhases) triesField() string {
+	parts := make([]string, len(p.tries))
+	for i, t := range p.tries {
+		parts[i] = fmt.Sprintf("%s %.2fs %s", t.host, t.took.Seconds(), t.outcome)
+	}
+	return strings.Join(parts, ", ")
 }
 
 // total is the fetch's time from asking for a slot to the article stored.
@@ -111,6 +167,7 @@ func (sf *SegmentFetcher) noteSlowFetch(ctx context.Context, segIdx int, p fetch
 		Dur("connect", p.connect()).
 		Dur("server", p.server()).
 		Dur("store", p.store).
+		Str("tries", p.triesField()).
 		Int64("slow_since_last", skipped)
 	if err != nil {
 		ev = ev.Err(err)

@@ -32,22 +32,48 @@ var mediaExtensions = func() map[string]struct{} {
 	return m
 }()
 
+// RemoveInvalidChars cleans a release or file name into one path element:
+// '/' and '\' become '-' (so "AC/DC" reads "AC-DC"), and control characters
+// and <>:"|?* are dropped. It does not handle "." or ".."; see
+// PathElementName for that.
 func RemoveInvalidChars(value string) string {
 	return strings.Map(func(r rune) rune {
-		if r == filepath.Separator || r == ':' {
-			return r
+		if r == '/' || r == '\\' {
+			return '-'
 		}
-		if filepath.IsAbs(string(r)) {
-			return r
-		}
-		if strings.ContainsRune(filepath.VolumeName("C:"+string(r)), r) {
-			return r
-		}
-		if r < 32 || strings.ContainsRune(`<>:"/\|?*`, r) {
+		if r < 32 || strings.ContainsRune(`<>:"|?*`, r) {
 			return -1
 		}
 		return r
 	}, value)
+}
+
+// PathElementName makes name safe to use as one folder name inside a
+// category folder: invalid characters are cleaned as in RemoveInvalidChars
+// and leading dots are stripped, so "..", "." and "../x" can never name the
+// category folder or anything above it. It returns fallback when nothing is
+// left.
+func PathElementName(name, fallback string) string {
+	name = strings.TrimLeft(strings.TrimSpace(RemoveInvalidChars(name)), ".")
+	if strings.TrimSpace(name) == "" {
+		return fallback
+	}
+	return name
+}
+
+// IsPathElement reports whether s is exactly one plain path element: not
+// empty, not "." or "..", with no '/' or '\' and no control character.
+// Categories must pass it, since they are joined into download_folder.
+func IsPathElement(s string) bool {
+	if s == "" || s == "." || s == ".." || strings.TrimSpace(s) != s {
+		return false
+	}
+	for _, r := range s {
+		if r == '/' || r == '\\' || r < 32 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func RemoveExtension(value string) string {

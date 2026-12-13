@@ -330,7 +330,7 @@ const durableBurstChunk = reader.BurstChunkBytes
 
 // burstResult is what burstToDurable did.
 type burstResult struct {
-	fetched       int64         // bytes of chunks fetched over NNTP
+	fetched       int64         // bytes of chunks whose NNTP fetch finished
 	skipped       int64         // bytes of chunks the durable cache already held
 	segmentsTotal int           // segments in the file; 0 when nothing was persisted
 	queued        time.Duration // time spent waiting for a turn behind other bursts
@@ -379,8 +379,12 @@ func (p *Precache) burstToDurable(ctx context.Context, entry *storage.Entry, fil
 	if writer == nil {
 		ctx, cancel := opts.withBudget(ctx)
 		defer cancel()
-		return burstResult{fetched: max(fileSize-from, 0)},
-			p.manager.usenet.ReadAhead(ctx, entry.InfoHash, filename, from, concurrency)
+		var res burstResult
+		err := p.manager.usenet.ReadAhead(ctx, entry.InfoHash, filename, from, concurrency)
+		if err == nil {
+			res.fetched = max(fileSize-from, 0)
+		}
+		return res, err
 	}
 	return burstChunks(ctx, p.manager.usenet, writer, p.cachePresence(), entry.Name, entry.InfoHash, filename,
 		from, fileSize, concurrency, durableBurstChunk, p.logger, opts)
@@ -421,10 +425,13 @@ func burstChunks(ctx context.Context, src burstSource, writer dfsCacheRangeWrite
 		file = nzb.GetFileByName(filename)
 	}
 	if file == nil {
-		res.fetched = max(fileSize-from, 0)
 		ctx, cancel := opts.withBudget(ctx)
 		defer cancel()
-		return res, src.ReadAhead(ctx, infoHash, filename, from, concurrency)
+		err := src.ReadAhead(ctx, infoHash, filename, from, concurrency)
+		if err == nil {
+			res.fetched = max(fileSize-from, 0)
+		}
+		return res, err
 	}
 	res.segmentsTotal = len(file.Segments)
 
@@ -480,7 +487,9 @@ func burstChunks(ctx context.Context, src burstSource, writer dfsCacheRangeWrite
 			}
 			start := time.Now()
 			err := src.ReadAheadRange(chunkCtx, infoHash, filename, off, n, concurrency)
-			res.fetched += n
+			if err == nil {
+				res.fetched += n
+			}
 			res.persist.add(persistSegments(chunkCtx, src, writer, have, entryName, infoHash, filename, file, fileSize, off, off+n, log))
 			active += time.Since(start)
 			return err

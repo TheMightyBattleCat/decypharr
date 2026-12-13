@@ -48,8 +48,11 @@ func TestRepairBrokenHoldsTheReleasesRegrabClaim(t *testing.T) {
 				t.Fatal("setup: claim refused")
 			}
 
-			repair.repairBroken(context.Background(), &storage.RepairRun{}, brokenHealthsFor("nzb-dead"), automatic)
+			acted := repair.repairBroken(context.Background(), &storage.RepairRun{}, brokenHealthsFor("nzb-dead"), automatic)
 
+			if acted["Entry"] {
+				t.Fatal("an entry left to another re-grab was reported acted on")
+			}
 			if n := fake.count("POST /api/v3/history/failed/"); n != 0 {
 				t.Fatalf("blocklist calls %d under another re-grab's claim, want 0 (calls %v)", n, fake.calls)
 			}
@@ -68,8 +71,11 @@ func TestRepairBrokenHoldsTheReleasesRegrabClaim(t *testing.T) {
 			repair := newTestRepairForFix(t)
 			repair.manager.arr.AddOrUpdate(arr.New("radarr", srv.URL, "token", false, nil, "", ""))
 
-			repair.repairBroken(context.Background(), &storage.RepairRun{}, brokenHealthsFor("nzb-dead"), automatic)
+			acted := repair.repairBroken(context.Background(), &storage.RepairRun{}, brokenHealthsFor("nzb-dead"), automatic)
 
+			if !acted["Entry"] {
+				t.Fatal("a healed entry was not reported acted on")
+			}
 			if n := fake.count("POST /api/v3/history/failed/9"); n != 1 {
 				t.Fatalf("blocklist calls %d, want the heal to run once (calls %v)", n, fake.calls)
 			}
@@ -139,4 +145,79 @@ func TestRegrabStickyFailedHoldsTheReleasesRegrabClaim(t *testing.T) {
 			t.Fatal("re-grab claim left behind")
 		}
 	})
+}
+
+// A stored terminal PAR2 state does not let a heal take the claim from a
+// live one: a manual pass started after that verdict runs while the state
+// still reads terminal, and a re-grab in flight owns the release too. The
+// heal (FixBroken, the stop-schedule pass, the sweep's routeAutoRepair)
+// defers: no Arr call, and the live claim is kept.
+func TestRepairBrokenTerminalStateNeverTakesALiveClaim(t *testing.T) {
+	claims := []struct {
+		name string
+		take func(*repairHandlerRegistry)
+		want repairHandlerKind
+	}{
+		{"running manual PAR2 pass", func(reg *repairHandlerRegistry) {
+			reg.SetUnlessRegrab("nzb-dead", handlerPar2Queued) // RunNow's claim
+			reg.EnsurePar2Running("nzb-dead")
+		}, handlerPar2Running},
+		{"queued PAR2 pass", func(reg *repairHandlerRegistry) {
+			reg.SetUnlessRegrab("nzb-dead", handlerPar2Queued)
+		}, handlerPar2Queued},
+		{"re-grab in flight", func(reg *repairHandlerRegistry) {
+			reg.TryAcquire("nzb-dead", handlerRegrab)
+		}, handlerRegrab},
+	}
+	for _, c := range claims {
+		setup := func(t *testing.T) (*Repair, *fakeRadarr) {
+			fake := &fakeRadarr{historyID: map[string]int{"1": 9}}
+			srv := httptest.NewServer(fake)
+			t.Cleanup(srv.Close)
+			repair := newTestRepairForFix(t)
+			repair.manager.arr.AddOrUpdate(arr.New("radarr", srv.URL, "token", false, nil, "", ""))
+			if err := repair.manager.storage.SavePar2RepairState(&storage.Par2RepairState{NzbID: "nzb-dead", Terminal: true}); err != nil {
+				t.Fatalf("SavePar2RepairState: %v", err)
+			}
+			c.take(repair.handlers)
+			return repair, fake
+		}
+		checkKept := func(t *testing.T, repair *Repair) {
+			t.Helper()
+			kind, terminal, exists := repair.handlers.State("nzb-dead")
+			if !exists || terminal || kind != c.want {
+				t.Fatalf("claim after: kind=%v terminal=%v exists=%v, want the live %v claim kept", kind, terminal, exists, c.want)
+			}
+		}
+		for _, automatic := range []bool{false, true} {
+			name := "FixBroken"
+			if automatic {
+				name = "stop-schedule pass"
+			}
+			t.Run(c.name+": "+name, func(t *testing.T) {
+				repair, fake := setup(t)
+
+				repair.repairBroken(context.Background(), &storage.RepairRun{}, brokenHealthsFor("nzb-dead"), automatic)
+
+				if n := fake.count("POST /api/v3/history/failed/"); n != 0 {
+					t.Fatalf("blocklist calls %d under a live claim, want 0 (calls %v)", n, fake.calls)
+				}
+				if n := fake.count("DELETE "); n != 0 {
+					t.Fatalf("delete calls %d under a live claim, want 0 (calls %v)", n, fake.calls)
+				}
+				checkKept(t, repair)
+			})
+		}
+		t.Run(c.name+": sweep", func(t *testing.T) {
+			repair, _ := setup(t)
+			entry := &storage.Entry{InfoHash: "nzb-dead", Name: "Entry"}
+
+			res := repair.routeAutoRepair(entry, fileResult{})
+
+			if res.broken || res.reason != "usenet_segment_missing_deferred" {
+				t.Fatalf("sweep result broken=%v reason=%q, want deferred to the live claim", res.broken, res.reason)
+			}
+			checkKept(t, repair)
+		})
+	}
 }

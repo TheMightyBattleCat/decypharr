@@ -63,7 +63,7 @@ func TestApplySweepPar2ResultClearsOnlyRepairedMissingSegments(t *testing.T) {
 			}
 			var mu sync.Mutex
 			run := &storage.RepairRun{}
-			credited, resolved := repair.applySweepPar2Result(run, &mu, "Pack", h, map[string]struct{}{hash: {}}, pendingAfter)
+			credited, resolved := repair.applySweepPar2Result(run, &mu, "Pack", h, map[string]struct{}{hash: {}}, nil, pendingAfter)
 
 			if resolved {
 				t.Fatal("resolved = true, want false: a file is still broken")
@@ -122,7 +122,7 @@ func TestApplySweepPar2ResultResolvesWhenAllRepaired(t *testing.T) {
 		return map[string][]overlay.DeadSegment{"S01E03.mkv": nil}, nil
 	}
 	var mu sync.Mutex
-	credited, resolved := repair.applySweepPar2Result(&storage.RepairRun{}, &mu, "Pack", h, map[string]struct{}{hash: {}}, pendingAfter)
+	credited, resolved := repair.applySweepPar2Result(&storage.RepairRun{}, &mu, "Pack", h, map[string]struct{}{hash: {}}, nil, pendingAfter)
 	if !credited || !resolved {
 		t.Fatalf("credited=%v resolved=%v, want both true", credited, resolved)
 	}

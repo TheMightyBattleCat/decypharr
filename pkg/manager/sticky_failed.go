@@ -106,7 +106,10 @@ func decideStickyFailedAction(par2Usable bool, sampleResult usenet.SampleVerdict
 // When PAR2 is usable, this returns (res, false) unchanged — the existing
 // playback-triggered PAR2 path handles it.
 //
-// Returns (res, true) when this call fully decided the file's outcome.
+// Returns (res, true) when this call fully decided the file's outcome. An
+// inconclusive sample, or a clean one that did not reach the recorded dead
+// segments, returns false: the file is never reported healthy on STAT alone
+// while its verdict is failed, so the decode check decides.
 func (r *Repair) reconcileStickyFailed(ctx context.Context, c *candidate, entry *storage.Entry, name string, res fileResult) (fileResult, bool) {
 	if !res.healthy || r.manager.usenet == nil {
 		return res, false
@@ -114,6 +117,16 @@ func (r *Repair) reconcileStickyFailed(ctx context.Context, c *candidate, entry 
 	nzbID := entry.InfoHash
 	if r.manager.usenet.OverlayVerdict(nzbID, name) != overlay.VerdictFailed {
 		return res, false
+	}
+	// Once the sweep brake holds, the sample's BODY reads are the traffic
+	// the brake stops, and no heal could follow them. The file is left as
+	// it is (still failed) and reported not checked, as probeFile does.
+	if sweepBrakeFrom(ctx).holding() {
+		res.healthy = false
+		res.reason = reasonSweepBrakeHolding
+		r.logger.Debug().Str("entry", entry.Name).Str("file", name).
+			Msg("Repair: sweep brake holding; sticky-failed file not sampled")
+		return res, true
 	}
 	// Failed with every dead segment patched: PAR2 already repaired it, so
 	// there is nothing to sample and nothing to re-grab.
@@ -175,18 +188,22 @@ func (r *Repair) reconcileStickyFailed(ctx context.Context, c *candidate, entry 
 	case stickyFailedClear:
 		if sampleResult.RecordedDeadRecovered == 0 && len(r.recordedDeadIndices(nzbID, name)) > 0 {
 			r.logger.Info().Str("entry", entry.Name).Str("file", name).
-				Msg("Repair: sticky-failed sample clean but recorded dead not all recovered, inconclusive")
-			return res, true
+				Msg("Repair: sticky-failed sample clean but recorded dead not all recovered; left to the decode check")
+			return res, false
 		}
 		r.clearStickyFailed(entry, name, nzbID)
 		return res, true
 	case stickyFailedRegrab:
 		return r.regrabStickyFailed(ctx, c, entry, name, res), true
 	default:
+		// One or two dead articles leave the sample inconclusive (broken
+		// needs three), yet the file fails every play. Not decided here:
+		// the decode check reads it, and its dead-segment signal turns a
+		// 430 into a broken verdict.
 		r.logger.Info().Str("entry", entry.Name).Str("file", name).
 			Str("verdict", string(sampleResult.Verdict)).
-			Msg("Repair: sticky-failed sample inconclusive, no action")
-		return res, true
+			Msg("Repair: sticky-failed sample inconclusive; left to the decode check")
+		return res, false
 	}
 }
 

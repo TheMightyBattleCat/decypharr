@@ -2,6 +2,7 @@ package decypharr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -21,6 +22,9 @@ import (
 	"github.com/sirrobot01/decypharr/pkg/share"
 	"github.com/sirrobot01/decypharr/pkg/version"
 )
+
+// ErrNotStarted marks an error Start returned before any service ran.
+var ErrNotStarted = errors.New("decypharr could not start")
 
 func Start(ctx context.Context) error {
 	// Start the global cached time updater to reduce time.Now() syscall overhead
@@ -43,7 +47,10 @@ func Start(ctx context.Context) error {
 		}
 	}
 
-	mgr := manager.New()
+	mgr, err := manager.New()
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrNotStarted, err)
+	}
 
 	svcCtx, cancelSvc := context.WithCancel(ctx)
 	defer cancelSvc()

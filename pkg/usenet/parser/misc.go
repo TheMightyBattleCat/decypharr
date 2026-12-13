@@ -2,12 +2,16 @@ package parser
 
 import (
 	"fmt"
+	"hash/crc32"
 	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/text/encoding/charmap"
 
 	"github.com/Tensai75/nzbparser"
 	"github.com/sirrobot01/decypharr/internal/utils"
@@ -204,16 +208,23 @@ func getGroupsList(groups map[string]struct{}) []string {
 	return result
 }
 
+// determineNZBName names a release after its NZB filename (without the
+// extension), else the NZB's Name or title meta. The name becomes a folder
+// inside the category folder, so it is cleaned to one path element ('/'
+// and '\' become '-', leading dots go): "AC/DC.nzb" names "AC-DC" and
+// a source left empty (as "..nzb" is) falls to the next. It returns "" when
+// none gives a usable name; Parse then uses the NZB's ID.
 func determineNZBName(filename string, meta map[string]string) string {
 	// Prefer filename if it exists
 	if filename != "" {
 		filename = strings.TrimSuffix(filename, filepath.Ext(filename))
-	} else if name := meta["Name"]; name != "" {
-		filename = name
-	} else if title := meta["title"]; title != "" {
-		filename = title
 	}
-	return utils.RemoveInvalidChars(filename)
+	for _, candidate := range []string{filename, meta["Name"], meta["title"]} {
+		if name := utils.PathElementName(candidate, ""); name != "" {
+			return name
+		}
+	}
+	return ""
 }
 
 func determineExtension(group *FileGroup) string {
@@ -300,11 +311,23 @@ func getNZBSegments(index int, file nzbparser.NzbFile, group *FileGroup) (int64,
 			}
 
 			if isSizeMismatch {
-				// Fallback: estimate from encoded bytes
-				segSize = int64(float64(segment.Bytes) * 0.97)
+				// Fallback: estimate from encoded bytes. A bytes attribute of
+				// zero or less is unknown, which leaves nothing to size the
+				// article by.
+				segSize = 0
+				if segment.Bytes > 0 {
+					segSize = int64(float64(segment.Bytes) * 0.97)
+				}
 			} else {
 				segSize = fileSize - fullSegsSize
 			}
+		}
+		// An article of no length or less (a negative bytes attribute, or an
+		// NZB listing more articles than the yEnc size holds) would store an
+		// end before its start and a wrong file size. Reject the file rather
+		// than floor it into a layout that does not match the posting.
+		if segSize < 1 {
+			return 0, nil
 		}
 		seg := storage.NZBSegment{
 			Number:      segment.Number,
@@ -313,6 +336,7 @@ func getNZBSegments(index int, file nzbparser.NzbFile, group *FileGroup) (int64,
 			StartOffset: currentOffset,
 			EndOffset:   currentOffset + segSize - 1,
 			Group:       group.BaseName,
+			PostedFile:  index + 1,
 		}
 
 		// Normalize to the range base so 0- and 1-indexed numbering both map
@@ -409,11 +433,7 @@ func buildExtractedArchiveFiles(
 		if info.InternalPath == "" {
 			info.InternalPath = NormalizeArchivePath(info.FileName)
 		}
-		name := info.FileName
-		if name == "" {
-			name = group.BaseName
-		}
-		name = utils.RemoveInvalidChars(name)
+		name := SafeFileName(info.FileName, group.BaseName)
 
 		// Use pre-sliced segments if available, otherwise slice based on offset
 		var segments []storage.NZBSegment
@@ -449,6 +469,45 @@ func buildExtractedArchiveFiles(
 	}
 
 	return files
+}
+
+// SafeFileName makes a file name taken from inside an NZB (a subject, a
+// yEnc name=, an archive member, a name recovered from PAR2) one valid
+// path element, since callers join it onto the release folder. Bytes that
+// are not UTF-8 are read as Windows-1252, control characters are dropped,
+// '/' and '\' are replaced and leading dots and spaces are stripped, so
+// "../x" and ".." can never leave the release folder. When nothing is
+// left it uses fallback, cleaned the same way, and then a name made from
+// a checksum of the original, so two such files still get two names.
+func SafeFileName(name, fallback string) string {
+	if s := cleanFileName(name); s != "" {
+		return s
+	}
+	if s := cleanFileName(fallback); s != "" {
+		return s
+	}
+	return fmt.Sprintf("file-%08x", crc32.ChecksumIEEE([]byte(name)))
+}
+
+func cleanFileName(name string) string {
+	if !utf8.ValidString(name) {
+		if s, err := charmap.Windows1252.NewDecoder().String(name); err == nil {
+			name = s
+		} else {
+			name = strings.ToValidUTF8(name, "\uFFFD")
+		}
+	}
+	name = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, name)
+	name = utils.PathElementName(name, "")
+	if name == "." || name == ".." {
+		return ""
+	}
+	return name
 }
 
 func NormalizeArchivePath(name string) string {

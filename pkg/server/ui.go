@@ -5,15 +5,17 @@ import (
 	"net/http"
 
 	json "github.com/bytedance/sonic"
+	"github.com/gorilla/sessions"
 
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/utils"
 	"golang.org/x/crypto/bcrypt"
 )
 
 func (s *Server) LoginHandler(w http.ResponseWriter, r *http.Request) {
 	cfg := config.Get()
 	if cfg.NeedsAuth() {
-		http.Redirect(w, r, "/register", http.StatusSeeOther)
+		s.redirect(w, r, "/register", http.StatusSeeOther)
 		return
 	}
 	if r.Method == "GET" {
@@ -41,29 +43,16 @@ func (s *Server) LoginHandler(w http.ResponseWriter, r *http.Request) {
 
 	if config.VerifyAuth(credentials.Username, credentials.Password) {
 		session, _ := s.cookie.Get(r, "auth-session")
-		session.Values["authenticated"] = true
-		session.Values["username"] = credentials.Username
-		session.Values["auth_version"] = sessionVersion(cfg)
-		if err := session.Save(r, w); err != nil {
+		startSession(session, credentials.Username, cfg)
+		if err := s.saveSession(w, r, session); err != nil {
 			http.Error(w, "Error saving session", http.StatusInternalServerError)
 			return
 		}
-		http.Redirect(w, r, "/", http.StatusSeeOther)
+		s.redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
 
 	http.Error(w, "Invalid credentials", http.StatusUnauthorized)
-}
-
-func (s *Server) LogoutHandler(w http.ResponseWriter, r *http.Request) {
-	session, _ := s.cookie.Get(r, "auth-session")
-	session.Values["authenticated"] = false
-	session.Options.MaxAge = -1
-	err := session.Save(r, w)
-	if err != nil {
-		return
-	}
-	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
 func (s *Server) RegisterHandler(w http.ResponseWriter, r *http.Request) {
@@ -77,7 +66,7 @@ func (s *Server) RegisterHandler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		http.Redirect(w, r, "/", http.StatusSeeOther)
+		s.redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
 
@@ -138,15 +127,42 @@ func (s *Server) RegisterHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Create a session
 	session, _ := s.cookie.Get(r, "auth-session")
-	session.Values["authenticated"] = true
-	session.Values["username"] = username
-	session.Values["auth_version"] = sessionVersion(updated)
-	if err := session.Save(r, w); err != nil {
+	startSession(session, username, updated)
+	if err := s.saveSession(w, r, session); err != nil {
 		http.Error(w, "Error saving session", http.StatusInternalServerError)
 		return
 	}
 
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	s.redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// renewSession signs the caller's own browser session in again under the
+// credentials it has just saved, so only the other sessions are signed out.
+// Call it only for a request that had a valid session before the save, and
+// before writing the response. username is the new one, or empty to keep the
+// session's. The save has already happened, so a failure here is only logged.
+func (s *Server) renewSession(w http.ResponseWriter, r *http.Request, updated *config.Config, username string) {
+	session, _ := s.cookie.Get(r, "auth-session")
+	if username != "" {
+		session.Values["username"] = username
+	}
+	session.Values["auth_version"] = sessionVersion(updated)
+	if err := s.saveSession(w, r, session); err != nil {
+		s.logger.Warn().Err(err).Msg("failed to renew the session after a credential change")
+	}
+}
+
+// saveSession writes the session cookie for the URL base, Secure when the
+// client came over HTTPS. Under a base it also expires the cookie an earlier
+// version set on "/": the browser would otherwise keep that one, still signed
+// in, after a sign-out.
+func (s *Server) saveSession(w http.ResponseWriter, r *http.Request, session *sessions.Session) error {
+	session.Options.Path = utils.CookiePath(s.urlBase)
+	session.Options.Secure = utils.RequestIsHTTPS(r)
+	if _, err := r.Cookie(session.Name()); err == nil && session.Options.Path != "/" {
+		http.SetCookie(w, &http.Cookie{Name: session.Name(), Path: "/", MaxAge: -1})
+	}
+	return session.Save(r, w)
 }
 
 // sessionVersion is the version of the stored credentials that a new browser

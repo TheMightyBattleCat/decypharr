@@ -25,14 +25,14 @@ func (l storeLookup) find(folder string) (*storage.Entry, bool) {
 	})
 	return found, found != nil
 }
-func (l storeLookup) EntryExists(e string) bool { _, ok := l.find(e); return ok }
-func (l storeLookup) FileInEntry(e, f string) bool {
+func (l storeLookup) EntryExists(e string) (bool, error) { _, ok := l.find(e); return ok, nil }
+func (l storeLookup) FileInEntry(e, f string) (bool, error) {
 	en, ok := l.find(e)
 	if !ok {
-		return false
+		return false, nil
 	}
 	file, ok := en.Files[f]
-	return ok && !file.Deleted
+	return ok && !file.Deleted, nil
 }
 func (l storeLookup) EntryByID(id string) (string, bool) {
 	en, err := l.st.Get(id)

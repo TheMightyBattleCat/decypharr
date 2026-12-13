@@ -23,6 +23,13 @@ type fakeRclone struct {
 	copied    [][]string          // the --files-from lists of each copy
 	deleted   [][]string          // the --files-from lists of each delete
 	failVerbs map[string]bool
+	copyArgs  [][]string // the arguments of each copy
+	// checkBad: the files a check in each mode ("--size-only",
+	// "--download") reports as differing, when they are in its list;
+	// checkLists records each check's list by mode.
+	checkBad   map[string][]string
+	checkErr   map[string][]string // the same for --error: could not compare
+	checkLists map[string][][]string
 }
 
 func (f *fakeRclone) run(_ context.Context, args []string, _ func(string)) ([]byte, error) {
@@ -50,6 +57,45 @@ func (f *fakeRclone) run(_ context.Context, args []string, _ func(string)) ([]by
 		return f.repoJSON, nil
 	case "copy":
 		f.copied = append(f.copied, readList())
+		f.copyArgs = append(f.copyArgs, append([]string(nil), args...))
+	case "check":
+		// Like rclone check: the files that differ go to the --differ
+		// file, relative to the root, and the exit code is 1.
+		mode, differ, errFile := "", "", ""
+		for i, a := range args {
+			switch a {
+			case "--size-only", "--download":
+				mode = a
+			case "--differ":
+				differ = args[i+1]
+			case "--error":
+				errFile = args[i+1]
+			}
+		}
+		list := readList()
+		if f.checkLists == nil {
+			f.checkLists = map[string][][]string{}
+		}
+		f.checkLists[mode] = append(f.checkLists[mode], list)
+		in := map[string]bool{}
+		for _, l := range list {
+			in[l] = true
+		}
+		pick := func(from []string) []string {
+			var out []string
+			for _, b := range from {
+				if in[b] {
+					out = append(out, b)
+				}
+			}
+			return out
+		}
+		bad, errs := pick(f.checkBad[mode]), pick(f.checkErr[mode])
+		_ = os.WriteFile(differ, []byte(strings.Join(bad, "\n")), 0o600)
+		_ = os.WriteFile(errFile, []byte(strings.Join(errs, "\n")), 0o600)
+		if len(bad)+len(errs) > 0 {
+			return nil, &rcloneError{Code: 1, Tail: []string{fmt.Sprintf("%d differences found", len(bad)+len(errs))}}
+		}
 	case "delete":
 		f.deleted = append(f.deleted, readList())
 	case "lsf":

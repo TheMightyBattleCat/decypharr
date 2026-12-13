@@ -2,6 +2,7 @@ package parser
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -207,5 +208,21 @@ func TestNamesOrderVolumes(t *testing.T) {
 func TestParseNZB_RejectsANonNZBDocument(t *testing.T) {
 	if _, _, err := parseNZB(strings.NewReader("<html><body>nope</body></html>")); err == nil {
 		t.Fatal("parsed an HTML page as an NZB")
+	}
+}
+
+// An NZB that cannot be parsed matches ErrInvalidNZB, through Parse too, so
+// the queue fails it instead of parsing it again.
+func TestUnparsableNZBIsInvalid(t *testing.T) {
+	for name, content := range map[string]string{
+		"malformed XML":       "<nzb><file subject=\"a\x00b\"></file></nzb>",
+		"no valid message ID": segmentIDTestNZB(segmentIDTestFile("one.bin", "a@test>\r\nDATE")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := NewParser(nil, 1, zerolog.Nop()).Parse(t.Context(), "release", []byte(content))
+			if !errors.Is(err, ErrInvalidNZB) {
+				t.Fatalf("err = %v, want ErrInvalidNZB", err)
+			}
+		})
 	}
 }

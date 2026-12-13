@@ -26,6 +26,7 @@ func newPatchFirstFixture(t *testing.T) (*overlay.Store, *SegmentCache, Config) 
 	if err != nil {
 		t.Fatalf("overlay.NewStore: %v", err)
 	}
+	t.Cleanup(store.Close)
 	cfg := DefaultConfig()
 	cfg.DiskPath = t.TempDir()
 	cfg.Overlay = store.Handle("nzb-1")

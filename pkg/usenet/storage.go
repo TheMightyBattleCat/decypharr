@@ -632,6 +632,7 @@ func nzbFileToProto(f *storage.NZBFile) *NZBFileProto {
 			EndOffset:        s.EndOffset,
 			Group:            s.Group,
 			SegmentDataStart: s.SegmentDataStart,
+			PostedFile:       int32(s.PostedFile),
 		}
 	}
 
@@ -700,6 +701,7 @@ func protoToNZBFile(pb *NZBFileProto) storage.NZBFile {
 			EndOffset:        s.EndOffset,
 			Group:            s.Group,
 			SegmentDataStart: s.SegmentDataStart,
+			PostedFile:       int(s.PostedFile),
 		}
 	}
 

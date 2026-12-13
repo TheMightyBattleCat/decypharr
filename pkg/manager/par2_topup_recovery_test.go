@@ -83,14 +83,16 @@ func TestTopUpParsedRecoveryRefetchesMisservedVolume(t *testing.T) {
 	if len(gotIdx.Recovery) < want {
 		t.Fatalf("parsed recovery slices = %d, want >= %d (mis-served volumes must not stop the top-up)", len(gotIdx.Recovery), want)
 	}
-	if len(gotIdx.Recovery) != 5 {
-		t.Errorf("parsed recovery slices = %d, want 5 (all three real volumes fetched)", len(gotIdx.Recovery))
+	// real0 + real1 parse to the 3 wanted; with no spare volume (nothing
+	// came back gone) real3 is not fetched.
+	if len(gotIdx.Recovery) != 3 {
+		t.Errorf("parsed recovery slices = %d, want 3 (real0 and real1 fetched, real3 not needed)", len(gotIdx.Recovery))
 	}
-	if nextVolIdx != len(vols) {
-		t.Errorf("nextVolIdx = %d, want %d (every volume consumed)", nextVolIdx, len(vols))
+	if nextVolIdx != len(vols)-1 {
+		t.Errorf("nextVolIdx = %d, want %d (every volume up to real1 consumed)", nextVolIdx, len(vols)-1)
 	}
-	if snap := progress.Snapshot(); snap.RecoverySlicesFetched != 5 {
-		t.Errorf("progress RecoverySlicesFetched = %d, want 5 (progress tracks parsed reality)", snap.RecoverySlicesFetched)
+	if snap := progress.Snapshot(); snap.RecoverySlicesFetched != 3 {
+		t.Errorf("progress RecoverySlicesFetched = %d, want 3 (progress tracks parsed reality)", snap.RecoverySlicesFetched)
 	}
 }
 

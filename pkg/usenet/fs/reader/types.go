@@ -15,6 +15,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/sirrobot01/decypharr/internal/nntp"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 	"github.com/sirrobot01/decypharr/pkg/usenet/overlay"
 )
@@ -32,6 +33,10 @@ type SegmentMeta struct {
 
 	// yEnc decoding hints
 	SegmentDataStart int64 // Offset within decoded data where actual file data begins
+
+	// Which posted file the article belongs to (storage.NZBSegment.PostedFile);
+	// 0 = unknown.
+	PostedFile int
 }
 
 // NewSegmentMeta creates a SegmentMeta from a storage.NZBSegment.
@@ -43,6 +48,7 @@ func NewSegmentMeta(seg storage.NZBSegment) SegmentMeta {
 		StartOffset:      seg.StartOffset,
 		EndOffset:        seg.EndOffset,
 		SegmentDataStart: seg.SegmentDataStart,
+		PostedFile:       seg.PostedFile,
 	}
 }
 
@@ -323,8 +329,8 @@ func (s *ReaderStats) Snapshot() map[string]int64 {
 }
 
 // noPadCtxKey marks a context as an internal verification read - ffprobe's
-// import/sweep checks, served through the WebDAV handler's internal bearer
-// token (see webdav.Handler.isInternalBearer) - that must see the real NNTP
+// import/sweep checks, served on the WebDAV handler's internal path (see
+// webdav.Handler.handleInternalFile) - that must see the real NNTP
 // failure instead of padded/patched bytes when a segment is confirmed
 // missing. Without this, padding a dead segment during ffprobe's own read
 // lets a genuinely broken grab pass validation, since the padded bytes are
@@ -334,7 +340,7 @@ type noPadCtxKey struct{}
 // ContextWithoutPadding marks ctx so SegmentFetcher.doFetch never pads or
 // serves a PAR2 patch for a confirmed-dead segment on this read - the real
 // NNTP article-not-found error propagates instead, so the reader fails
-// honestly. Real client playback (no internal token, ctx not marked) pads
+// honestly. Real client playback (ordinary path, ctx not marked) pads
 // exactly as before.
 func ContextWithoutPadding(ctx context.Context) context.Context {
 	return context.WithValue(ctx, noPadCtxKey{}, true)
@@ -467,9 +473,16 @@ func copyOut(ctx context.Context) bool {
 // after the fact that the assembly is genuinely damaged - even when ffprobe's
 // own sampling windows happened to miss the dead byte range and reported the
 // file healthy. Goroutine-safe; safe to call every method on a nil receiver.
+//
+// It also carries a second flag, set by TripPartial: the read got a 430 or a
+// corrupt copy while some provider gave no answer (down, busy, over its
+// quota). That says nothing lasting about the file, only that this read
+// could not be served now.
 type DeadSegmentSignal struct {
-	detected atomic.Bool
-	onTrip   func()
+	detected  atomic.Bool
+	partial   atomic.Bool
+	onTrip    func()
+	onPartial func()
 }
 
 // NewDeadSegmentSignal returns a fresh, untripped signal.
@@ -492,6 +505,34 @@ func (s *DeadSegmentSignal) Trip() {
 // Detected reports whether Trip was ever called. False on a nil receiver.
 func (s *DeadSegmentSignal) Detected() bool {
 	return s != nil && s.detected.Load()
+}
+
+// ForwardPartial makes every TripPartial on s also call fn, each time, not
+// only the first: a hub signal shared by several probes passes each partial
+// answer to the probes registered at that moment. Call it before s is
+// shared. No-op on a nil receiver.
+func (s *DeadSegmentSignal) ForwardPartial(fn func()) {
+	if s != nil {
+		s.onPartial = fn
+	}
+}
+
+// TripPartial records that the read got a partial answer (see the type's
+// comment). No-op on a nil receiver.
+func (s *DeadSegmentSignal) TripPartial() {
+	if s == nil {
+		return
+	}
+	s.partial.Store(true)
+	if s.onPartial != nil {
+		s.onPartial()
+	}
+}
+
+// PartialSeen reports whether TripPartial was ever called. False on a nil
+// receiver.
+func (s *DeadSegmentSignal) PartialSeen() bool {
+	return s != nil && s.partial.Load()
 }
 
 // deadSignalCtxKey marks a context as carrying a *DeadSegmentSignal.
@@ -527,4 +568,14 @@ type PrefetchableReaderAt interface {
 	// Prefetch triggers segment downloads for the given byte range without blocking.
 	// This is a hint to the reader to start downloading segments that will be needed soon.
 	Prefetch(ctx context.Context, off, length int64)
+}
+
+// withPlaybackPriority marks a client's playback read so it waits for an
+// NNTP connection slot ahead of background work (sweep, PAR2, precache,
+// read-ahead bursts). A priority the caller already set is kept.
+func withPlaybackPriority(ctx context.Context) context.Context {
+	if !isPlaybackRead(ctx) || burstNoFill(ctx) || nntp.PriorityFrom(ctx) != nntp.PriorityNormal {
+		return ctx
+	}
+	return nntp.WithPriority(ctx, nntp.PriorityHigh)
 }

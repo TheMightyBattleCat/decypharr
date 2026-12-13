@@ -32,6 +32,7 @@ func paddingOffReader(t *testing.T, nzbID string, deadIdx int, deadID string, pa
 	if err != nil {
 		t.Fatalf("overlay.NewStore: %v", err)
 	}
+	t.Cleanup(store.Close)
 	store.SetPolicy(overlay.Policy{MaxRunSegments: 10, MaxTotalSegments: 10, MaxByteRatio: 1.0})
 	if patch != nil {
 		if err := store.WritePatch(nzbID, "movie.mkv", deadIdx, patch); err != nil {

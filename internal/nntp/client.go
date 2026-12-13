@@ -31,7 +31,7 @@ import (
 type ProviderPool struct {
 	conns       []*connectionEntry // Stack: Push/Pop from end
 	mu          sync.Mutex         // Protects conns slice only
-	slots       chan struct{}      // Semaphore: capacity = max connections
+	slots       chan struct{}      // Semaphore: capacity = max connections; see acquireSlot/releaseSlot
 	max         int
 	config      config.UsenetProvider
 	activeConns sync.Map       // *Connection → struct{}; tracks checked-out connections for force-close on shutdown
@@ -45,6 +45,9 @@ type ProviderPool struct {
 	// article (NewForeignArticleError). Observability only: the refusal is a
 	// 430 like any other, and nothing routes by this count.
 	foreignBodies atomic.Int64
+	// health counts refusals, cooldowns and penalties since start and in
+	// the last hour, for the Stats page (health.go).
+	health providerHealth
 
 	// Dial cooldown: consecutive createConnection failures open a backoff
 	// window in which checkouts go to another provider instead of paying a
@@ -55,6 +58,56 @@ type ProviderPool struct {
 	// Ported from upstream 5b55a7d5.
 	dialFailStreak    atomic.Int32
 	dialCooldownUntil atomic.Int64 // nanotimeNow deadline; 0 = no cooldown
+
+	// connLimit caps dialing after the provider refused a login because its
+	// connection limit was reached: no dial while this many connections
+	// are open (0 = no cap). It is the open count at the refusal, so the
+	// next dial goes ahead once one of them closes, and a dial that then
+	// logs in clears it, which lets one more probe above it later.
+	connLimit atomic.Int32
+	// connLimitWarned is set once the refusal was logged with the
+	// configured max_connections.
+	connLimitWarned atomic.Bool
+
+	// slotMu and slotWaiters order the wait for a slot by priority
+	// (priority.go): every blocking acquire and every release goes
+	// through acquireSlot and releaseSlot.
+	slotMu      sync.Mutex
+	slotWaiters []*slotWaiter
+}
+
+// errConnLimit is returned by a checkout that would have to dial a provider
+// already holding as many connections as it allowed at its last refusal.
+var errConnLimit = errors.New("provider's connection limit reached: waiting for an open connection to close")
+
+// liveConns counts the provider's open connections: idle ones in the pool
+// plus the checked-out ones.
+func (pp *ProviderPool) liveConns() int {
+	pp.mu.Lock()
+	n := len(pp.conns)
+	pp.mu.Unlock()
+	pp.activeConns.Range(func(_, _ any) bool {
+		n++
+		return true
+	})
+	return n
+}
+
+// atConnLimit reports whether a dial now would go over the open count at
+// which the provider last refused a login.
+func (pp *ProviderPool) atConnLimit() bool {
+	limit := pp.connLimit.Load()
+	return limit > 0 && pp.liveConns() >= int(limit)
+}
+
+// isConnLimitRefusal reports whether a failed greeting or login says the
+// provider's connection limit was reached.
+func isConnLimitRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection limit") || strings.Contains(msg, "too many connections")
 }
 
 // errForeignArticle marks a BODY reply the caller refused because its yEnc
@@ -66,11 +119,12 @@ var errForeignArticle = errors.New("foreign article")
 // for a decoded body whose yEnc headers show it is not the requested article
 // (a different upload under a reused Message-ID). It is a 430 from that
 // provider, so failover and exclusions treat it exactly as one; failover also
-// counts it against the provider (the body_foreign stat).
-func NewForeignArticleError(reason string) *Error {
+// counts it against the provider (the body_foreign stat). host is the
+// provider that served the body; the message names it.
+func NewForeignArticleError(host, reason string) *Error {
 	return &Error{
 		Type:    ErrorTypeArticleNotFound,
-		Message: "article belongs to a different upload: " + reason,
+		Message: "article from " + host + " belongs to a different upload: " + reason,
 		Err:     errForeignArticle,
 	}
 }
@@ -83,12 +137,27 @@ const maxDialCooldown = 15 * time.Second
 // provider inside its dial cooldown.
 var errDialCooldown = errors.New("provider is cooling down after failed dials")
 
+// errClientClosed is what every call on a closed client returns, at once and
+// without dialing: after Close, put closes each connection handed back, so a
+// call that dialed would cost the provider a full connection setup for one
+// command. It is no answer about any article.
+var errClientClosed = errors.New("nntp client is closed")
+
 func (pp *ProviderPool) inDialCooldown() bool {
 	until := pp.dialCooldownUntil.Load()
 	return until != 0 && nanotimeNow() < until
 }
 
+// cooldownLeft is the time left in pp's dial cooldown, 0 when none.
+func (pp *ProviderPool) cooldownLeft() time.Duration {
+	if left := pp.dialCooldownUntil.Load() - nanotimeNow(); left > 0 {
+		return time.Duration(left)
+	}
+	return 0
+}
+
 func (pp *ProviderPool) noteDialFailure() {
+	pp.health.cooldowns.add(nanotimeNow())
 	streak := pp.dialFailStreak.Add(1)
 	backoff := min(time.Second<<min(streak-1, 4), maxDialCooldown)
 	pp.dialCooldownUntil.Store(nanotimeNow() + int64(backoff))
@@ -349,17 +418,18 @@ func (c *Client) put(conn *Connection, provider config.UsenetProvider) {
 	}
 
 	pp.activeConns.Delete(conn) // Deregister from active tracking
+	c.endExploreTurn(conn)
 
 	// Don't return closed connections to pool
 	if conn.IsClosed() {
 		_ = conn.Close()
-		<-pp.slots // Release slot
+		pp.releaseSlot() // Release slot
 		return
 	}
 
 	if c.closed.Load() {
 		_ = conn.Close()
-		<-pp.slots // Release slot
+		pp.releaseSlot() // Release slot
 		return
 	}
 
@@ -374,22 +444,23 @@ func (c *Client) put(conn *Connection, provider config.UsenetProvider) {
 	if len(pp.conns) >= pp.max {
 		pp.mu.Unlock()
 		_ = conn.Close()
-		<-pp.slots // Release slot
+		pp.releaseSlot() // Release slot
 		return
 	}
 	pp.conns = append(pp.conns, entry) // Push to stack
 	pp.mu.Unlock()
 
-	<-pp.slots // Release slot - connection is now available for reuse
+	pp.releaseSlot() // Release slot - connection is now available for reuse
 }
 
 // release closes a connection without returning it (for error cases)
 func (c *Client) release(conn *Connection) {
 	if conn != nil {
 		_ = conn.Close()
+		c.endExploreTurn(conn)
 		if pp, ok := c.pools[conn.address]; ok {
 			pp.activeConns.Delete(conn) // Deregister from active tracking
-			<-pp.slots                  // Release slot
+			pp.releaseSlot()            // Release slot
 		}
 	}
 }
@@ -443,15 +514,37 @@ func isIdleExpired(lastUsed time.Time, now time.Time) bool {
 // and on retryable errors, retries with exponential backoff before excluding the provider.
 // Uses avast/retry-go for retry handling.
 //
-// A not-found result means every provider answered not-found (directly, or by
-// sharing a backbone with one that did), or failed with something other than
-// a timeout. A provider that only timed out has not answered, so when one
-// remains, its timeout is returned instead of the not-found: callers pad and
-// queue PAR2 repair on a not-found, and an article one slow provider still
-// holds is not missing.
+// A not-found result means some provider answered not-found. A provider that
+// only timed out has not answered, so when one remains, its timeout is
+// returned instead of the not-found: callers pad and queue PAR2 repair on a
+// not-found, and an article one slow provider still holds is not missing.
+// A not-found or corrupt copy settled on while another provider gave no
+// answer (never asked, refused the command, hung up or answered busy) is
+// marked partial (PartialNotFoundError), unless a provider on its backbone
+// answered for it.
 func (c *Client) ExecuteWithFailover(ctx context.Context, fn func(conn *Connection) error) error {
-	_, err := c.executeWithFailover(ctx, providerExclusions{}, fn)
+	_, err := c.executeWithFailover(ctx, providerExclusions{}, nil, fn)
 	return err
+}
+
+// ExecuteWithFailoverAvoiding is ExecuteWithFailover that asks the providers
+// named by avoidHosts only once no other provider can give a connection: for
+// a caller retrying an article those providers timed out on, so its next
+// try starts elsewhere. They are put back, not left out: if the others are
+// excluded (430), busy-failed or cooling down, the avoided ones are asked
+// as usual, and what they answer counts as it always does.
+func (c *Client) ExecuteWithFailoverAvoiding(ctx context.Context, avoidHosts []string, fn func(conn *Connection) error) error {
+	_, err := c.executeWithFailover(ctx, providerExclusions{}, avoidHosts, fn)
+	return err
+}
+
+// ProviderHosts returns the configured providers' hosts, in priority order.
+func (c *Client) ProviderHosts() []string {
+	hosts := make([]string, 0, len(c.providers))
+	for _, p := range c.providers {
+		hosts = append(hosts, p.Host)
+	}
+	return hosts
 }
 
 // ExecuteWithFailoverExcept is ExecuteWithFailover with the providers named
@@ -476,12 +569,36 @@ func (c *Client) ExecuteWithFailoverExcept(ctx context.Context, exceptHosts []st
 			exclusions.excludeHost(h)
 		}
 	}
-	return c.executeWithFailover(ctx, exclusions, fn)
+	return c.executeWithFailover(ctx, exclusions, nil, fn)
 }
 
 // executeWithFailover is ExecuteWithFailover starting from exclusions, and
-// returning the host of the provider fn succeeded on.
-func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExclusions, fn func(conn *Connection) error) (string, error) {
+// returning the host of the provider fn succeeded on. The providers named
+// by avoid are left out until no other one gives a connection, then put
+// back (see ExecuteWithFailoverAvoiding).
+func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExclusions, avoid []string, fn func(conn *Connection) error) (string, error) {
+	if c.closed.Load() {
+		return "", errClientClosed
+	}
+	// avoided holds the avoid hosts still left out. None of them is asked
+	// while it is, so none can be in exclusions for an answer of its own.
+	var avoided []string
+	for _, h := range avoid {
+		if h == "" || slices.Contains(avoided, h) {
+			continue
+		}
+		if _, already := exclusions.hosts[h]; already {
+			continue
+		}
+		exclusions.excludeHost(h)
+		avoided = append(avoided, h)
+	}
+	putBackAvoided := func() {
+		for _, h := range avoided {
+			delete(exclusions.hosts, h)
+		}
+		avoided = nil
+	}
 	var lastErr error
 	// outcomes records what each provider actually answered, so a caller
 	// that turns this into a verdict - the reader pads a segment and queues
@@ -507,6 +624,12 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 	// 502, 480, 451, 500/501): no answer about the article, so a 430 from
 	// another provider is not one every provider gave.
 	var refused []config.UsenetProvider
+	// noAnswer holds the providers whose last outcome for this article was
+	// a connection error (a hang-up, or a reply out of step such as a 500
+	// to STAT/BODY) or a server-busy reply (400, 503): host-excluded like a
+	// timeout, but no answer about the article either. A 430 or a corrupt
+	// copy from the same host later is one, and takes it out again.
+	var noAnswer map[string]struct{}
 	noteOutcome := func(provider config.UsenetProvider, err error) {
 		var nntpErr *Error
 		if !errors.As(err, &nntpErr) {
@@ -524,17 +647,62 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 		default:
 			delete(unanswered, provider.Host)
 		}
+		switch {
+		case nntpErr.Type == ErrorTypeConnection || nntpErr.Type == ErrorTypeServerBusy:
+			if noAnswer == nil {
+				noAnswer = make(map[string]struct{})
+			}
+			noAnswer[provider.Host] = struct{}{}
+		case nntpErr.Type == ErrorTypeArticleNotFound || IsCorruptArticleError(err):
+			delete(noAnswer, provider.Host)
+		}
+	}
+	// unaskedHosts lists, in provider order, the providers that gave no
+	// answer about the article: never asked (not in exclusions: its dial
+	// or checkout failed, it sat in its dial cooldown, or it was outside
+	// the serving tier), or asked but refused the command, failed on the
+	// connection, answered busy or timed out - each unless a provider on
+	// its backbone gave the answer. A 430 settle hands a timeout back
+	// before it gets here; a corrupt copy does not, so a provider that
+	// only timed out is named here instead.
+	unaskedHosts := func() []string {
+		var unasked []string
+		for _, p := range c.providers {
+			gaveNone := !exclusions.excludes(p)
+			if !gaveNone && !exclusions.excludesBackbone(p) {
+				_, silent := noAnswer[p.Host]
+				_, timedOut := unanswered[p.Host]
+				gaveNone = silent || timedOut || slices.ContainsFunc(refused, func(r config.UsenetProvider) bool { return r.Host == p.Host })
+			}
+			if gaveNone && !slices.Contains(unasked, p.Host) {
+				unasked = append(unasked, p.Host)
+			}
+		}
+		return unasked
 	}
 
 	for providerAttempts := 0; providerAttempts < len(c.providers); providerAttempts++ {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			// Ran out of time: the outcomes say which providers were
+			// asked, so a caller trying again can start elsewhere.
+			return "", withOutcomes(ctx.Err(), outcomes)
 		}
 
 		checkoutStart := nanotimeNow()
 		conn, connProvider, err := c.getAnyAvailableConnection(ctx, exclusions)
 		if err == nil {
 			c.timing.checkout.observe(time.Duration(nanotimeNow() - checkoutStart))
+		}
+		if errors.Is(err, errClientClosed) {
+			// Closed mid-call: no other provider will dial either.
+			return "", errClientClosed
+		}
+		if err != nil && len(avoided) > 0 && ctx.Err() == nil {
+			// No other provider gives a connection: ask the avoided ones
+			// after all. This pass asked nobody, so it does not count.
+			putBackAvoided()
+			providerAttempts--
+			continue
 		}
 		if err != nil {
 			// Not an answer about the article: keep the last provider's
@@ -565,10 +733,16 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 		// actually fails. When it does fail, pendingErr lets the retry closure
 		// process that first error as attempt 1 so retry counts and failover
 		// behavior stay identical to the original path.
-		pendingErr := c.safeExecute(currentConn, fn)
+		pendingErr := c.executeOnConn(ctx, currentConn, fn)
 		if pendingErr == nil {
 			c.returnOrReleaseConn(currentConn, currentProvider)
 			return currentProvider.Host, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(pendingErr, ctxErr) {
+			// The caller gave up: no answer from the provider, so it is
+			// neither excluded nor charged.
+			c.release(currentConn)
+			return "", withOutcomes(ctxErr, outcomes)
 		}
 		err = retry.Do(
 			func() error {
@@ -576,16 +750,26 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 				if execErr != nil {
 					pendingErr = nil
 				} else {
-					execErr = c.safeExecute(currentConn, fn)
+					execErr = c.executeOnConn(ctx, currentConn, fn)
 				}
 				if execErr == nil {
 					return nil
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(execErr, ctxErr) {
+					// The caller gave up mid-call: not the provider's
+					// failure. Recorded (a deadline reads as a timeout
+					// there, which the reader avoids on its next try),
+					// but neither excluded nor charged. The connection
+					// is closed, so it is released below, not pooled.
+					note(currentProvider, execErr)
+					return retry.Unrecoverable(execErr)
 				}
 
 				errProvider = currentProvider
 				if errors.Is(execErr, errForeignArticle) {
 					if pp := c.pools[currentProvider.Host]; pp != nil {
 						pp.foreignBodies.Add(1)
+						pp.health.foreignBodies.add(nanotimeNow())
 					}
 				}
 				noteOutcome(currentProvider, execErr)
@@ -614,6 +798,10 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 						retryExclusions.excludeHost(failedProvider.Host)
 						newConn, newProvider, connErr := c.getAnyAvailableConnection(ctx, retryExclusions)
 						if connErr != nil {
+							newConn, newProvider, connErr = c.getAnyAvailableConnection(ctx, exclusions)
+						}
+						if connErr != nil && len(avoided) > 0 && ctx.Err() == nil {
+							putBackAvoided()
 							newConn, newProvider, connErr = c.getAnyAvailableConnection(ctx, exclusions)
 						}
 						if connErr != nil {
@@ -724,8 +912,9 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 		} else if customerror.IsPanicError(err) {
 			exclusions.excludeHost(failedProvider.Host)
 		} else {
-			// Unknown error type - return immediately
-			return "", err
+			// Unknown error type (fn's own, such as its deadline) -
+			// return immediately, with what each provider answered.
+			return "", withOutcomes(err, outcomes)
 		}
 	}
 
@@ -739,35 +928,30 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 				Msg("Article not found on the providers that answered; one only timed out, so not treating it as missing")
 			return "", withOutcomes(terr, outcomes)
 		}
-		if IsCorruptArticleError(lastErr) {
-			return "", withOutcomes(lastErr, outcomes) // corrupt everywhere else: keep the decode error, as before
-		}
 		// Every provider that answered is in exclusions now: a 430 or a
 		// corrupt copy excludes its backbone (or host), a timeout,
 		// connection error or busy reply its host, and the caller's own
-		// exceptions were there from the start. One that is not was never
-		// asked: its dial failed, it sat in its dial cooldown, or it was
-		// outside the serving tier. One that refused the command is
-		// excluded but gave no answer either, unless a provider on its
-		// backbone gave the 430. The 430 stays a 430 (playback pads on
-		// it), marked partial so a verdict against the release can tell.
-		var unasked []string
-		for _, p := range c.providers {
-			if !exclusions.excludes(p) {
-				unasked = append(unasked, p.Host)
-			}
-		}
-		for _, p := range refused {
-			if !exclusions.excludesBackbone(p) && !slices.Contains(unasked, p.Host) {
-				unasked = append(unasked, p.Host)
-			}
+		// exceptions were there from the start. The ones unaskedHosts
+		// names gave no answer (never asked, refused, hung up or busy). A
+		// 430 or a corrupt copy stays what it is (playback pads on both),
+		// marked partial when some provider gave no answer, so a verdict
+		// against the release can tell.
+		unasked := unaskedHosts()
+		settled := notFound
+		if IsCorruptArticleError(lastErr) {
+			settled = lastErr // corrupt everywhere else: keep the decode error, as before
 		}
 		if len(unasked) > 0 {
-			return "", &PartialNotFoundError{Err: withOutcomes(notFound, outcomes), Unasked: unasked}
+			return "", &PartialNotFoundError{Err: withOutcomes(settled, outcomes), Unasked: unasked}
 		}
-		return "", withOutcomes(notFound, outcomes)
+		return "", withOutcomes(settled, outcomes)
 	}
 	if lastErr != nil {
+		if IsCorruptArticleError(lastErr) {
+			if unasked := unaskedHosts(); len(unasked) > 0 {
+				return "", &PartialNotFoundError{Err: withOutcomes(lastErr, outcomes), Unasked: unasked}
+			}
+		}
 		return "", withOutcomes(lastErr, outcomes)
 	}
 	return "", errors.New("all providers failed")
@@ -828,6 +1012,9 @@ func outcomeKind(err error) string {
 	}
 	var nntpErr *Error
 	if !errors.As(err, &nntpErr) {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "timeout" // fn ran out of its caller's time on this provider
+		}
 		return "other"
 	}
 	switch nntpErr.Type {
@@ -854,6 +1041,8 @@ func outcomeKind(err error) string {
 // lost login), so they are closed, and the provider is routed around like
 // one whose dial failed until a dial to it succeeds again. A refusal made
 // up on this side (Code below 400, e.g. a malformed reply) leaves the pool.
+// A busy reply (400, 503) inside a pipelined STAT window is passed in too
+// (batchStatOnProvider): it fails the whole window, not one article.
 func (c *Client) noteRefusal(provider config.UsenetProvider, err error) {
 	var nntpErr *Error
 	if !errors.As(err, &nntpErr) || nntpErr.Code < 400 {
@@ -864,6 +1053,7 @@ func (c *Client) noteRefusal(provider config.UsenetProvider, err error) {
 		return
 	}
 	c.flushIdle(pp)
+	pp.health.sessionRefused.add(nanotimeNow())
 	pp.noteDialFailure()
 }
 
@@ -896,17 +1086,24 @@ func (c *Client) CanServe(ctx context.Context) (bool, string) {
 // operations (e.g. the parser's PAR2 source-size probe) where eating a
 // multi-provider retry ladder on a dead article costs far more than the
 // operation is worth, and a documented fallback estimate covers the loss.
-// Callers should wrap ctx with a short deadline; this only bounds connection
-// acquisition, not the operation itself.
+// Callers should wrap ctx with a short deadline: it bounds both connection
+// acquisition and the operation (the connection is closed when ctx ends).
 func (c *Client) ExecuteOnce(ctx context.Context, fn func(conn *Connection) error) error {
+	if c.closed.Load() {
+		return errClientClosed
+	}
 	conn, provider, err := c.getAnyAvailableConnection(ctx, providerExclusions{})
 	if err != nil {
 		return err
 	}
-	execErr := c.safeExecute(conn, fn)
+	execErr := c.executeOnConn(ctx, conn, fn)
 	if execErr == nil {
 		c.returnOrReleaseConn(conn, provider)
 		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(execErr, ctxErr) {
+		c.release(conn)
+		return execErr
 	}
 
 	// Pool the connection again only after a clean single-line status
@@ -941,24 +1138,25 @@ func (c *Client) returnOrReleaseConn(conn *Connection, provider config.UsenetPro
 
 // getConnectionFromProvider tries to get a connection from a specific provider
 func (c *Client) getConnectionFromProvider(ctx context.Context, provider config.UsenetProvider) (*Connection, config.UsenetProvider, error) {
+	if c.closed.Load() {
+		return nil, provider, errClientClosed
+	}
 	pp, ok := c.pools[provider.Host]
 	if !ok {
 		return nil, provider, fmt.Errorf("provider pool not found: %s", provider.Host)
 	}
 
-	select {
-	case pp.slots <- struct{}{}:
-		// Targeted callers (BatchStat on one provider) need this provider's
-		// answer, so a cooldown doesn't stop the dial.
-		conn, err := c.getOrCreateFromPool(ctx, pp, provider, true)
-		if err != nil {
-			<-pp.slots
-			return nil, provider, err
-		}
-		return conn, provider, nil
-	case <-ctx.Done():
-		return nil, provider, ctx.Err()
+	if err := pp.acquireSlot(ctx, priorityFrom(ctx)); err != nil {
+		return nil, provider, err
 	}
+	// Targeted callers (BatchStat on one provider) need this provider's
+	// answer, so a cooldown doesn't stop the dial.
+	conn, err := c.getOrCreateFromPool(ctx, pp, provider, true)
+	if err != nil {
+		pp.releaseSlot()
+		return nil, provider, err
+	}
+	return conn, provider, nil
 }
 
 // safeExecute wraps fn execution with panic recovery
@@ -973,6 +1171,29 @@ func (c *Client) safeExecute(conn *Connection, fn func(conn *Connection) error) 
 		}
 	}()
 	return fn(conn)
+}
+
+// executeOnConn runs fn on conn and closes conn if ctx ends first, so a
+// caller that gives up is not held until the read deadline
+// (StreamBodyTimeout, 60 s) by a stalled reply when fn does not watch ctx
+// itself. An error fn returns after that is reported as ctx.Err(): the
+// caller gave up, the provider did not fail. A closed conn is released by
+// returnOrReleaseConn, never pooled.
+func (c *Client) executeOnConn(ctx context.Context, conn *Connection, fn func(conn *Connection) error) error {
+	if ctx.Done() == nil {
+		return c.safeExecute(conn, fn)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	err := c.safeExecute(conn, fn)
+	if !stop() {
+		// The close may still be running: finish it here, so the
+		// connection reads as closed before anyone decides to pool it.
+		_ = conn.Close()
+		if err != nil {
+			return ctx.Err()
+		}
+	}
+	return err
 }
 
 // getAnyAvailableConnection gets a connection from ANY provider that isn't excluded.
@@ -1047,7 +1268,14 @@ func (c *Client) getAnyAvailableConnection(ctx context.Context, exclusions provi
 	// far slower than the others is tried after them (body_routing.go).
 	eligibleCount := 0
 	var scanErr error
-	for _, provider := range c.bodyScanOrder(time.Now()) {
+	order, turn := c.bodyScanTurn(time.Now(), bodyRetestAllowed(ctx))
+	defer func() {
+		// The explorer turn went to no connection from its provider.
+		if turn != nil {
+			turn.giveBack()
+		}
+	}()
+	for _, provider := range order {
 		if c.providerTier(ctx, provider) != target || exclusions.excludes(provider) {
 			continue
 		}
@@ -1057,20 +1285,20 @@ func (c *Client) getAnyAvailableConnection(ctx context.Context, exclusions provi
 			continue // cooling down after failed dials; route around it
 		}
 
-		select {
-		case pp.slots <- struct{}{}:
-			// Got a slot - try to get or create connection
-			conn, err := c.getOrCreateFromPool(ctx, pp, provider, ignoreCooldowns)
-			if err != nil {
-				<-pp.slots // Release slot on error
-				scanErr = err
-				continue // Try next provider
-			}
-			return conn, provider, nil
-		default:
-			// Pool at capacity, try next provider
-			continue
+		if !pp.tryAcquireSlot() {
+			continue // Pool at capacity, try next provider
 		}
+		// Got a slot - try to get or create connection
+		conn, err := c.getOrCreateFromPool(ctx, pp, provider, ignoreCooldowns)
+		if err != nil {
+			pp.releaseSlot() // Release slot on error
+			scanErr = err
+			continue // Try next provider
+		}
+		if turn != nil && turn.host == provider.Host {
+			conn.explore, turn = turn, nil
+		}
+		return conn, provider, nil
 	}
 
 	if eligibleCount == 0 {
@@ -1123,6 +1351,7 @@ func (c *Client) raceForConnection(ctx context.Context, eligible []config.Usenet
 	}
 
 	innerCtx, cancel := context.WithCancel(ctx)
+	prio := priorityFrom(ctx)
 
 	// Buffer for all possible results — goroutines that win the slot race send here.
 	resultCh := make(chan result, len(eligible))
@@ -1134,24 +1363,24 @@ func (c *Client) raceForConnection(ctx context.Context, eligible []config.Usenet
 			defer wg.Done()
 			pp := c.pools[p.Host]
 
-			// Block waiting for slot (respects context)
-			select {
-			case pp.slots <- struct{}{}:
-				// Got slot
-			case <-innerCtx.Done():
+			// Wait for a slot, served by priority (respects context)
+			if pp.acquireSlot(innerCtx, prio) != nil {
 				return // Context cancelled before we got a slot — no send needed
 			}
 
 			// Check if context was cancelled while we were waiting
 			if innerCtx.Err() != nil {
-				<-pp.slots // Release slot
+				pp.releaseSlot() // Release slot
 				return
 			}
 
 			// Try to get or create connection
 			conn, err := c.getOrCreateFromPool(innerCtx, pp, p, allowDial)
+			if errors.Is(err, errDialCooldown) {
+				conn, err = c.waitForCheckedOut(innerCtx, pp, p)
+			}
 			if err != nil {
-				<-pp.slots // Release slot on error
+				pp.releaseSlot() // Release slot on error
 				select {
 				case resultCh <- result{nil, p, err}:
 				case <-innerCtx.Done():
@@ -1219,8 +1448,49 @@ func (c *Client) raceForConnection(ctx context.Context, eligible []config.Usenet
 	}
 }
 
+// cooldownCheckoutWait bounds how long a racer waits for a checked-out
+// connection of a provider inside its dial cooldown.
+const cooldownCheckoutWait = 2 * time.Second
+
+// waitForCheckedOut is the racer's answer to errDialCooldown: while pp has
+// connections checked out, one may come back to the pool soon, so it polls
+// the pool for up to cooldownCheckoutWait (bounded by ctx) instead of
+// passing the provider over. It counts open connections, not held slots:
+// other racers waiting here or dialing hold slots too, and none of them
+// brings a connection back. put drops a connection from activeConns just
+// before it pushes it onto the pool, so a count of none must hold on two
+// polls a tick apart before it gives up. Phase 1 of
+// getAnyAvailableConnection never waits here, so a provider with a free
+// connection further down the order is not held up; in the race the other
+// providers' racers run alongside and the first connection wins.
+func (c *Client) waitForCheckedOut(ctx context.Context, pp *ProviderPool, provider config.UsenetProvider) (*Connection, error) {
+	timer := time.NewTimer(cooldownCheckoutWait)
+	defer timer.Stop()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	noneOpen := 0
+	for {
+		if pp.liveConns() > 0 {
+			noneOpen = 0
+		} else if noneOpen++; noneOpen >= 2 {
+			return nil, errDialCooldown // no open connection: nothing to come back
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+			return nil, errDialCooldown
+		case <-tick.C:
+		}
+		conn, err := c.getOrCreateFromPool(ctx, pp, provider, false)
+		if !errors.Is(err, errDialCooldown) {
+			return conn, err
+		}
+	}
+}
+
 // getOrCreateFromPool tries to get an existing connection from pool, or creates a new one.
-// Caller must have already acquired a slot from pp.slots. With allowDial
+// Caller must have already acquired a slot (acquireSlot). With allowDial
 // false it refuses to dial a provider inside its dial cooldown.
 func (c *Client) getOrCreateFromPool(ctx context.Context, pp *ProviderPool, provider config.UsenetProvider, allowDial bool) (*Connection, error) {
 	// Try to get existing connection from pool (quick lock)
@@ -1270,17 +1540,28 @@ func (c *Client) getOrCreateFromPool(ctx context.Context, pp *ProviderPool, prov
 	}
 
 	// No pooled connection available, create new one
+	if c.closed.Load() {
+		return nil, errClientClosed
+	}
 	if !allowDial && pp.inDialCooldown() {
 		return nil, errDialCooldown
+	}
+	// A dial over the provider's connection limit is refused again, so it
+	// waits for an open connection to close, cooldown or not.
+	if pp.atConnLimit() {
+		return nil, errConnLimit
 	}
 	conn, err := c.createConnection(ctx, provider)
 	if err != nil {
 		if ctx.Err() == nil {
 			pp.noteDialFailure()
+			pp.health.noteLoginRefusal(err, nanotimeNow())
+			c.noteConnLimitRefusal(pp, provider, err)
 		}
 		return nil, err
 	}
 	pp.noteDialSuccess()
+	pp.connLimit.Store(0)
 	conn.checkedOutNS = nanotimeNow()
 	pp.activeConns.Store(conn, struct{}{}) // Register as active (checked-out)
 	return conn, nil
@@ -1350,6 +1631,26 @@ func (c *Client) warnCertFailure(provider config.UsenetProvider, err error) {
 	}
 	c.logger.Error().Err(err).Str("host", provider.Host).
 		Msg("Provider's TLS certificate did not verify for this host name: use the host name the certificate names, or tick \"Skip certificate check\" for this provider (tls_skip_verify) if you trust the network")
+}
+
+// noteConnLimitRefusal caps pp's dialing at its open connection count when
+// err is a greeting or login refused for the provider's connection limit,
+// and logs once per provider that max_connections is set above that limit.
+// With no connection open there is nothing to wait for, so no cap is set.
+func (c *Client) noteConnLimitRefusal(pp *ProviderPool, provider config.UsenetProvider, err error) {
+	if !isConnLimitRefusal(err) {
+		return
+	}
+	live := pp.liveConns()
+	if live > 0 {
+		pp.connLimit.Store(int32(live))
+	}
+	if !pp.connLimitWarned.CompareAndSwap(false, true) {
+		return
+	}
+	c.logger.Warn().Err(err).Str("provider", provider.Host).
+		Msgf("provider %s refused a login: connection limit reached with %d open; max_connections is %d, lower it to what the provider allows",
+			provider.Host, live, provider.MaxConnections)
 }
 
 // createConnection creates a new NNTP connection to a provider
@@ -1581,6 +1882,7 @@ func (c *Client) Stats() map[string]any {
 			"stat_err_eof":      pp.stat.errEOF.Load(),
 			"stat_err_closed":   pp.stat.errClosed.Load(),
 			"stat_err_other":    pp.stat.errOther.Load(),
+			"stat_err_refused":  pp.stat.errRefused.Load(),
 			"stat_cancelled":    pp.stat.cancelled.Load(),
 			// Checks (one file's articles each) that moved this provider
 			// to the back because it had none of them (statHint).
@@ -1588,6 +1890,15 @@ func (c *Client) Stats() map[string]any {
 			// The same, decided by the probe before the check's chunks
 			// started (statProbe).
 			"stat_probe_demotions": pp.stat.probeDemotions.Load(),
+			// Refused logins by kind, refused sessions, dial cooldowns,
+			// foreign bodies, STAT penalties and body deferrals, each
+			// since start and in the last hour (health.go).
+			"health": pp.health.snapshot(nanotimeNow()),
+			// Seconds left in the dial cooldown (0 = none), and the open
+			// count dialing is held at after a connection-limit refusal
+			// (0 = no cap).
+			"dial_cooldown_s": pp.cooldownLeft().Seconds(),
+			"conn_limit_cap":  pp.connLimit.Load(),
 		}
 
 		// Add speed test result if available
@@ -1636,7 +1947,7 @@ func (c *Client) Stats() map[string]any {
 
 func (c *Client) Stat(ctx context.Context, messageID string) (int, string, error) {
 	if c.closed.Load() {
-		return 0, "", errors.New("nntp client is closed")
+		return 0, "", errClientClosed
 	}
 
 	var num int
@@ -1832,7 +2143,7 @@ func ReportStatProgress(ctx context.Context, checked int) {
 // BatchStatComplete - see those for what exhaustive changes.
 func (c *Client) batchStat(ctx context.Context, messageIDs []string, exhaustive bool) (*BatchStatResult, error) {
 	if c.closed.Load() {
-		return nil, errors.New("nntp client is closed")
+		return nil, errClientClosed
 	}
 	if len(messageIDs) == 0 {
 		return &BatchStatResult{}, nil
@@ -2018,13 +2329,19 @@ func tallyStatResults(results []StatResult) (found, errs int) {
 // none) is shared by the chunks of one BatchStat call: providers it marks
 // absent are asked last, and it is re-read before each provider so a chunk
 // already under way benefits from what the others have learned meanwhile.
+// A message ID that cannot be sent is missing at once and asked of no
+// provider: in a pipelined window it would fail every other ID with it.
 func (c *Client) batchStatAcrossProviders(ctx context.Context, messageIDs []string, home config.UsenetProvider, hint *statHint) ([]StatResult, error) {
 	results := make([]StatResult, len(messageIDs))
 	states := make([]batchStatState, len(messageIDs))
-	unresolved := make([]int, len(messageIDs))
+	unresolved := make([]int, 0, len(messageIDs))
 	for i, msgID := range messageIDs {
 		results[i].MessageID = msgID
-		unresolved[i] = i
+		if asked := FormatMessageID(msgID); badCommandArg("STAT", asked) {
+			results[i].Error = BadMessageIDAsNotFound(fmt.Errorf("STAT %q: %w", asked, errBadCommandArg))
+			continue
+		}
+		unresolved = append(unresolved, i)
 	}
 
 	order := c.statOrder(home)
@@ -2166,7 +2483,7 @@ func (c *Client) batchStatOnProvider(ctx context.Context, provider config.Usenet
 		began := time.Now()
 		conn, providerCfg, err := c.getConnectionFromProvider(ctx, provider)
 		if err != nil {
-			if ctx.Err() == nil {
+			if ctx.Err() == nil && !errors.Is(err, errClientClosed) {
 				c.notePenalty(provider, statCauseCheckout, err, end-start, start, len(messageIDs), time.Since(began))
 			} else {
 				c.recordStatHits(provider, hitTime, hits)
@@ -2200,9 +2517,19 @@ func (c *Client) batchStatOnProvider(ctx context.Context, provider config.Usenet
 				return append(results, window...), ctxErr
 			}
 			cause := statFailureCause(statErr)
-			if cause == statCauseDesync {
+			switch cause {
+			case statCauseDesync:
 				c.logger.Warn().Err(statErr).Str("provider", provider.Host).Int("window", end-start).
 					Msg("STAT pipeline replies did not line up; discarded the window and closed the connection")
+			case statCauseRefused:
+				// The provider turned the session away (a lost login,
+				// a block run out): its other sessions likely refuse
+				// too, so route around it as the failover path does.
+				var refused *statRefusal
+				errors.As(statErr, &refused)
+				c.logger.Warn().Str("provider", provider.Host).Int("code", refused.Reply.Code).Int("window", end-start).
+					Msgf("%s; discarded the window and closed the connection", refused.Error())
+				c.noteRefusal(provider, refused.Reply)
 			}
 			c.notePenalty(provider, cause, statErr, end-start, start, len(messageIDs), took)
 			return append(results, window...), statErr
@@ -2282,8 +2609,9 @@ func (c *Client) SpeedTest(ctx context.Context, providerHost string, messageID s
 	}
 
 	if targetProvider == nil {
+		// Not stored: the name is whatever the caller sent, and nothing
+		// prunes the map.
 		result.Error = "provider not found"
-		c.speedTestResults.Store(providerHost, result)
 		return result
 	}
 
@@ -2299,7 +2627,8 @@ func (c *Client) SpeedTest(ctx context.Context, providerHost string, messageID s
 	}(conn)
 
 	// Measure latency using ping (true network RTT)
-	pingStart := utils.Now()
+	// time.Now, not the cached utils.Now: that one lags by up to 500 ms.
+	pingStart := time.Now()
 	if err := conn.ping(); err != nil {
 		result.Error = fmt.Sprintf("ping failed: %v", err)
 		c.speedTestResults.Store(providerHost, result)
@@ -2314,7 +2643,7 @@ func (c *Client) SpeedTest(ctx context.Context, providerHost string, messageID s
 	}
 
 	// Download the segment to measure actual speed
-	downloadStart := utils.Now()
+	downloadStart := time.Now()
 	data, err := conn.GetBody(messageID)
 	downloadDuration := time.Since(downloadStart)
 

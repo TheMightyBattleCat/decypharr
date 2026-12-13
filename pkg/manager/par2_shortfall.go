@@ -12,28 +12,45 @@ import (
 // It is terminal - the recovery data is gone - unless PAR2 article fetches
 // failed this pass without a 430 (timeouts, resets): each can drop a whole
 // recovery volume, which is never retried within the pass, so the shortfall
-// then says nothing about the data and the pass backs off instead. The same
-// holds when the index the count came from skipped packets whose MD5 failed
-// (skippedPackets): a provider served a wrong or broken body for a PAR2
-// article that no other provider replaced this pass, and a later pass may
-// be served the right one. A packet broken only by a 430'd article of its
-// volume is not counted there (see par2UnexplainedSkips): that data is gone.
+// then says nothing about the data and the pass backs off instead. When the
+// index the count came from skipped packets whose MD5 failed
+// (skippedPackets), a provider served a wrong or broken body for a PAR2
+// article that no other provider replaced this pass. A later pass may be
+// served the right one, so the failure is suspect: not terminal on its first
+// pass, terminal once it recurs par2SuspectAttemptLimit times. A packet
+// broken only by a 430'd article of its volume is not counted there (see
+// par2UnexplainedSkips): that data is gone.
 func par2RecoveryShortfall(damaged, got, transportFails, skippedPackets int) error {
 	msg := fmt.Sprintf("%d damaged slices but only %d recovery slices fetched/available", damaged, got)
 	if transportFails == 0 && skippedPackets > 0 {
-		return par2Failf(par2Transient, "%s (transient: %d PAR2 packet(s) failed their checksum, a mis-served article?)", msg, skippedPackets)
+		return par2Failf(par2Suspect, "%s (suspect: %d PAR2 packet(s) failed their checksum, a mis-served article?)", msg, skippedPackets)
 	}
 	return par2FetchShortfall(msg, transportFails)
+}
+
+// par2TransportShortfall is par2FetchShortfall's transient failure.
+// shortfall is the failure without the fetch count, the same text each pass
+// the same shortfall comes back: recordPar2Outcome counts consecutive ones
+// and makes the outcome terminal at par2TransportShortfallLimit, once the
+// first is par2TransportShortfallWindow old.
+type par2TransportShortfall struct {
+	par2Failure
+	shortfall string
 }
 
 // par2FetchShortfall is msg as a failure that is terminal only when every
 // PAR2 article fetch this pass either succeeded or was a 430. After a timeout
 // or a reset the missing PAR2 data may well still be on the servers, so the
 // failure is tagged transient and the pass backs off and retries instead of
-// giving up on the release.
+// giving up on the release, until the same msg has come back
+// par2TransportShortfallLimit passes in a row over at least
+// par2TransportShortfallWindow.
 func par2FetchShortfall(msg string, transportFails int) error {
 	if transportFails > 0 {
-		return par2Failf(par2Transient, "%s (transient: %d PAR2 article fetch(es) failed without a 430)", msg, transportFails)
+		return &par2TransportShortfall{
+			par2Failure: par2Failure{class: par2Transient, cause: fmt.Errorf("%s (transient: %d PAR2 article fetch(es) failed without a 430)", msg, transportFails)},
+			shortfall:   msg,
+		}
 	}
 	return par2Fail(par2Terminal, errors.New(msg))
 }

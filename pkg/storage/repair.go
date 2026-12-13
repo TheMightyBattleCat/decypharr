@@ -69,6 +69,10 @@ type RepairRunStats struct {
 	// before its Matroska index. They are not stamped, so the next sweep that
 	// reaches them probes them again.
 	Unverified int `json:"unverified,omitempty"`
+	// BrakeSkipped counts entries probed after the sweep brake tripped whose
+	// files got the STAT check only, their verification read skipped. They
+	// are left dirty, so the next sweep reads them.
+	BrakeSkipped int `json:"brake_skipped,omitempty"`
 }
 
 // RepairRun is the append-only history record produced by a single sweep.
@@ -111,6 +115,28 @@ func (run *RepairRun) WasHealed(name string) bool {
 	}
 	_, ok := run.healedThisRun.Load(name)
 	return ok
+}
+
+// Snapshot returns a copy of the run's recorded fields, for a caller to read
+// or encode while a background pass keeps writing the run itself. The
+// per-run healed set is not copied.
+func (run *RepairRun) Snapshot() *RepairRun {
+	if run == nil {
+		return nil
+	}
+	return &RepairRun{
+		ID:           run.ID,
+		Trigger:      run.Trigger,
+		Status:       run.Status,
+		Stage:        run.Stage,
+		StartedAt:    run.StartedAt,
+		UpdatedAt:    run.UpdatedAt,
+		CompletedAt:  run.CompletedAt,
+		Stats:        run.Stats,
+		Error:        run.Error,
+		CancelReason: run.CancelReason,
+		Source:       run.Source,
+	}
 }
 
 // NormalizeRepairStrategy maps user-supplied values to a known strategy.
@@ -194,13 +220,7 @@ func (s *Storage) PruneRepairRuns(keep int) error {
 	if len(runs) <= keep {
 		return nil
 	}
-	for _, run := range runs[keep:] {
-		if run.Status == RepairRunRunning {
-			continue
-		}
-		_ = s.repairRuns.Delete(run.ID)
-	}
-	return nil
+	return s.deleteFinishedRuns(runs[keep:])
 }
 
 // ClearRepairRuns deletes every non-running run.
@@ -209,13 +229,17 @@ func (s *Storage) ClearRepairRuns() error {
 	if err != nil {
 		return err
 	}
+	return s.deleteFinishedRuns(runs)
+}
+
+func (s *Storage) deleteFinishedRuns(runs []*RepairRun) error {
+	var ids []string
 	for _, run := range runs {
-		if run.Status == RepairRunRunning {
-			continue
+		if run.Status != RepairRunRunning {
+			ids = append(ids, run.ID)
 		}
-		_ = s.repairRuns.Delete(run.ID)
 	}
-	return nil
+	return deleteKeys(s.repairRuns, ids)
 }
 
 // HealthStatus is the rolled-up state of an entry as seen by the repair system.
@@ -492,20 +516,24 @@ func (s *Storage) ClearEntryHealthByStatuses(statuses []HealthStatus) (int, erro
 }
 
 // clearEntryHealth deletes one record for ClearEntryHealthByStatuses, unless
-// it holds volume-order checks: those say how the file is stored, not how the
-// last probe went, and reading them again costs an article per archive
-// volume. Such a record is cut down to its name and its checks, with the
-// unknown status of an entry no sweep has probed.
+// it holds volume-order checks or a decode stamp: those describe the stored
+// file, not how the last probe went, and getting them again costs an article
+// per archive volume, or a decode of the file. Such a record is cut down to
+// its name, checks and stamp, with the unknown status of an entry no sweep
+// has probed. ClearAllDecodeVerification is what removes the stamp.
 func (s *Storage) clearEntryHealth(name string) error {
 	state, err := s.GetEntryHealth(name)
-	if err != nil || state == nil || len(state.VolumeOrderChecks) == 0 {
+	if err != nil || state == nil || (len(state.VolumeOrderChecks) == 0 && state.DecodeVerifiedAt.IsZero()) {
 		return s.DeleteEntryHealth(name)
 	}
 	return s.SaveEntryHealth(&EntryHealth{
-		EntryName:         state.EntryName,
-		Protocol:          state.Protocol,
-		Status:            HealthUnknown,
-		VolumeOrderChecks: state.VolumeOrderChecks,
+		EntryName:                 state.EntryName,
+		Protocol:                  state.Protocol,
+		Status:                    HealthUnknown,
+		VolumeOrderChecks:         state.VolumeOrderChecks,
+		DecodeVerifiedAt:          state.DecodeVerifiedAt,
+		DecodeVerifiedFingerprint: state.DecodeVerifiedFingerprint,
+		DecodeVerifiedCoverage:    state.DecodeVerifiedCoverage,
 	})
 }
 
@@ -584,7 +612,10 @@ func (s *Storage) MarkEntryDirty(entryName string, protocol config.Protocol, rea
 	state.Dirty = true
 	state.DirtyReason = reason
 	state.NextCheckDueAt = time.Time{}
-	_ = s.SaveEntryHealth(state)
+	if err := s.SaveEntryHealth(state); err != nil {
+		s.logger.Warn().Err(err).Str("entry", entryName).Str("reason", reason).
+			Msg("Failed to flag entry for a health re-check")
+	}
 }
 
 // healthCountsTTL bounds how often CountEntryHealthByStatus scans the entire

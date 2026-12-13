@@ -50,6 +50,12 @@ const (
 	// 430 on the 10th. It used to abort the pass with an error nothing
 	// classified, retried on backoff forever.
 	causeCorrupt
+	// causeUnconfirmed: a 430 or a corrupt copy from the providers that
+	// answered while another gave no answer (nntp.PartialNotFoundError:
+	// unreachable, cooling down, over quota or busy). Unreadable this pass,
+	// so folded into the damaged set like the others, but not proof the
+	// article is gone: the provider that gave no answer may hold it.
+	causeUnconfirmed
 )
 
 // concurrentSliceSource wraps a per-slice fetch function with a bounded
@@ -187,7 +193,14 @@ dispatch:
 				// "segment N: ErrSegmentShort", so the two are disjoint in
 				// practice, but a genuinely-missing article is the stronger
 				// claim and should win any overlap.
+				// A partial answer is tested before both: it unwraps to the
+				// 430 or the decode error.
 				switch {
+				case nntp.IsPartialNotFound(err):
+					s.notFoundMu.Lock()
+					s.notFound[idx] = causeUnconfirmed
+					s.notFoundMu.Unlock()
+					err = fmt.Errorf("%w: %w", par2.ErrSliceUnavailable, err)
 				case nntp.IsArticleNotFoundError(err):
 					s.notFoundMu.Lock()
 					s.notFound[idx] = causeConfirmedMissing
@@ -240,8 +253,10 @@ func (s *concurrentSliceSource) NotFoundIndices() []int64 {
 // signal about THIS code's arithmetic, not about the posting: it means a
 // segment size we persisted overstates what the article really decodes to (see
 // exactSegGeometry), and the slices counted here may be wholly intact data
-// being reconstructed from parity for no reason.
-func (s *concurrentSliceSource) DeadCauseCounts() (confirmedMissing, shortRead, corrupt int) {
+// being reconstructed from parity for no reason. unconfirmed counts slices
+// not found (or corrupt) on the providers that answered while another gave
+// no answer: not evidence against the posting.
+func (s *concurrentSliceSource) DeadCauseCounts() (confirmedMissing, shortRead, corrupt, unconfirmed int) {
 	s.notFoundMu.Lock()
 	defer s.notFoundMu.Unlock()
 	for _, cause := range s.notFound {
@@ -250,11 +265,13 @@ func (s *concurrentSliceSource) DeadCauseCounts() (confirmedMissing, shortRead, 
 			shortRead++
 		case causeCorrupt:
 			corrupt++
+		case causeUnconfirmed:
+			unconfirmed++
 		default:
 			confirmedMissing++
 		}
 	}
-	return confirmedMissing, shortRead, corrupt
+	return confirmedMissing, shortRead, corrupt, unconfirmed
 }
 
 // ReadSlice implements par2.SliceSource, satisfying the "read exactly once

@@ -50,10 +50,10 @@ func TestProbeTokenRegistryBindsFileAndExpires(t *testing.T) {
 	}
 }
 
-// probeArgs sends a token minted for this file and the probe's timeout, never
-// the process-wide internal token, and the revoke it returns ends that token.
+// probeArgs sends a token minted for this file and the probe's timeout, and
+// the revoke it returns ends that token.
 func TestProbeArgsSendsAPerProbeToken(t *testing.T) {
-	m := &Manager{internalToken: "process-wide-token"}
+	m := &Manager{}
 	var gotTTL time.Duration
 	f := &ffprobeChecker{baseURL: "http://127.0.0.1:1/webdav/", mintToken: func(h, n string, ttl time.Duration) (string, func()) {
 		gotTTL = ttl
@@ -61,10 +61,6 @@ func TestProbeArgsSendsAPerProbeToken(t *testing.T) {
 	}}
 
 	args, revoke := f.probeArgs("hash", "a b.mkv", 42*time.Second, []string{"-v", "error"})
-	joined := strings.Join(args, " ")
-	if strings.Contains(joined, m.InternalToken()) {
-		t.Fatalf("probe args carry the process-wide token: %q", joined)
-	}
 	if gotTTL != 42*time.Second {
 		t.Fatalf("token ttl %v, want the probe's timeout 42s", gotTTL)
 	}

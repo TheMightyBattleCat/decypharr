@@ -1,9 +1,9 @@
 package webdav
 
 import (
-	"crypto/subtle"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -70,6 +70,8 @@ func (h *Handler) Routes() chi.Router {
 // front of all but the internal path. Split out of Routes so tests can serve
 // the real routes without the readiness gate.
 func (h *Handler) mountRoutes(r chi.Router) {
+	r.Use(EscapedRoutePath)
+
 	// The internal path is a static prefix, so chi matches it ahead of the
 	// {group} routes below. Its folder levels answer 404: nothing is ever
 	// listed through it. It sits outside the auth middleware: its file
@@ -93,6 +95,30 @@ func (h *Handler) mountRoutes(r chi.Router) {
 	})
 }
 
+// EscapedRoutePath makes the routes of the router it is used on match the
+// request's escaped path, so their path parameters arrive escaped and the
+// handler's one utils.PathUnescape decodes them exactly once. Without it chi
+// matches on the already decoded r.URL.Path whenever the client escaped the
+// way Go does (r.URL.RawPath empty), and a name holding "%41", "%2F" or "%25"
+// was decoded a second time into another name. When RawPath is set, chi
+// already routes on it and nothing changes. Use it as the router's first
+// middleware: it must run before that router matches a route.
+func EscapedRoutePath(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rctx := chi.RouteContext(r.Context()); rctx != nil && r.URL.RawPath == "" {
+			if rctx.RoutePath == "" {
+				rctx.RoutePath = r.URL.EscapedPath()
+			} else {
+				// A mounted router's RoutePath is the decoded tail of
+				// r.URL.Path; escaping is per byte, so escaping the tail
+				// gives the tail of the escaped path.
+				rctx.RoutePath = (&url.URL{Path: rctx.RoutePath}).EscapedPath()
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (h *Handler) IsDisabled() bool {
 	cfg := config.Get()
 	return cfg.DisableWebDav
@@ -112,12 +138,10 @@ func (h *Handler) handler(current *manager.FileInfo, children []manager.FileInfo
 		h.handleDelete(current, w, r)
 	case PROPFIND:
 		h.handlePropfind(current, children, w, r)
-	case "COPY":
-		h.handleCopy(current, w, r, false)
+	case "COPY", "MOVE":
+		h.handleCopy(w)
 	case "OPTIONS":
 		h.handleOptions(w, r)
-	case "MOVE":
-		h.handleCopy(current, w, r, true)
 	default:
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
@@ -145,6 +169,10 @@ func (h *Handler) handleTorrentFolder(w http.ResponseWriter, r *http.Request) {
 	torrent := utils.PathUnescape(chi.URLParam(r, "torrent"))
 
 	currentInfo, children := h.manager.GetTorrentChildren(torrent)
+	if currentInfo == nil {
+		http.Error(w, "Not Found", http.StatusNotFound)
+		return
+	}
 	h.handler(currentInfo, children, w, r)
 }
 
@@ -252,21 +280,4 @@ func isReadMethod(method string) bool {
 		return true
 	}
 	return false
-}
-
-// isInternalBearer reports whether the request carries the manager's
-// process-wide internal token. No caller sends it any more: our own ffprobe
-// checks use per-probe tokens on the internal path (handleInternalFile), and
-// the auth middleware no longer accepts this token. Only handleDownload still
-// looks at it, to serve such a read as a verification read.
-func (h *Handler) isInternalBearer(r *http.Request) bool {
-	token := h.manager.InternalToken()
-	if token == "" {
-		return false
-	}
-	after, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(after), []byte(token)) == 1
 }

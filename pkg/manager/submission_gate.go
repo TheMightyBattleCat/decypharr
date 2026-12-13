@@ -14,8 +14,8 @@ const torrentSubmissionDedupWindow = 5 * time.Minute
 
 // torrentSubmissionGate coalesces concurrent submissions and suppresses
 // repeated successful submissions until the caller has been quiet for window.
-// A sliding window is intentional: an Arr re-grab loop must not be allowed to
-// submit indefinitely just because it runs more frequently than the TTL.
+// The window slides, and applies only while the queue still holds the release:
+// once its row is removed, the next add is a real re-add and is submitted.
 type torrentSubmissionGate struct {
 	mu     sync.Mutex
 	recent map[string]time.Time
@@ -47,16 +47,18 @@ func torrentSubmissionKey(req *ImportRequest) string {
 	return provider + ":" + hash
 }
 
-func (g *torrentSubmissionGate) Do(ctx context.Context, key string, submit func() error) error {
+// Do runs submit for key. held reports whether the queue still has a row for
+// the release; it is asked only for a key inside its window.
+func (g *torrentSubmissionGate) Do(ctx context.Context, key string, held func() bool, submit func() error) error {
 	if key == "" {
 		return submit()
 	}
-	if g.touchRecent(key, g.now()) {
+	if g.touchRecent(key, g.now(), held) {
 		return nil
 	}
 
 	result := g.group.DoChan(key, func() (any, error) {
-		if g.touchRecent(key, g.now()) {
+		if g.touchRecent(key, g.now(), held) {
 			return nil, nil
 		}
 		if err := submit(); err != nil {
@@ -81,7 +83,13 @@ func (g *torrentSubmissionGate) now() time.Time {
 	return g.clock()
 }
 
-func (g *torrentSubmissionGate) touchRecent(key string, now time.Time) bool {
+func (g *torrentSubmissionGate) touchRecent(key string, now time.Time, held func() bool) bool {
+	if !g.seenWithin(key, now) {
+		return false
+	}
+	// Asked without the lock: held reads the queue store.
+	inQueue := held()
+
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
@@ -89,8 +97,20 @@ func (g *torrentSubmissionGate) touchRecent(key string, now time.Time) bool {
 	if !ok || !now.Before(last.Add(g.window)) {
 		return false
 	}
+	if !inQueue {
+		delete(g.recent, key)
+		return false
+	}
 	g.recent[key] = now
 	return true
+}
+
+func (g *torrentSubmissionGate) seenWithin(key string, now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	last, ok := g.recent[key]
+	return ok && now.Before(last.Add(g.window))
 }
 
 func (g *torrentSubmissionGate) mark(key string, now time.Time) {

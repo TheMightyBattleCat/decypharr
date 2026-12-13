@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/retry"
 	"github.com/sirrobot01/decypharr/internal/utils"
@@ -44,6 +45,11 @@ type ActiveStream struct {
 	LastActive int64  `json:"last_active"` // Last activity timestamp (for observability)
 	Debrid     string `json:"debrid,omitempty"`
 	Client     string `json:"client,omitempty"` // Client identifier (User-Agent for WebDAV, "DFS" for DFS)
+
+	// opens counts the open streams that share this record (one per
+	// TrackStream not yet untracked). A record is never changed once
+	// stored: each register or unregister stores a copy.
+	opens int
 }
 
 // === Active Streams Tracking ===
@@ -61,29 +67,50 @@ func (m *Manager) registerStream(entryName, infoHash, fileName string, fileSize 
 	}
 	now := utils.NowUnix()
 
-	stream := &ActiveStream{
-		ID:         streamID,
-		EntryName:  entryName,
-		InfoHash:   infoHash,
-		FileName:   fileName,
-		FileSize:   fileSize,
-		Source:     source,
-		StartedAt:  now,
-		LastActive: now,
-		Debrid:     debrid,
-		Client:     client,
-	}
-
-	m.activeStreams.Store(streamID, stream)
+	// Several streams can be open on one file at once (the share layer
+	// opens one per fetch, the mount one per playback handle), so the
+	// record counts its opens and goes only when the last one closes.
+	m.activeStreams.Compute(streamID, func(old *ActiveStream, loaded bool) (*ActiveStream, xsync.ComputeOp) {
+		if loaded {
+			next := *old
+			next.opens++
+			next.LastActive = now
+			return &next, xsync.UpdateOp
+		}
+		return &ActiveStream{
+			ID:         streamID,
+			EntryName:  entryName,
+			InfoHash:   infoHash,
+			FileName:   fileName,
+			FileSize:   fileSize,
+			Source:     source,
+			StartedAt:  now,
+			LastActive: now,
+			Debrid:     debrid,
+			Client:     client,
+			opens:      1,
+		}, xsync.UpdateOp
+	})
 	return streamID
 }
 
-// unregisterStream removes an active stream entry if it exists.
+// unregisterStream closes one open of an active stream record, and removes
+// the record when it was the last.
 func (m *Manager) unregisterStream(streamID string) {
 	if streamID == "" {
 		return
 	}
-	m.activeStreams.Delete(streamID)
+	m.activeStreams.Compute(streamID, func(old *ActiveStream, loaded bool) (*ActiveStream, xsync.ComputeOp) {
+		if !loaded {
+			return old, xsync.CancelOp
+		}
+		if old.opens <= 1 {
+			return nil, xsync.DeleteOp
+		}
+		next := *old
+		next.opens--
+		return &next, xsync.UpdateOp
+	})
 }
 
 // GetActiveStreams returns all currently active streams.
@@ -208,6 +235,16 @@ func (m *Manager) NotePlaybackWait(entry *storage.Entry, filename string, d time
 		return
 	}
 	m.usenet.NotePlaybackWait(entry.InfoHash, filename, d)
+}
+
+// NotePlaybackTouch records that a client read of entry's filename was served
+// from the buffer in front of Stream without waiting - see
+// usenet.Usenet.NotePlaybackTouch. A no-op for anything but a usenet entry.
+func (m *Manager) NotePlaybackTouch(entry *storage.Entry, filename string) {
+	if entry == nil || entry.Protocol != config.ProtocolNZB || m.usenet == nil {
+		return
+	}
+	m.usenet.NotePlaybackTouch(entry.InfoHash, filename)
 }
 
 // TrackStream registers an active stream for observability and returns the stream ID.
@@ -341,6 +378,13 @@ func (m *Manager) streamLink(ctx context.Context, url string, file *storage.File
 			}
 		case sliced:
 			// The whole file: a 206 to the link, but a 200 to the client.
+			meta.StatusCode = http.StatusOK
+			if header != nil {
+				header.Del("Content-Range")
+			}
+		case !isPartial && resp.StatusCode == http.StatusPartialContent:
+			// The link was always asked for a range; the whole file is
+			// still a 200 to the client.
 			meta.StatusCode = http.StatusOK
 			if header != nil {
 				header.Del("Content-Range")

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/sirrobot01/decypharr/internal/request"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -57,15 +58,18 @@ func (a *Arr) GetMedia(ctx context.Context, mediaId string) ([]Content, error) {
 		return nil, fmt.Errorf("failed to get series: %s", resp.Status)
 	}
 	// GetReader series files
+	// Every series must answer: a series whose files or episodes cannot be
+	// read fails the whole listing, so no caller mistakes it for a series
+	// that has no files.
 	contents := make([]Content, 0)
-	var seriesFiles []seriesFile
 	for _, d := range data {
 		if ctx != nil && ctx.Err() != nil {
-			return contents, ctx.Err()
+			return nil, ctx.Err()
 		}
-		_, err = a.RequestCtx(ctx, http.MethodGet, fmt.Sprintf("api/v3/episodefile?seriesId=%d", d.Id), nil, &seriesFiles)
-		if err != nil {
-			continue
+		var seriesFiles []seriesFile
+		resp, err = a.RequestCtx(ctx, http.MethodGet, fmt.Sprintf("api/v3/episodefile?seriesId=%d", d.Id), nil, &seriesFiles)
+		if err = seriesCallErr(resp, err); err != nil {
+			return nil, fmt.Errorf("series %q (id %d): episode files: %w", d.Title, d.Id, err)
 		}
 		var ct Content
 
@@ -78,9 +82,9 @@ func (a *Arr) GetMedia(ctx context.Context, mediaId string) ([]Content, error) {
 			Id:    d.Id,
 		}
 		var episodes []episode
-		_, err = a.RequestCtx(ctx, http.MethodGet, fmt.Sprintf("api/v3/episode?seriesId=%d", d.Id), nil, &episodes)
-		if err != nil {
-			continue
+		resp, err = a.RequestCtx(ctx, http.MethodGet, fmt.Sprintf("api/v3/episode?seriesId=%d", d.Id), nil, &episodes)
+		if err = seriesCallErr(resp, err); err != nil {
+			return nil, fmt.Errorf("series %q (id %d): episodes: %w", d.Title, d.Id, err)
 		}
 		for _, e := range episodes {
 			episodesByFile[e.EpisodeFileID] = append(episodesByFile[e.EpisodeFileID], e)
@@ -120,6 +124,18 @@ func (a *Arr) GetMedia(ctx context.Context, mediaId string) ([]Content, error) {
 		contents = append(contents, ct)
 	}
 	return contents, nil
+}
+
+// seriesCallErr turns a per-series call's transport or decode error, or a
+// non-2xx answer, into an error.
+func seriesCallErr(resp *http.Response, err error) error {
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("%s", resp.Status)
+	}
+	return nil
 }
 
 // multiEpisodeFilenameRe matches an "E01-E02" / "E01E02" / "E01-02" style
@@ -189,8 +205,9 @@ func (a *Arr) GetMovies(ctx context.Context, tvId string) ([]Content, error) {
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode == http.StatusNotFound {
-		// This is likely Lidarr or Readarr
+	// 404 is likely Lidarr or Readarr. Any other non-2xx (a refused key,
+	// a proxy error page) is an error too, never an empty library.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("failed to get movies: %s", resp.Status)
 	}
 	a.Type = Radarr
@@ -312,7 +329,7 @@ func (a *Arr) NextEpisode(ctx context.Context, seriesId, seasonNumber, episodeNu
 		return NextEpisodeInfo{}, false, fmt.Errorf("NextEpisode is only supported for Sonarr")
 	}
 	var episodes []episode
-	if _, err := a.RequestCtx(ctx, http.MethodGet, fmt.Sprintf("api/v3/episode?seriesId=%d", seriesId), nil, &episodes); err != nil {
+	if err := a.requestCtxOK(ctx, http.MethodGet, fmt.Sprintf("api/v3/episode?seriesId=%d", seriesId), nil, &episodes); err != nil {
 		return NextEpisodeInfo{}, false, err
 	}
 	for _, e := range episodes {
@@ -327,14 +344,15 @@ func (a *Arr) NextEpisode(ctx context.Context, seriesId, seasonNumber, episodeNu
 		}
 		if info.HasFile {
 			var files []seriesFile
-			if _, err := a.RequestCtx(ctx, http.MethodGet, fmt.Sprintf("api/v3/episodefile?seriesId=%d", seriesId), nil, &files); err == nil {
-				for _, f := range files {
-					if f.Id == e.EpisodeFileID {
-						info.FileId = f.Id
-						info.Path = f.Path
-						info.Size = f.Size
-						break
-					}
+			if err := a.requestCtxOK(ctx, http.MethodGet, fmt.Sprintf("api/v3/episodefile?seriesId=%d", seriesId), nil, &files); err != nil {
+				return NextEpisodeInfo{}, false, err
+			}
+			for _, f := range files {
+				if f.Id == e.EpisodeFileID {
+					info.FileId = f.Id
+					info.Path = f.Path
+					info.Size = f.Size
+					break
 				}
 			}
 		}
@@ -455,7 +473,7 @@ func (a *Arr) batchDeleteFiles(ctx context.Context, files []ContentFile) error {
 		payload = struct {
 			EpisodeFileIds []int `json:"episodeFileIds"`
 		}{EpisodeFileIds: ids}
-		if _, err := a.RequestCtx(ctx, http.MethodDelete, "api/v3/episodefile/bulk", payload, nil); err != nil {
+		if err := a.requestCtxOK(ctx, http.MethodDelete, "api/v3/episodefile/bulk", payload, nil); err != nil {
 			// The bulk endpoint fails the WHOLE batch if any single id no longer
 			// exists (Sonarr's strict row-count check 500s). A stale id is
 			// common after a prior repair cycle replaced the file. Fall back to
@@ -467,7 +485,7 @@ func (a *Arr) batchDeleteFiles(ctx context.Context, files []ContentFile) error {
 		payload = struct {
 			MovieFileIds []int `json:"movieFileIds"`
 		}{MovieFileIds: ids}
-		if _, err := a.RequestCtx(ctx, http.MethodDelete, "api/v3/moviefile/bulk", payload, nil); err != nil {
+		if err := a.requestCtxOK(ctx, http.MethodDelete, "api/v3/moviefile/bulk", payload, nil); err != nil {
 			return a.deleteFilesIndividually(ctx, "api/v3/moviefile", ids)
 		}
 	default:
@@ -489,6 +507,9 @@ func (a *Arr) deleteFilesIndividually(ctx context.Context, basePath string, ids 
 			return ctx.Err()
 		}
 		resp, err := a.RequestCtx(ctx, http.MethodDelete, fmt.Sprintf("%s/%d", basePath, id), nil, nil)
+		if resp != nil {
+			request.DrainAndClose(resp.Body)
+		}
 		if err != nil {
 			// Transport/retry give-up. If the resource is already gone that's
 			// success; otherwise remember the first real error but keep going so

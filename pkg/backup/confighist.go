@@ -423,6 +423,11 @@ func applyConfigJSON(_ context.Context, data []byte) (prev, published *config.Co
 			return err
 		}
 		prev = p
+		// The version holds config.json's values for the fields the
+		// environment overrides; those stay in force.
+		if err := next.CarryEnvOverrides(c); err != nil {
+			return err
+		}
 		next.Auth = c.Auth
 		if c.SessionSecret != "" {
 			next.SessionSecret = c.SessionSecret

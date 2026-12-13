@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -54,7 +55,10 @@ func (r *Repair) deleteEntryWhenIdle(hash, name string) (deleted bool, err error
 }
 
 // resumeIdleDeletes replays the deferred deletes a restart interrupted: each
-// still-stored entry is deleted now, or once its stream closes.
+// still-stored entry is deleted now, or once its stream closes. A restored
+// database brings back the deletes that were pending when it was snapshotted,
+// so under the post-restore hold they all wait, and releasing the hold runs
+// this again.
 func (r *Repair) resumeIdleDeletes() {
 	st := r.manager.storage
 	if st == nil {
@@ -62,6 +66,10 @@ func (r *Repair) resumeIdleDeletes() {
 	}
 	var pending []*storage.PendingDelete
 	_ = st.ForEachPendingDelete(func(pd *storage.PendingDelete) { pending = append(pending, pd) })
+	if len(pending) > 0 && !r.manager.destructiveGate(destructiveRequest{
+		action: "deferred delete", target: strconv.Itoa(len(pending)) + " pending"}).allowed() {
+		return
+	}
 	for _, pd := range pending {
 		if e, err := r.manager.GetEntry(pd.InfoHash); err != nil || e == nil {
 			_ = st.DeletePendingDelete(pd.InfoHash) // already gone

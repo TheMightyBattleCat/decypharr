@@ -31,7 +31,7 @@ func TestExecuteWithFailoverCountsForeignBodiesPerProvider(t *testing.T) {
 			return err
 		}
 		if meta == nil || meta.Size != int64(len(data)) {
-			return NewForeignArticleError("wrong size")
+			return NewForeignArticleError(conn.Host(), "wrong size")
 		}
 		return nil
 	})

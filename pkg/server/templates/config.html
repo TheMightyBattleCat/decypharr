@@ -244,7 +244,10 @@
                                     <textarea class="textarea w-full" id="allowedExtensions" name="allowed_file_types"
                                               placeholder="mkv, mp4, avi, mov"></textarea>
                                     <span class="text-sm opacity-70">Comma-separated list of allowed file
-                                        extensions</span>
+                                        extensions. For Usenet this filters media files (video and audio) and
+                                        stored files inside archives; leave video types in the list or video
+                                        downloads fail. Subtitle and text files posted outside an archive are
+                                        not imported for Usenet.</span>
                                 </div>
                             </div>
 
@@ -298,7 +301,8 @@
                                 </label>
                                 <input type="text" class="input w-full" name="download_folder"
                                        id="download_folder" placeholder="/mnt/symlinks/">
-                                <span class="text-sm opacity-70">Folder exposed to qBittorrent, SABnzbd, and Arr applications</span>
+                                <span class="text-sm opacity-70">Folder exposed to qBittorrent, SABnzbd, and Arr applications. Requires a
+                                    restart.</span>
                             </div>
                             <div>
                                 <label class="label" for="default_download_action">
@@ -310,6 +314,7 @@
                                     <option value="download">Download Files</option>
                                     <option value="none">No Action</option>
                                 </select>
+                                <span class="text-sm opacity-70">With No Action, an Arr's download still ends in the client's history as completed, until the Arr removes it.</span>
                             </div>
                             <div>
                                 <label class="label" for="refresh_interval">
@@ -359,7 +364,8 @@
                                            name="always_rm_tracker_urls" id="always_rm_tracker_urls">
                                     <div>
                                         <span class="font-medium">Always Remove Tracker URLs</span>
-                                        <div class="label-text-alt">Remove tracker URLs before submitting torrents to providers</div>
+                                        <div class="label-text-alt">Remove tracker URLs before submitting torrents to providers. Requires a
+                                            restart.</div>
                                     </div>
                                 </label>
                             </div>
@@ -498,7 +504,12 @@
                                         token</span>
                                 </div>
                             </div>
-                            <div class="flex justify-end items-center mt-5">
+                            <div class="flex justify-end items-center gap-2 mt-5">
+                                <button type="button" id="sign-out-everywhere-btn" class="btn btn-outline btn-warning"
+                                        onclick="signOutEverywhere();"
+                                        title="Ends every signed-in browser, this one too; the login and API token stay">
+                                    <i class="bi bi-box-arrow-right mr-2"></i>Sign out everywhere
+                                </button>
                                 <button type="button" id="update-auth-btn" class="btn btn-primary"
                                         onclick="updateAuthSettings();">
                                     <i class="bi bi-shield-check mr-2"></i>Update Authentication
@@ -554,75 +565,7 @@
                         <div>
                             <p class="text-sm opacity-70 mb-4">Select which events should trigger notifications.
                                 If none are selected, all events are enabled.</p>
-                            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                                <div>
-                                    <label class="label cursor-pointer justify-start gap-2">
-                                        <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
-                                               name="notifications.events[]" value="download_complete">
-                                        <div>
-                                            <span class="font-medium text-sm">Download Complete</span>
-                                            <div class="label-text-alt">When a download finishes successfully
-                                            </div>
-                                        </div>
-                                    </label>
-                                </div>
-
-                                <div>
-                                    <label class="label cursor-pointer justify-start gap-2">
-                                        <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
-                                               name="notifications.events[]" value="download_failed">
-                                        <div>
-                                            <span class="font-medium text-sm">Download Failed</span>
-                                            <div class="label-text-alt">When a download fails</div>
-                                        </div>
-                                    </label>
-                                </div>
-
-                                <div>
-                                    <label class="label cursor-pointer justify-start gap-2">
-                                        <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
-                                               name="notifications.events[]" value="repair_pending">
-                                        <div>
-                                            <span class="font-medium text-sm">Repair Pending</span>
-                                            <div class="label-text-alt">When repair finds issues awaiting action
-                                            </div>
-                                        </div>
-                                    </label>
-                                </div>
-
-                                <div>
-                                    <label class="label cursor-pointer justify-start gap-2">
-                                        <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
-                                               name="notifications.events[]" value="repair_complete">
-                                        <div>
-                                            <span class="font-medium text-sm">Repair Complete</span>
-                                            <div class="label-text-alt">When repair finishes successfully</div>
-                                        </div>
-                                    </label>
-                                </div>
-
-                                <div>
-                                    <label class="label cursor-pointer justify-start gap-2">
-                                        <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
-                                               name="notifications.events[]" value="repair_failed">
-                                        <div>
-                                            <span class="font-medium text-sm">Repair Failed</span>
-                                            <div class="label-text-alt">When repair encounters an error</div>
-                                        </div>
-                                    </label>
-                                </div>
-
-                                <div>
-                                    <label class="label cursor-pointer justify-start gap-2">
-                                        <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
-                                               name="notifications.events[]" value="repair_cancelled">
-                                        <div>
-                                            <span class="font-medium text-sm">Repair Cancelled</span>
-                                            <div class="label-text-alt">When repair job is cancelled</div>
-                                        </div>
-                                    </label>
-                                </div>
-                            </div>
+                            <div id="notificationEvents" class="space-y-4"></div>
                         </div>
                     </div>
                     </div>
@@ -1889,7 +1832,8 @@ fe80::/10</textarea>
                             <label class="label cursor-pointer justify-start gap-3">
                                 <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
                                        id="repair.auto_repair" name="repair.auto_repair">
-                                <span class="label-text font-medium">Auto-repair when broken</span>
+                                <span class="label-text font-medium tooltip tooltip-right"
+                                      data-tip="When off, sweeps and webhooks only check: nothing is deleted or re-searched, even when a Tautulli webhook sends fix=true. The Repair page's Recheck still repairs when you ask it to.">Auto-repair when broken</span>
                             </label>
                             <label class="label cursor-pointer justify-start gap-3">
                                 <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
@@ -1900,8 +1844,8 @@ fe80::/10</textarea>
                                 <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
                                        id="repair.repair_on_playback_failure" name="repair.repair_on_playback_failure">
                                 <span class="label-text font-medium tooltip tooltip-left"
-                                      data-tip="Triggers when a DFS read hits an expired article (NNTP 430). Built-in DFS mount only — rclone/WebDAV playback won't trigger it.">
-                                    Auto-repair on playback failure (NNTP 430, DFS only)
+                                      data-tip="Triggers when a playback read (DFS mount or WebDAV) hits expired articles (NNTP 430) that padding cannot cover. A release with PAR2 gets a PAR2 repair either way (PAR2 repair mode decides); this setting only allows the delete and re-search. When off, nothing found during playback deletes or re-grabs a file, even when its PAR2 repair fails: the sweep decides.">
+                                    Auto-repair on playback failure (NNTP 430)
                                 </span>
                             </label>
                             <label class="label cursor-pointer justify-start gap-3">
@@ -2375,6 +2319,30 @@ fe80::/10</textarea>
             window.decypharrUtils.createToast('Failed to refresh token: ' + error.message, 'error');
         } finally {
             window.decypharrUtils.setButtonLoading(refreshBtn, false);
+        }
+    }
+
+    // Ends every browser session, this one included; the login, password and
+    // API token are kept.
+    async function signOutEverywhere() {
+        if (!confirm('Sign out every browser, this one included? The login and the API token stay as they are.')) {
+            return;
+        }
+        const btn = document.getElementById('sign-out-everywhere-btn');
+        window.decypharrUtils.setButtonLoading(btn, true, 'Sign out everywhere');
+        try {
+            const response = await window.decypharrUtils.fetcher('/api/sign-out-everywhere', {
+                method: 'POST'
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                throw new Error(data.error || 'request failed');
+            }
+            window.location.href = window.decypharrUtils.joinURL(window.decypharrUtils.urlBase || '/', 'login');
+        } catch (error) {
+            console.error('Error signing out everywhere:', error);
+            window.decypharrUtils.createToast('Failed to sign out everywhere: ' + error.message, 'error');
+            window.decypharrUtils.setButtonLoading(btn, false);
         }
     }
 

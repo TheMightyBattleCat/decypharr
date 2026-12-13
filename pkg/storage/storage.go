@@ -3,9 +3,12 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -37,6 +40,8 @@ type Storage struct {
 	healthCountsMu      sync.Mutex
 	healthCounts        map[HealthStatus]int
 	healthCountsBuiltAt time.Time
+
+	entryChange atomic.Pointer[func()]
 }
 
 // rebuildableStoreNames are the stores that hold only history or state the
@@ -62,8 +67,12 @@ func createItemStores(baseDir string, baseOptions appendstore.Options, log zerol
 	for _, name := range storeNames {
 		path := filepath.Join(baseDir, name+".db")
 		store, err := appendstore.Open(path, baseOptions)
-		if err != nil && errors.Is(err, appendstore.ErrCorruptedData) && rebuildableStoreNames[name] {
-			store, err = reopenCorruptStore(path, baseOptions, err, log)
+		if err != nil && errors.Is(err, appendstore.ErrCorruptedData) {
+			if empty, checkErr := holdsNoRecord(path); checkErr == nil && empty {
+				store, err = reopenEmptyStore(path, baseOptions, err, log)
+			} else if rebuildableStoreNames[name] {
+				store, err = reopenCorruptStore(path, baseOptions, err, log)
+			}
 		}
 		if err != nil {
 			closeOpened()
@@ -73,7 +82,7 @@ func createItemStores(baseDir string, baseOptions appendstore.Options, log zerol
 			}
 			if errors.Is(err, appendstore.ErrCorruptedData) {
 				return nil, fmt.Errorf("the %s database (%s) is damaged and cannot be opened. "+
-					"Stop Decypharr and restore the db folder from a backup: %w", name, path, err)
+					"Restore the db folder from a backup, then start Decypharr again: %w", name, path, err)
 			}
 			return nil, fmt.Errorf("failed to create %s store: %w", name, err)
 		}
@@ -82,16 +91,80 @@ func createItemStores(baseDir string, baseOptions appendstore.Options, log zerol
 	return items, nil
 }
 
-// reopenCorruptStore moves a damaged store file aside and opens a fresh one
-// in its place. openErr is the error the damaged file gave.
-func reopenCorruptStore(path string, options appendstore.Options, openErr error, log zerolog.Logger) (*appendstore.Store, error) {
+// storeHeaderSize is the size of an appendstore file header. A file shorter
+// than it cannot hold a record.
+const storeHeaderSize = 16
+
+// holdsNoRecord reports whether a store file that failed to open cannot hold
+// a record: it is shorter than the header, or every byte in it is zero (a
+// record never has a length of zero). Such a file is a store whose creation
+// was cut off, or whose data never reached the disk.
+func holdsNoRecord(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if info.Size() < storeHeaderSize {
+		return true, nil
+	}
+	buf := make([]byte, 64<<10)
+	for {
+		n, err := f.Read(buf)
+		for _, b := range buf[:n] {
+			if b != 0 {
+				return false, nil
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+}
+
+// moveAsideAndReopen moves a store file that failed to open aside and opens
+// a fresh one in its place. openErr is the error the file gave.
+func moveAsideAndReopen(path string, options appendstore.Options, openErr error) (*appendstore.Store, string, error) {
 	aside := path + corruptStoreSuffix + time.Now().UTC().Format("20060102T150405Z")
 	if err := os.Rename(path, aside); err != nil {
-		return nil, errors.Join(openErr, fmt.Errorf("move the damaged file aside: %w", err))
+		return nil, "", errors.Join(openErr, fmt.Errorf("move the damaged file aside: %w", err))
 	}
 	store, err := appendstore.Open(path, options)
 	if err != nil {
-		return nil, errors.Join(openErr, fmt.Errorf("open a fresh store after moving the damaged file to %s: %w", aside, err))
+		return nil, "", errors.Join(openErr, fmt.Errorf("open a fresh store after moving the damaged file to %s: %w", aside, err))
+	}
+	return store, aside, nil
+}
+
+// reopenEmptyStore moves aside a store file that holds no record and no
+// valid header, and opens a fresh one in its place. Nothing is lost, so it
+// is a warning, not an error.
+func reopenEmptyStore(path string, options appendstore.Options, openErr error, log zerolog.Logger) (*appendstore.Store, error) {
+	store, aside, err := moveAsideAndReopen(path, options, openErr)
+	if err != nil {
+		return nil, err
+	}
+	log.Warn().
+		Err(openErr).
+		Str("database", path).
+		Str("moved_to", aside).
+		Msg("Database file held no record and no valid header (its creation was cut off, or its data never reached the disk): moved it aside and started it empty")
+	return store, nil
+}
+
+// reopenCorruptStore moves a damaged store file aside and opens a fresh one
+// in its place. openErr is the error the damaged file gave.
+func reopenCorruptStore(path string, options appendstore.Options, openErr error, log zerolog.Logger) (*appendstore.Store, error) {
+	store, aside, err := moveAsideAndReopen(path, options, openErr)
+	if err != nil {
+		return nil, err
 	}
 	log.Error().
 		Err(openErr).
@@ -114,7 +187,25 @@ func dropLegacyStores(baseDir string, log zerolog.Logger) {
 	}
 }
 
+// NewStorage opens the database in dbPath, creating it when missing. It
+// migrates old entry metadata and makes the name index agree with the
+// entries (logging what it refiled and dropped).
 func NewStorage(dbPath string) (*Storage, error) {
+	return openStorage(dbPath, true)
+}
+
+// OpenStaged opens a database as NewStorage does but leaves the name index
+// as it is. A restore's staging and check opens use it: they compare the
+// stores with what the import wrote, and the first real start after the
+// swap repairs the index and logs it.
+func OpenStaged(dbPath string) (*Storage, error) {
+	return openStorage(dbPath, false)
+}
+
+// maxLoggedFolders caps the dropped folder names one start-up log line lists.
+const maxLoggedFolders = 50
+
+func openStorage(dbPath string, repairIndex bool) (*Storage, error) {
 	dbPath = filepath.Clean(dbPath)
 	if err := os.MkdirAll(dbPath, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create db directory: %w", err)
@@ -145,6 +236,16 @@ func NewStorage(dbPath string) (*Storage, error) {
 				Msg("Upgrading database format. Older Decypharr builds cannot read it; restore the backup to go back")
 			return nil
 		},
+		// A file that ends in zeros lost writes that never reached the disk
+		// (a crash on a filesystem that does not order data before size).
+		// The records before them are kept; say what was dropped.
+		OnZeroTail: func(info appendstore.ZeroTailInfo) {
+			log.Warn().
+				Str("database", info.Path).
+				Int64("offset", info.Offset).
+				Int64("bytes", info.Bytes).
+				Msg("Database ended in zero bytes where data should be: dropped them and kept every record before them. Writes made just before the last stop may be lost")
+		},
 	}
 
 	itemStores, err := createItemStores(dbPath, baseOptions, log)
@@ -172,7 +273,39 @@ func NewStorage(dbPath string) (*Storage, error) {
 		log.Info().Int("count", count).Msg("Migrated entry metadata to new format")
 	}
 
+	if !repairIndex {
+		return s, nil
+	}
+	refiled, dropped, err := s.reconcileEntryItems()
+	slices.Sort(dropped)
+	shown := dropped
+	if len(shown) > maxLoggedFolders {
+		shown = shown[:maxLoggedFolders]
+	}
+	if err != nil {
+		log.Warn().Err(err).Int("refiled", refiled).Int("dropped", len(dropped)).Strs("dropped_folders", shown).Msg("Name index check failed")
+	} else if refiled+len(dropped) > 0 {
+		log.Warn().Int("refiled", refiled).Int("dropped", len(dropped)).Strs("dropped_folders", shown).
+			Int("dropped_not_listed", len(dropped)-len(shown)).
+			Msg("Name index disagreed with the entries: refiled entries and dropped folders no entry lists")
+	}
+
 	return s, nil
+}
+
+// OnEntryChange registers fn to run after every successful write or delete of
+// an entry or of its name index, so that what is derived from them (the mount
+// listings) can be dropped whichever caller made the change. There is one
+// slot: a later registration replaces the earlier one. fn runs on the writer's
+// goroutine and must return quickly.
+func (s *Storage) OnEntryChange(fn func()) {
+	s.entryChange.Store(&fn)
+}
+
+func (s *Storage) entryChanged() {
+	if fn := s.entryChange.Load(); fn != nil {
+		(*fn)()
+	}
 }
 
 // WriteCount is the number of writes and deletes the stores have taken since

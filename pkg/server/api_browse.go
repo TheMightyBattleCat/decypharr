@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"github.com/sirrobot01/decypharr/pkg/backup"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	json "github.com/bytedance/sonic"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/utils"
@@ -317,7 +319,7 @@ func (s *Server) handleBrowseTorrentFiles(w http.ResponseWriter, r *http.Request
 
 // handleDeleteBrowseTorrent deletes a torrent by info hash
 func (s *Server) handleDeleteBrowseTorrent(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
+	id := utils.PathUnescape(chi.URLParam(r, "id"))
 	if id == "" {
 		http.Error(w, "Torrent ID is required", http.StatusBadRequest)
 		return
@@ -327,6 +329,10 @@ func (s *Server) handleDeleteBrowseTorrent(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := s.manager.DeleteEntry(id, true); err != nil {
+		if errors.Is(err, appendstore.ErrKeyNotFound) {
+			http.Error(w, "Entry not found", http.StatusNotFound)
+			return
+		}
 		s.logger.Error().Err(err).Str("id", id).Msg("Failed to delete entry")
 		http.Error(w, "Failed to delete entry", http.StatusInternalServerError)
 		return
@@ -357,17 +363,14 @@ func (s *Server) handleBatchDeleteBrowseTorrents(w http.ResponseWriter, r *http.
 	if s.preActionRefused(w, r, backup.ActionDeleteEntries) {
 		return
 	}
-	if err := s.manager.DeleteTorrents(req.IDs, true); err != nil {
-		s.logger.Error().Err(err).Msg("Failed to delete torrents")
-		http.Error(w, "Failed to delete torrents", http.StatusInternalServerError)
-		return
+	// An error status only when every id failed: otherwise the lists say
+	// what happened to each one.
+	res := s.manager.DeleteTorrents(req.IDs, true)
+	status := http.StatusOK
+	if len(res.Failed) == len(req.IDs) {
+		status = http.StatusInternalServerError
 	}
-
-	utils.JSONResponse(w, map[string]any{
-		"success": true,
-		"message": "Torrents deleted successfully",
-		"count":   len(req.IDs),
-	}, http.StatusOK)
+	utils.JSONResponse(w, res, status)
 }
 
 // handleStaleNZBsPreview classifies every NZB entry and returns the ones
@@ -475,7 +478,7 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 		s.handleTorrentDownload(w, r, entry, file)
 		return
 	case config.ProtocolNZB:
-		s.handleUsenetDownload(w, r, torrentName, file)
+		s.handleUsenetDownload(w, r, entry, file)
 		return
 	default:
 		s.logger.Error().Msgf("Unsupported protocol: %s for %s/%s", entry.Protocol, entry.Name, fileName)
@@ -498,11 +501,20 @@ func (s *Server) handleTorrentDownload(w http.ResponseWriter, r *http.Request, e
 	http.Redirect(w, r, link.DownloadLink, http.StatusFound)
 }
 
-func (s *Server) handleUsenetDownload(w http.ResponseWriter, r *http.Request, entryName string, file *storage.File) {
+func (s *Server) handleUsenetDownload(w http.ResponseWriter, r *http.Request, entry *storage.Entry, file *storage.File) {
 	w.Header().Set("Content-Type", utils.GetContentType(file.Name))
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", file.Name))
-	w.Header().Set("Content-Length", strconv.FormatInt(file.Size, 10))
+	w.Header().Set("Accept-Ranges", "bytes")
 
+	// A range (a resume or a seek) is read the way WebDAV reads it. If-Range
+	// naming another version of the file asks for the whole file instead.
+	validator := r.Header.Get("If-Range")
+	current := validator == "" || validator == w.Header().Get("ETag") || validator == w.Header().Get("Last-Modified")
+	if current && s.webdav.ServeRange(entry, file.Name, file.Size, w, r) {
+		return
+	}
+
+	w.Header().Set("Content-Length", strconv.FormatInt(file.Size, 10))
 	err := s.manager.Usenet().Download(r.Context(), file.InfoHash, file.Name, w, nil)
 	if err != nil && !customerror.IsSilentError(err) {
 		s.logger.Error().Err(err).Msg("Download failed")

@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,17 +14,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
-	"github.com/sirrobot01/decypharr/internal/utils"
 )
-
-// TestMain starts the cached clock main starts in production: connection
-// deadlines come from utils.Now(), which is frozen at process start
-// otherwise, so every dial after the first HandshakeTimeout of the test
-// binary's life would time out at once.
-func TestMain(m *testing.M) {
-	utils.StartGlobalCachedTime()
-	os.Exit(m.Run())
-}
 
 // fakeNNTP is a plain-TCP NNTP server that answers STAT after a fixed delay.
 type fakeNNTP struct {
@@ -38,6 +27,7 @@ type fakeNNTP struct {
 	noReply   map[string]bool   // message IDs whose STAT gets no reply at all (a dropped line)
 	extraLine map[string]bool   // message IDs whose STAT reply is followed by a stray line
 	denied    map[string]bool   // message IDs whose STAT is answered 502
+	refuse    map[string]string // message ID -> raw status line its STAT gets, e.g. "480 auth required"
 	noDate    bool              // DATE gets no reply (a server gone silent)
 	stats     atomic.Int64
 	maxQueued atomic.Int64 // most command bytes already waiting when a STAT was answered
@@ -49,6 +39,19 @@ type fakeNNTP struct {
 	extraReply map[string]string
 	dates      atomic.Int64 // DATE commands received
 	accepts    atomic.Int64 // connections accepted
+
+	// strictArgs answers 501 (syntax error), as a real server does, to a
+	// STAT or BODY whose line holds white space or a control character
+	// after the command; spacedArgs counts them.
+	strictArgs bool
+	spacedArgs atomic.Int64
+
+	// loginLimit, when set, answers AUTHINFO PASS with loginRefusal while
+	// that many logged-in sessions are open (a provider's connection
+	// limit) and hangs up; sessions counts the open logged-in sessions.
+	loginLimit   int64
+	loginRefusal string
+	sessions     atomic.Int64
 }
 
 func startFakeNNTP(t *testing.T, delay time.Duration, missing ...string) *fakeNNTP {
@@ -96,7 +99,25 @@ func (s *fakeNNTP) serve(conn net.Conn) {
 			return
 		}
 		line = strings.TrimRight(line, "\r\n")
+		if cmd, arg, _ := strings.Cut(line, " "); s.strictArgs && (cmd == "STAT" || cmd == "BODY") &&
+			strings.IndexFunc(arg, func(r rune) bool { return r <= 0x20 || r == 0x7f }) >= 0 {
+			s.spacedArgs.Add(1)
+			_, _ = w.WriteString("501 syntax error\r\n")
+			_ = w.Flush()
+			continue
+		}
 		switch {
+		case strings.HasPrefix(line, "AUTHINFO USER "):
+			_, _ = w.WriteString("381 password required\r\n")
+		case strings.HasPrefix(line, "AUTHINFO PASS "):
+			if s.loginLimit > 0 && s.sessions.Load() >= s.loginLimit {
+				_, _ = w.WriteString(s.loginRefusal + "\r\n")
+				_ = w.Flush()
+				return
+			}
+			s.sessions.Add(1)
+			defer s.sessions.Add(-1)
+			_, _ = w.WriteString("281 ok\r\n")
 		case strings.HasPrefix(line, "STAT "):
 			if s.dropAfter > 0 && served >= s.dropAfter {
 				return
@@ -112,6 +133,8 @@ func (s *fakeNNTP) serve(conn net.Conn) {
 				continue
 			case s.denied[id]:
 				_, _ = w.WriteString("502 access denied\r\n")
+			case s.refuse[id] != "":
+				_, _ = w.WriteString(s.refuse[id] + "\r\n")
 			case s.missing[id]:
 				time.Sleep(s.missDelay)
 				_, _ = w.WriteString("430 no such article\r\n")

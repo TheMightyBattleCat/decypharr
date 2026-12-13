@@ -56,6 +56,7 @@ func TestValidateVirtualFoldersRejectsCollisions(t *testing.T) {
 		want    string
 	}{
 		{name: "built in", folders: []VirtualFolder{{Name: "__ALL__"}}, want: "conflicts"},
+		{name: "internal path", folders: []VirtualFolder{{Name: "__Internal__"}}, want: "conflicts"},
 		{name: "provider", folders: []VirtualFolder{{Name: "RealDebrid"}}, debrids: []Debrid{{Name: "realdebrid"}}, want: "conflicts"},
 		{name: "duplicate", folders: []VirtualFolder{{Name: "Movies"}, {Name: "movies"}}, want: "more than once"},
 		{name: "path separator", folders: []VirtualFolder{{Name: "TV/Shows"}}, want: "not portable"},

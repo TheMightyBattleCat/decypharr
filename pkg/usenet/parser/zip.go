@@ -8,14 +8,12 @@ import (
 	"io"
 	fs2 "io/fs"
 	"math"
-	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/nntp"
-	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 	"github.com/sirrobot01/decypharr/pkg/usenet/fs"
 	"github.com/sirrobot01/decypharr/pkg/usenet/types"
@@ -87,6 +85,9 @@ func (p *ZIPParser) Process(ctx context.Context, group *FileGroup, password stri
 	if len(volumes) == 0 {
 		return nil, fmt.Errorf("no volumes built from group")
 	}
+	if err := checkNoDroppedVolumes(group, volumes); err != nil {
+		return nil, err
+	}
 
 	baseSegments, volumeInfos, _ := buildBaseSegments(group)
 	if len(baseSegments) == 0 {
@@ -119,10 +120,7 @@ func (p *ZIPParser) Process(ctx context.Context, group *FileGroup, password stri
 			continue
 		}
 
-		name := utils.RemoveInvalidChars(filepath.Base(internal))
-		if name == "" {
-			name = path.Base(internal)
-		}
+		name := SafeFileName(filepath.Base(internal), "")
 
 		if file.UncompressedSize == 0 {
 			continue

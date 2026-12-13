@@ -2,7 +2,8 @@
 
 > **Patched copy kept in the decypharr repository.** This is
 > `github.com/sirrobot01/appendstore` **v0.6.0**, used through a `replace` in
-> decypharr's `go.mod`, with one change in `log.go` (`appendLog.Append`):
+> decypharr's `go.mod`, with three changes. The first is in `log.go`
+> (`appendLog.Append`):
 >
 > - When `WriteAt` fails part way (full disk, file size limit), the partial
 >   record is cut off with `Truncate(recordStart)`. Upstream only leaves its
@@ -12,8 +13,26 @@
 > - If that truncate fails too, the log refuses every later append until it
 >   is reopened (`appendLog.broken`).
 >
-> Test: `partial_append_test.go`. The change is meant to be offered upstream;
-> drop this copy and the `replace` once a release carries it.
+> Test: `partial_append_test.go`.
+>
+> The second is in `index.go` (`index.KeysSortedByOffset`): `ForEach` calls
+> it under the read lock, and upstream rebuilds the shared sorted-key cache
+> in place, so two listings at once race on it (a listing misses a key, or a
+> torn key crashes `Get`). A mutex now guards the cache for the whole rebuild
+> and copy. Test: `foreach_race_test.go` (run with `-race`).
+>
+> The third is in `log.go` (`appendLog.Iterate`, `openAppendLogFile`): a
+> file whose size grew while its data never reached the disk (a crash on a
+> filesystem that does not order data before size) ends in zeros. Upstream
+> reads the zero record length as corruption and refuses to open, though
+> every record before it is whole. A zero length followed only by zeros up
+> to the end of the file is now dropped like a torn record, and a file
+> shorter than the header whose bytes are all zero is given a fresh header.
+> A zero length followed by any other byte still refuses. `Options.OnZeroTail`
+> reports what was dropped. Test: `zero_tail_test.go`.
+>
+> All three changes are meant to be offered upstream; drop this copy and
+> the `replace` once a release carries them.
 
 `appendstore` is a small, embeddable append-only key/value store for Go. It
 provides crash recovery, checksummed records, optional in-memory secondary

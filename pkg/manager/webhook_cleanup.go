@@ -59,9 +59,9 @@ type ArrWebhookEvent struct {
 // completely untouched ("torrent-skipped"), checked before any deletion
 // begins - never mid-teardown.
 //
-// action is one of: "no-match", "already-gone", "torrent-skipped",
-// "file-removed", "entry-deleted", "cache-kept-twin". matchedBy is
-// "downloadId", "filename", "symlink_path", "symlink_basename",
+// action is one of: "held", "no-match", "already-gone", "torrent-skipped",
+// "file-removed", "entry-deleted", "cache-kept-twin", "store-unavailable".
+// matchedBy is "downloadId", "filename", "symlink_path", "symlink_basename",
 // "scene_name", or "" (when action is "no-match").
 //
 // Known gaps this does not fix (pre-existing, shared with every other
@@ -73,14 +73,14 @@ type ArrWebhookEvent struct {
 //   - no code path checks whether the file being torn down is actively
 //     being streamed before removing it.
 func (m *Manager) HandleArrWebhookCleanup(ev ArrWebhookEvent) (action string, entryName string, matchedBy string) {
-	if m.PostRestoreHold() {
-		m.logger.Warn().Msg("Arr webhook delete ignored: the post-restore hold is on")
+	if !m.destructiveGate(destructiveRequest{action: "webhook teardown", target: ev.DownloadID, file: ev.FileName}).allowed() {
 		return "held", "", ""
 	}
 	entry, fileName, matchedBy := m.resolveArrWebhookEntry(ev)
 	if entry == nil {
 		return "no-match", "", ""
 	}
+	entry = m.splitSeasonOwner(entry, fileName)
 	entryName = entry.Name
 
 	// Usenet-only guard, applied before anything is touched, regardless of
@@ -93,8 +93,10 @@ func (m *Manager) HandleArrWebhookCleanup(ev ArrWebhookEvent) (action string, en
 	infoHash := entry.InfoHash
 
 	if fileName != "" {
-		if err := m.RemoveTorrentFile(entryName, fileName); err != nil {
-			// RemoveTorrentFile errors when the entry or file is already
+		// The resolved entry only: by name, the merged item would name a
+		// same-name re-grab, which would go instead.
+		if err := m.RemoveEntryFile(infoHash, fileName); err != nil {
+			// RemoveEntryFile errors when the entry or file is already
 			// gone - a concurrent sweep, or a duplicate webhook delivery.
 			// Idempotent, not a failure.
 			return "already-gone", entryName, matchedBy
@@ -107,19 +109,55 @@ func (m *Manager) HandleArrWebhookCleanup(ev ArrWebhookEvent) (action string, en
 		}
 	}
 
-	// RemoveTorrentFile only fully deletes the entry once every file in it
-	// is gone (a season pack with other live episodes survives with just
-	// the one file marked deleted) - check which happened before touching
-	// the stored NZB or cache dir, both keyed to the whole download rather
-	// than the one file.
-	if exists, _ := m.storage.Exists(infoHash); exists {
-		return "file-removed", entryName, matchedBy
-	}
+	return m.webhookTeardownAfterRemoval(infoHash, entryName), entryName, matchedBy
+}
 
-	if m.finishUsenetTeardown(infoHash, entryName) {
-		return "entry-deleted", entryName, matchedBy
+// splitSeasonOwner returns the season split out of pack that holds
+// fileName, or pack itself when none does (an unsplit entry, a season
+// already deleted, or no file named). The Arr knows only the pack's id, and
+// a season's folder resolves by name to the pack too, so a webhook about a
+// season's episode resolves the pack; the season is what serves the file.
+func (m *Manager) splitSeasonOwner(pack *storage.Entry, fileName string) *storage.Entry {
+	if fileName == "" || IsSplitSeason(pack) {
+		return pack
 	}
-	return "cache-kept-twin", entryName, matchedBy
+	for n := 1; n < 100; n++ {
+		h := generateSeasonHash(pack.InfoHash, n)
+		if ok, _ := m.storage.Exists(h); !ok {
+			continue
+		}
+		season, err := m.GetEntry(h)
+		if err != nil || season == nil {
+			continue
+		}
+		if f := season.Files[fileName]; f != nil && f.InfoHash == pack.InfoHash {
+			return season
+		}
+	}
+	return pack
+}
+
+// webhookTeardownAfterRemoval finishes a webhook delete once the file or
+// entry is removed. RemoveEntryFile only fully deletes the entry once every
+// file in it is gone (a season pack with other live episodes survives with
+// just the one file marked deleted) - check which happened before touching
+// the stored NZB or cache dir, both keyed to the whole download rather than
+// the one file. A store that cannot answer (closed for a restart or a
+// database swap) is not "gone": nothing more is torn down.
+func (m *Manager) webhookTeardownAfterRemoval(infoHash, entryName string) string {
+	exists, err := m.storage.Exists(infoHash)
+	if err != nil {
+		m.logger.Warn().Err(err).Str("entry", entryName).Str("infohash", infoHash).
+			Msg("Arr webhook: cannot tell whether the entry is gone; stored NZB and cache kept")
+		return "store-unavailable"
+	}
+	if exists {
+		return "file-removed"
+	}
+	if m.finishUsenetTeardown(infoHash, entryName) {
+		return "entry-deleted"
+	}
+	return "cache-kept-twin"
 }
 
 // arrWebhookMatch is the outcome of one matching tier: no candidate found at
@@ -139,9 +177,10 @@ const (
 // FileName is the renamed library name, which won't exist in the entry's
 // Files map) a webhook event refers to, trying each tier in turn and
 // stopping at the first hit:
-//  1. downloadId, then the event's filename against every usenet entry's
-//     files (both unchanged from before the library-path/scene-name tiers
-//     below existed).
+//  1. downloadId (when the entry holds the named file, or no file is
+//     named; otherwise the tiers below, accepted only inside that
+//     download), then the event's filename against every usenet entry's
+//     files.
 //  2. the reported library path against the paths recorded when decypharr
 //     symlinked the file in.
 //  3. that same reported path's basename against those same recorded paths.
@@ -155,9 +194,32 @@ const (
 func (m *Manager) resolveArrWebhookEntry(ev ArrWebhookEvent) (entry *storage.Entry, fileName string, matchedBy string) {
 	if ev.DownloadID != "" {
 		if entry, err := m.GetEntry(ev.DownloadID); err == nil && entry != nil {
-			return entry, ev.FileName, "downloadId"
+			// The payload's file name is the library name: with the Arr's
+			// renaming on, it is no file of the entry (nor of a season split
+			// out of it), and the tiers below find the stored name. A name
+			// the entry holds, deleted or not, stays here, so a repeat
+			// delivery still answers already-gone.
+			if ev.FileName == "" || m.splitSeasonOwner(entry, ev.FileName).Files[ev.FileName] != nil {
+				return entry, ev.FileName, "downloadId"
+			}
+			// The tiers below resolve by name, so they may land on a
+			// same-name re-grab: only this download (or a season split out
+			// of it) is accepted.
+			found, fileName, matchedBy := m.resolveArrWebhookByName(ev)
+			if found == nil || (found.InfoHash != entry.InfoHash && SplitSeasonParentID(found) != entry.InfoHash) {
+				m.logger.Debug().Str("entry", entry.Name).Str("file", ev.FileName).
+					Msg("Arr webhook: the downloadId entry holds no file by that name and no other tier found it in that download")
+				return nil, "", ""
+			}
+			return found, fileName, matchedBy
 		}
 	}
+	return m.resolveArrWebhookByName(ev)
+}
+
+// resolveArrWebhookByName is resolveArrWebhookEntry's tiers after downloadId:
+// the event's file name, library path and scene name.
+func (m *Manager) resolveArrWebhookByName(ev ArrWebhookEvent) (entry *storage.Entry, fileName string, matchedBy string) {
 	if ev.FileName != "" {
 		if entry, err := m.findUsenetEntryByFileName(ev.FileName); err == nil && entry != nil {
 			return entry, ev.FileName, "filename"
@@ -394,9 +456,9 @@ func (m *Manager) removeWebhookCacheDir(entryName string) bool {
 
 	base := filepath.Clean(cfg.Mount.DFS.CacheDir)
 	resolved := filepath.Clean(filepath.Join(base, entryName))
-	if resolved != base && !strings.HasPrefix(resolved, base+string(filepath.Separator)) {
+	if !strings.HasPrefix(resolved, base+string(filepath.Separator)) {
 		m.logger.Warn().Str("entry", entryName).Str("resolved", resolved).
-			Msg("Arr webhook: refusing a cache path outside the configured cache dir")
+			Msg("Arr webhook: refusing a cache path that is not a folder inside the configured cache dir")
 		return false
 	}
 

@@ -12,6 +12,7 @@ import (
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/request"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/debrid/types"
@@ -24,12 +25,18 @@ type LinkDeleter func(account *Account, dl types.DownloadLink) error
 type LinksFetcher func(account *Account) ([]types.DownloadLink, error)
 type SyncFunc func(account *Account) error
 
+// ErrRateLimited marks a refusal that passes within minutes. A provider
+// wraps it with customerror.TrafficExceededError so the account is not set
+// aside for the rest of the day.
+var ErrRateLimited = errors.New("too many requests")
+
 type Manager struct {
 	debrid              string
 	current             atomic.Pointer[Account]
 	accounts            *xsync.Map[string, *Account]
 	logger              zerolog.Logger
 	lastNoActiveWarning atomic.Int64
+	now                 func() time.Time
 }
 
 const noActiveWarningInterval = time.Minute
@@ -39,6 +46,7 @@ func NewManager(debridConf config.Debrid, downloadRL ratelimit.Limiter, logger z
 		debrid:   debridConf.Name,
 		accounts: xsync.NewMap[string, *Account](),
 		logger:   logger,
+		now:      utils.Now,
 	}
 	cfg := config.Get()
 
@@ -57,6 +65,7 @@ func NewManager(debridConf config.Debrid, downloadRL ratelimit.Limiter, logger z
 			request.WithHeaders(headers),
 			request.WithMaxRetries(cfg.Retries),
 			request.WithRetryableStatus(http.StatusTooManyRequests, http.StatusBadGateway, 447),
+			request.WithSkipTLSVerify(debridConf.TLSSkipVerify),
 		}
 		if debridConf.Proxy != "" {
 			opts = append(opts, request.WithProxy(debridConf.Proxy))
@@ -79,6 +88,7 @@ func NewManager(debridConf config.Debrid, downloadRL ratelimit.Limiter, logger z
 }
 
 func (m *Manager) Active() []*Account {
+	m.wake()
 	activeAccounts := make([]*Account, 0)
 	m.accounts.Range(func(key string, acc *Account) bool {
 		if !acc.Disabled.Load() {
@@ -107,6 +117,8 @@ func (m *Manager) All() []*Account {
 }
 
 func (m *Manager) Current() *Account {
+	m.wake()
+
 	// Fast path - most common case
 	current := m.current.Load()
 	if current != nil && !current.Disabled.Load() {
@@ -155,6 +167,43 @@ func (m *Manager) Disable(account *Account) {
 	}
 	// Set current to first active account
 	m.current.Store(activeAccounts[0])
+}
+
+// SetAside disables a traffic-limited account until the daily reset, so an
+// account sync does not turn it back on early. Real-Debrid reports no reset
+// time, so the next 00:00 UTC is used.
+func (m *Manager) SetAside(account *Account) {
+	if account == nil {
+		return
+	}
+	now := m.now()
+	year, month, day := now.UTC().Date()
+	until := time.Date(year, month, day+1, 0, 0, 0, 0, time.UTC)
+	if account.restUntil.Swap(until.UnixNano()) != until.UnixNano() {
+		m.logger.Warn().Str("debrid", m.debrid).Str("account_token", utils.Mask(account.Token)).Time("until", until).Msg("Account traffic limit exceeded, setting it aside")
+	}
+	m.Disable(account)
+}
+
+// wake re-enables accounts whose rest is over and lets Current choose again,
+// so an earlier download key takes its place back.
+func (m *Manager) wake() {
+	now := m.now()
+	m.accounts.Range(func(_ string, acc *Account) bool {
+		until := acc.restUntil.Load()
+		if until != 0 && now.UnixNano() >= until && acc.restUntil.CompareAndSwap(until, 0) {
+			acc.Reset()
+			m.current.Store(nil)
+			m.lastNoActiveWarning.Store(0)
+		}
+		return true
+	})
+}
+
+func (m *Manager) noteTrafficLimit(account *Account, err error) {
+	if errors.Is(err, customerror.TrafficExceededError) && !errors.Is(err, ErrRateLimited) {
+		m.SetAside(account)
+	}
 }
 
 func (m *Manager) Reset() {
@@ -208,6 +257,7 @@ func (m *Manager) GetDownloadLink(ctx context.Context, id string, file *types.Fi
 	if err == nil {
 		return dl, nil
 	}
+	m.noteTrafficLimit(current, err)
 	errs := []error{err}
 	for _, acc := range m.Active() {
 		if err := ctx.Err(); err != nil {
@@ -220,6 +270,7 @@ func (m *Manager) GetDownloadLink(ctx context.Context, id string, file *types.Fi
 		if err == nil {
 			return dl, nil
 		}
+		m.noteTrafficLimit(acc, err)
 		errs = append(errs, err)
 	}
 	return types.DownloadLink{}, fmt.Errorf("get download link for %s: %w", m.debrid, errors.Join(errs...))
@@ -306,7 +357,7 @@ func (m *Manager) Sync(syncer SyncFunc) {
 				m.UpdateAccount(acc)
 				return
 			}
-			if acc.Disabled.Load() {
+			if acc.Disabled.Load() && !acc.resting(m.now()) {
 				acc.Reset()
 				m.lastNoActiveWarning.Store(0)
 				m.logger.Info().Str("debrid", m.debrid).Str("account_token", utils.Mask(acc.Token)).Msg("Re-enabled account after successful sync")

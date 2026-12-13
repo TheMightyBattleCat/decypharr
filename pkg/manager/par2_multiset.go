@@ -3,6 +3,7 @@ package manager
 import (
 	"bytes"
 	"context"
+	"strconv"
 	"strings"
 
 	"github.com/rs/zerolog"
@@ -246,6 +247,16 @@ func par2DamageInUnseenSet(ctx context.Context, sources []par2.Source, posted []
 // set after it. A volume that fetches or fails without a 430 starts its
 // set's count again.
 //
+// An obfuscated posting (par2VolumesObfuscated) gives every volume its own
+// name, so the base name tells no set apart: there the volumes are grouped
+// by size instead (a set's volumes share a size when posted with -n/-u, as
+// most are), for known and gone alike. A group with a volume among sources
+// is seen. When no group is left but the damage is still unseen, the next
+// untried volume is taken anyway: two sets of one volume size share a
+// group, and that must not end the search before the second set is seen.
+// Volumes of the classic layout, each twice the last, are one group each,
+// so the search goes one volume at a time there, as with no grouping.
+//
 // The volume fetched is moved to vols[nextVolIdx] first, the rest keeping
 // their order, so the volumes tried stay the prefix vols[:next] that
 // par2SetAfterVolumes expects. vols is copied before the first move.
@@ -265,6 +276,19 @@ func fetchVolumesForUnseenSet(
 	gone map[string]int,
 ) (outVols []par2Volume, next int, outSources []par2.Source, unseen bool, err error) {
 	copied := false
+	bySize := par2VolumesObfuscated(vols)
+	sizeOf := make(map[string]int64, len(vols))
+	for _, v := range vols {
+		sizeOf[v.ref.Name] = v.ref.Size
+	}
+	// sizeKey groups an obfuscated posting's volumes by size; a file that is
+	// no volume (an index) keeps its own name.
+	sizeKey := func(name string) string {
+		if n, ok := sizeOf[name]; ok {
+			return "size:" + strconv.FormatInt(n, 10)
+		}
+		return "name:" + name
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return vols, nextVolIdx, sources, true, err
@@ -272,17 +296,28 @@ func fetchVolumesForUnseenSet(
 		if !par2DamageInUnseenSet(ctx, sources, posted, pending) {
 			return vols, nextVolIdx, sources, false, nil
 		}
+		key := par2BaseName
+		if bySize {
+			key = sizeKey
+		}
 		known := make(map[string]bool, len(sources))
 		for _, s := range sources {
-			known[par2BaseName(s.Name)] = true
+			known[key(s.Name)] = true
 		}
 		j := -1
 		for i := nextVolIdx; i < len(vols); i++ {
-			base := par2BaseName(vols[i].ref.Name)
-			if !known[base] && gone[base] < par2RecoveryMaxConsecutiveNotFound {
+			k := key(vols[i].ref.Name)
+			if !known[k] && gone[k] < par2RecoveryMaxConsecutiveNotFound {
 				j = i
 				break
 			}
+		}
+		if j < 0 && bySize && nextVolIdx < len(vols) {
+			// Two sets whose volumes share a size share a group: once one
+			// is seen or given up, the other's volumes are left too. Fall
+			// back to one volume at a time, as with no group, so a size
+			// that is not one set's costs fetches, not the repair.
+			j = nextVolIdx
 		}
 		if j < 0 {
 			return vols, nextVolIdx, sources, true, nil
@@ -301,16 +336,31 @@ func fetchVolumesForUnseenSet(
 		if err != nil {
 			return vols, nextVolIdx, sources, true, par2Failf(par2Transient, "fetch recovery volumes: %w", err)
 		}
-		if base := par2BaseName(v.ref.Name); notFound > 0 {
-			gone[base]++
+		if k := key(v.ref.Name); notFound > 0 {
+			gone[k]++
 		} else {
-			gone[base] = 0
+			gone[k] = 0
 		}
 		if progress != nil {
 			progress.SetRecoveryVolsFetched(nextVolIdx)
 			progress.Touch()
 		}
 	}
+}
+
+// par2VolumesObfuscated reports whether vols is an obfuscated posting's:
+// every volume counted from its size (censusUnnamedVolumes) and none named
+// as a volume, so no two share a base name a set could be told by.
+func par2VolumesObfuscated(vols []par2Volume) bool {
+	if len(vols) == 0 {
+		return false
+	}
+	for _, v := range vols {
+		if !v.sized || par2BaseName(v.ref.Name) != strings.TrimSuffix(strings.ToLower(v.ref.Name), ".par2") {
+			return false
+		}
+	}
+	return true
 }
 
 // par2SetAfterVolumes chooses the recovery set again once the first recovery

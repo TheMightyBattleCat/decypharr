@@ -381,15 +381,15 @@ func TestPar2EarlyStoppedPassStaysSuspect(t *testing.T) {
 		t.Fatal("stopped although the enlarged damage fits")
 	}
 
-	short := par2RoundCapError(0, 0, newly, 0, repairErr)
+	short := par2RoundCapError(0, 0, newly, 0, 0, repairErr)
 	if c := classifyPar2Failure(short); c.terminal || !c.suspect {
 		t.Fatalf("early-stopped short read %q: %+v, want suspect", short, c)
 	}
-	badSum := par2RoundCapError(0, 0, 0, newly, repairErr)
+	badSum := par2RoundCapError(0, 0, 0, newly, 0, repairErr)
 	if c := classifyPar2Failure(badSum); c.terminal || !c.suspect {
 		t.Fatalf("early-stopped checksum failure %q: %+v, want suspect", badSum, c)
 	}
-	gonePosting := par2RoundCapError(2, 0, 1, 0, repairErr)
+	gonePosting := par2RoundCapError(2, 0, 1, 0, 0, repairErr)
 	if c := classifyPar2Failure(gonePosting); !c.terminal {
 		t.Fatalf("early stop with confirmed-missing slices %q: %+v, want terminal", gonePosting, c)
 	}

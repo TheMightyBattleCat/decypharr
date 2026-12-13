@@ -65,8 +65,8 @@ func verifyBudgetFor(fileBytes int64) *VerifyBudget {
 // in-process WebDAV endpoint, so a context value set by the caller never
 // reaches the reader. The caller registers a *VerifyBudget keyed by
 // (infoHash, fileName) for the life of its probe; the handler looks it up on
-// an internal-bearer read and attaches it to the request context the metered
-// reader sees (see webdav.handleDownload).
+// a probe-token read and attaches it to the request context the metered
+// reader sees (see webdav.verificationReadContext).
 var verifyBudgetRegistry sync.Map // map[string]*VerifyBudget
 
 // registerVerifyBudget publishes b for the duration of a verification.
@@ -92,7 +92,7 @@ func unregisterVerifyBudget(infoHash, fileName string, b *VerifyBudget) {
 // infoHash/fileName should meter against - the phase the probe's checker has
 // open (see VerifyBudget.BeginPhase), else the file budget the caller
 // registered - or nil when no verification is registered. Called by the WebDAV
-// handler on every internal-bearer (ffprobe verification) request, so each
+// handler on every probe-token (ffprobe verification) request, so each
 // request picks up whichever phase is open when it starts.
 func VerifyBudgetForVerificationRead(infoHash, fileName string) *VerifyBudget {
 	v, _ := verifyBudgetRegistry.Load(deadSignalKey(infoHash, fileName))

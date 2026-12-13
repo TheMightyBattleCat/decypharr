@@ -75,22 +75,28 @@ func TestComputeRecoveryBatch(t *testing.T) {
 	tests := []struct {
 		name      string
 		shortfall uint32
+		spare     int
 		wantLen   int
 	}{
-		{"zero", 0, 0},
-		{"need_1_gets_slack", 1, 2},
-		{"need_3_exact_plus_slack", 3, 3},
-		{"need_7_exact_plus_slack", 7, 4},
-		{"need_15_exact_plus_slack", 15, 5},
-		{"need_31_all_no_slack", 31, 5},
-		{"exceeds_available", 100, 5},
+		{"zero", 0, 0, 0},
+		{"zero_with_spares", 0, 2, 0},
+		{"need_1_no_slack", 1, 0, 1},
+		{"need_3_exact", 3, 0, 2},
+		{"need_7_exact", 7, 0, 3},
+		{"need_15_exact", 15, 0, 4},
+		{"need_31_all", 31, 0, 5},
+		{"exceeds_available", 100, 0, 5},
+		{"need_1_one_spare", 1, 1, 2},
+		{"need_3_two_spares", 3, 2, 4},
+		{"need_7_spares_clamped", 7, 3, 5},
+		{"need_31_spares_none_left", 31, 2, 5},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			batch := computeRecoveryBatch(vols, tt.shortfall)
+			batch := computeRecoveryBatch(vols, tt.shortfall, tt.spare)
 			if len(batch) != tt.wantLen {
-				t.Fatalf("computeRecoveryBatch(shortfall=%d) len = %d, want %d", tt.shortfall, len(batch), tt.wantLen)
+				t.Fatalf("computeRecoveryBatch(shortfall=%d, spare=%d) len = %d, want %d", tt.shortfall, tt.spare, len(batch), tt.wantLen)
 			}
 			if tt.wantLen == 0 && batch != nil {
 				t.Errorf("want nil batch, got %v", batch)
@@ -100,10 +106,10 @@ func TestComputeRecoveryBatch(t *testing.T) {
 }
 
 func TestComputeRecoveryBatch_Empty(t *testing.T) {
-	if b := computeRecoveryBatch(nil, 10); b != nil {
+	if b := computeRecoveryBatch(nil, 10, 1); b != nil {
 		t.Errorf("nil vols: want nil, got %v", b)
 	}
-	if b := computeRecoveryBatch([]par2Volume{}, 5); b != nil {
+	if b := computeRecoveryBatch([]par2Volume{}, 5, 1); b != nil {
 		t.Errorf("empty vols: want nil, got %v", b)
 	}
 }

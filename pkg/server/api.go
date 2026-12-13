@@ -1,6 +1,8 @@
 package server
 
 import (
+	stdjson "encoding/json"
+	"errors"
 	"fmt"
 	"github.com/sirrobot01/decypharr/pkg/backup"
 	"io"
@@ -15,6 +17,7 @@ import (
 	json "github.com/bytedance/sonic"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/arr"
@@ -259,6 +262,10 @@ func (s *Server) handleDeleteTorrent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.manager.Queue().Delete(hash, true, cleanup); err != nil {
+		if errors.Is(err, appendstore.ErrKeyNotFound) {
+			http.Error(w, "Entry not found", http.StatusNotFound)
+			return
+		}
 		s.logger.Error().Err(err).Str("hash", hash).Msg("Failed to delete entry from queue")
 		http.Error(w, "Failed to delete entry from queue", http.StatusInternalServerError)
 		return
@@ -277,11 +284,15 @@ func (s *Server) handleDeleteTorrents(w http.ResponseWriter, r *http.Request) {
 	hashes := strings.Split(hashesStr, ",")
 	var cleanup func(torrent *storage.Entry) error
 	if removeFromDebrid {
+		remove := s.removeEntry
+		if remove == nil {
+			remove = func(h string) error { return s.manager.DeleteEntry(h, true) }
+		}
 		cleanup = func(t *storage.Entry) error {
 			exists, _ := s.manager.EntryExists(t.InfoHash)
 			if exists {
 				// Remove the entry from manager fully, which will handle removing from debrid and deleting the entry
-				return s.manager.DeleteEntry(t.InfoHash, true)
+				return remove(t.InfoHash)
 			}
 			go s.manager.RemoveTorrentPlacements(t)
 			return nil
@@ -290,13 +301,42 @@ func (s *Server) handleDeleteTorrents(w http.ResponseWriter, r *http.Request) {
 	if s.preActionRefused(w, r, backup.ActionDeleteEntries) {
 		return
 	}
-	if err := s.manager.Queue().DeleteWhere("", config.ProtocolAll, "", hashes, cleanup); err != nil {
+	res, err := s.manager.Queue().DeleteWhereResult("", config.ProtocolAll, "", hashes, cleanup)
+	if err != nil {
 		s.logger.Error().Err(err).Msg("Failed to delete torrents")
 		http.Error(w, "Failed to delete torrents", http.StatusInternalServerError)
 		return
 	}
+	// A row whose record stayed, or whose debrid removal failed, is failed:
+	// the other rows were still deleted, so the answer lists both.
+	resp := DeleteTorrentsResult{Deleted: res.Deleted, Failed: slices.Clone(res.Failed)}
+	for _, f := range res.CleanupFailed {
+		s.logger.Error().Err(f.Err).Str("name", f.Entry.Name).Str("hash", f.Entry.InfoHash).
+			Msg("Removing the entry from the debrid failed; its queue row is deleted")
+		resp.Failed = append(resp.Failed, strings.ToLower(f.Entry.InfoHash))
+	}
+	if res.Err != nil {
+		s.logger.Error().Err(res.Err).Msg("Failed to delete torrents")
+	}
+	if resp.Deleted == nil {
+		resp.Deleted = []string{}
+	}
+	if resp.Failed == nil {
+		resp.Failed = []string{}
+	}
+	if len(resp.Deleted) == 0 && len(resp.Failed) > 0 {
+		utils.JSONResponse(w, resp, http.StatusInternalServerError)
+		return
+	}
+	utils.JSONResponse(w, resp, http.StatusOK)
+}
 
-	w.WriteHeader(http.StatusOK)
+// DeleteTorrentsResult answers the bulk delete: the lower-case hashes
+// removed whole, and those that failed (the queue row stayed, or the debrid
+// removal failed).
+type DeleteTorrentsResult struct {
+	Deleted []string `json:"deleted"`
+	Failed  []string `json:"failed"`
 }
 
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
@@ -322,9 +362,12 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		SessionSecret string `json:"session_secret,omitempty"`
 		APIToken      string `json:"api_token,omitempty"`
 		AuthUsername  string `json:"auth_username,omitempty"`
+		// The settings page draws its event checkboxes from this list. It is
+		// not part of config.Config, so a save never stores it.
+		NotificationEvents []config.NotificationEventInfo `json:"notification_events"`
 	}
 
-	response := &ConfigResponse{Config: &cfg}
+	response := &ConfigResponse{Config: &cfg, NotificationEvents: config.NotificationEventList}
 
 	// AddOrUpdate API token and auth information
 	auth := cfg.GetAuth()
@@ -493,7 +536,20 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 
+		if err := newConfig.ValidateRemoveStalledAfter(utils.ParseDuration); err != nil {
+			invalid = true
+			return err
+		}
+		if err := validateSettings(&newConfig); err != nil {
+			invalid = true
+			return err
+		}
+
 		keepUnsentArrWantedSearch(body, current.Arrs, newConfig.Arrs)
+		if err := keepUnsentDebridKeys(body, current.Debrids, newConfig.Debrids); err != nil {
+			invalid = true
+			return fmt.Errorf("Invalid request body: %w", err)
+		}
 		if err := validateArrWantedSearch(newConfig.Arrs); err != nil {
 			invalid = true
 			return err
@@ -546,6 +602,54 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	utils.JSONResponse(w, map[string]any{"status": "success", "restarted": restarted}, http.StatusOK)
+}
+
+// keepUnsentDebridKeys gives each posted debrid every key the request left
+// out, from the live entry with the same name. config.MergeJSON replaces
+// arrays whole, and the Settings card has inputs for only some keys, so
+// without this a save reset the rest: the torrent limit, the worker count
+// and the deprecated per-debrid folder, rclone and directory settings. A
+// key the request sends, even as zero or empty, replaces the live value.
+// next is the decoded debrids list, index-aligned with body's.
+func keepUnsentDebridKeys(body []byte, live, next []config.Debrid) error {
+	var patch struct {
+		Debrids []map[string]stdjson.RawMessage `json:"debrids"`
+	}
+	if err := stdjson.Unmarshal(body, &patch); err != nil || patch.Debrids == nil || len(patch.Debrids) != len(next) {
+		return nil // no debrids posted: the merge kept the live list
+	}
+	byName := make(map[string]config.Debrid, len(live))
+	for _, d := range live {
+		if _, seen := byName[d.Name]; !seen {
+			byName[d.Name] = d
+		}
+	}
+	for i, sent := range patch.Debrids {
+		old, ok := byName[next[i].Name]
+		if !ok {
+			continue
+		}
+		raw, err := stdjson.Marshal(old)
+		if err != nil {
+			return err
+		}
+		var keys map[string]stdjson.RawMessage
+		if err := stdjson.Unmarshal(raw, &keys); err != nil {
+			return err
+		}
+		for k, v := range sent {
+			keys[k] = v
+		}
+		if raw, err = stdjson.Marshal(keys); err != nil {
+			return err
+		}
+		var d config.Debrid
+		if err := stdjson.Unmarshal(raw, &d); err != nil {
+			return fmt.Errorf("debrid %q: %w", next[i].Name, err)
+		}
+		next[i] = d
+	}
+	return nil
 }
 
 // checkListenAddr refuses a port outside 1-65535 and, when the bind address
@@ -630,7 +734,7 @@ func (s *Server) handlePreviewVirtualFolder(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	config.NormalizeVirtualFolder(&req.Folder)
-	if err := config.ValidateVirtualFolder(req.Folder, nil); err != nil {
+	if err := config.ValidateVirtualFolder(req.Folder, config.Get().VirtualFolderReservedNames()); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -838,6 +942,14 @@ func (s *Server) handleUpdatePrecacheConfig(w http.ResponseWriter, r *http.Reque
 // treat it (or a blank field) as "unchanged - use the saved token".
 const plexTokenPlaceholder = "********"
 
+var errPlexTokenForNewURL = errors.New("enter the token for this server")
+
+// samePlexURL reports whether two Plex URLs are the same server, ignoring
+// trailing slashes. The stored token may go only to the stored URL.
+func samePlexURL(a, b string) bool {
+	return strings.TrimRight(strings.TrimSpace(a), "/") == strings.TrimRight(strings.TrimSpace(b), "/")
+}
+
 // handleGetPlexConfig returns config.Plex (see PlexConfig's doc comment)
 // with Token shadowed by plexTokenPlaceholder when set, so the repair page
 // can render "token is set" without the token ever reaching the browser.
@@ -871,6 +983,9 @@ func (s *Server) handleUpdatePlexConfig(w http.ResponseWriter, r *http.Request) 
 	}
 	cfg, err := config.Update(func(next *config.Config) error {
 		if req.Token == "" || req.Token == plexTokenPlaceholder {
+			if !samePlexURL(req.URL, next.Plex.URL) {
+				return errPlexTokenForNewURL
+			}
 			req.Token = next.Plex.Token
 		}
 		if req.ReapMode == "" {
@@ -880,6 +995,10 @@ func (s *Server) handleUpdatePlexConfig(w http.ResponseWriter, r *http.Request) 
 		next.Plex = req
 		return nil
 	})
+	if errors.Is(err, errPlexTokenForNewURL) {
+		http.Error(w, errPlexTokenForNewURL.Error(), http.StatusBadRequest)
+		return
+	}
 	if err != nil {
 		s.logger.Error().Err(err).Msg("Failed to save plex config")
 		http.Error(w, "Failed to save config: "+err.Error(), http.StatusInternalServerError)
@@ -925,6 +1044,8 @@ func (s *Server) handlePlexReapScan(w http.ResponseWriter, r *http.Request) {
 
 // handlePlexReapApply removes the stale versions of chosen backlog items
 // (rating_keys; empty = every reapable one), re-checking every guard first.
+// Refused while the post-restore hold is on, and preceded by a safety
+// snapshot like the other destructive actions.
 func (s *Server) handlePlexReapApply(w http.ResponseWriter, r *http.Request) {
 	reaper := s.manager.PlexReaper()
 	if reaper == nil || !config.Get().Plex.Enabled() {
@@ -939,6 +1060,13 @@ func (s *Server) handlePlexReapApply(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Invalid request body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
+	}
+	if s.manager.PostRestoreHold() {
+		utils.JSONResponse(w, map[string]string{"error": "the post-restore hold is on; release it on the Backups page first"}, http.StatusConflict)
+		return
+	}
+	if s.preActionRefused(w, r, backup.ActionPlexReapApply) {
+		return
 	}
 	if !reaper.StartApply(req.RatingKeys) {
 		http.Error(w, "A scan or apply is already running", http.StatusConflict)
@@ -986,7 +1114,12 @@ func (s *Server) handlePlexTestConnection(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if req.Token == "" || req.Token == plexTokenPlaceholder {
-		req.Token = config.Get().Plex.Token
+		stored := config.Get().Plex
+		if !samePlexURL(req.URL, stored.URL) {
+			http.Error(w, errPlexTokenForNewURL.Error(), http.StatusBadRequest)
+			return
+		}
+		req.Token = stored.Token
 	}
 
 	if err := manager.TestPlexConnection(config.PlexConfig{URL: req.URL, Token: req.Token}); err != nil {
@@ -1306,7 +1439,7 @@ func (s *Server) handleRecheckMedia(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Repair service not available", http.StatusServiceUnavailable)
 		return
 	}
-	run, err := svc.RecheckMedia(s.manager.Context(), strings.TrimSpace(req.Arr), strings.TrimSpace(req.MediaID), req.Fix, req.ForceDecode)
+	run, err := svc.RecheckMedia(s.manager.Context(), strings.TrimSpace(req.Arr), strings.TrimSpace(req.MediaID), manager.MediaIDAny, req.Fix, req.ForceDecode)
 	if err != nil {
 		status := http.StatusBadRequest
 		if strings.Contains(err.Error(), "already running") {
@@ -1376,12 +1509,104 @@ func (s *Server) handleRecheckEntry(w http.ResponseWriter, r *http.Request) {
 // connection.
 const maxRecheckWait = 10 * time.Minute
 
+// repairRowIDs is what the Repair page showed for each row it acts on: per
+// entry name, the info hashes of the files listed under it (broken files for
+// Fix and Clear, unverified files for Replace).
+type repairRowIDs map[string][]string
+
+func brokenFileIDs(h *storage.EntryHealth) []string {
+	ids := make([]string, 0, len(h.BrokenFiles))
+	for _, f := range h.BrokenFiles {
+		ids = append(ids, f.InfoHash)
+	}
+	return ids
+}
+
+func unverifiedFileIDs(h *storage.EntryHealth) []string {
+	ids := make([]string, 0, len(h.UnverifiedFiles))
+	for _, f := range h.UnverifiedFiles {
+		ids = append(ids, f.InfoHash)
+	}
+	return ids
+}
+
+// idSet is ids trimmed, without empties and duplicates, sorted: the files of
+// one entry often share one hash, and the order is not part of the identity.
+func idSet(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// refuseStaleRepairRows checks the named rows of a delete, clear or re-grab
+// request against their records before anything is acted on. A record whose
+// files now carry other ids than the page showed was re-grabbed or checked
+// again since the page loaded, and acting by name would act on that other
+// copy: one such name refuses the whole request with 409 listing them, and
+// nothing is done. A name sent without ids (a page from an older build), or
+// whose record's files carry none, is acted on by name with one WARN for the
+// request. A name with no record passes: the action skips it. No names means
+// every entry, with no row to check.
+func (s *Server) refuseStaleRepairRows(w http.ResponseWriter, action string, names []string, sent repairRowIDs, fileIDs func(*storage.EntryHealth) []string) bool {
+	shown := make(map[string][]string, len(sent))
+	for name, ids := range sent {
+		shown[strings.TrimSpace(name)] = ids
+	}
+	var stale, unsent, unchecked []string
+	for _, name := range names {
+		if name = strings.TrimSpace(name); name == "" {
+			continue
+		}
+		want, ok := shown[name]
+		if !ok {
+			unsent = append(unsent, name)
+			continue
+		}
+		h, err := s.manager.Storage().GetEntryHealth(name)
+		if errors.Is(err, appendstore.ErrKeyNotFound) {
+			continue
+		}
+		if err != nil {
+			http.Error(w, fmt.Sprintf("Could not read the repair record of %s, nothing was done: %v", name, err), http.StatusInternalServerError)
+			return true
+		}
+		have := idSet(fileIDs(h))
+		switch {
+		case len(have) == 0:
+			unchecked = append(unchecked, name)
+		case !slices.Equal(have, idSet(want)):
+			stale = append(stale, name)
+		}
+	}
+	if len(stale) > 0 {
+		http.Error(w, "Changed since the page loaded (re-grabbed or checked again), nothing was done. Reload and try again: "+strings.Join(stale, ", "), http.StatusConflict)
+		return true
+	}
+	if len(unsent) > 0 {
+		s.logger.Warn().Str("action", action).Strs("entries", unsent).
+			Msg("Repair request names entries without the file ids its page showed (a page from an older build?), so it acts by name; a later release will refuse such requests")
+	}
+	if len(unchecked) > 0 {
+		s.logger.Warn().Str("action", action).Strs("entries", unchecked).
+			Msg("Repair request acts by name: these records list no file ids to check the copy against")
+	}
+	return false
+}
+
 // handleFixBroken kicks off the Arr delete + re-search pass on currently
-// broken entries. Body: {"names": ["...", ...]}. Empty/missing names ⇒ fix
-// every broken entry in storage.
+// broken entries. Body: {"names": ["...", ...], "ids": {"<name>": ["<info
+// hash>", ...]}}; ids are the broken files' info hashes the page showed (see
+// refuseStaleRepairRows). Empty/missing names ⇒ fix every broken entry in
+// storage.
 func (s *Server) handleFixBroken(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Names []string `json:"names,omitempty"`
+		Names []string     `json:"names,omitempty"`
+		IDs   repairRowIDs `json:"ids,omitempty"`
 	}
 	// Body is optional; ignore decode errors for empty / missing bodies.
 	if r.Body != nil && r.ContentLength != 0 {
@@ -1393,6 +1618,12 @@ func (s *Server) handleFixBroken(w http.ResponseWriter, r *http.Request) {
 	svc := s.manager.Repair()
 	if svc == nil {
 		http.Error(w, "Repair service not available", http.StatusServiceUnavailable)
+		return
+	}
+	if s.refuseStaleRepairRows(w, backup.ActionFixBroken, req.Names, req.IDs, brokenFileIDs) {
+		return
+	}
+	if s.preActionRefused(w, r, backup.ActionFixBroken) {
 		return
 	}
 	run, err := svc.FixBroken(s.manager.Context(), req.Names)
@@ -1447,6 +1678,9 @@ func (s *Server) handleFixDebridGone(w http.ResponseWriter, r *http.Request) {
 	opts := manager.DebridGoneFixOptions{Delete: q.Get("delete") == "1" || q.Get("delete") == "true"}
 	opts.Limit, _ = strconv.Atoi(q.Get("limit"))
 	opts.DeleteLimit, _ = strconv.Atoi(q.Get("delete_limit"))
+	if s.preActionRefused(w, r, backup.ActionFixDebridGone) {
+		return
+	}
 	res, err := svc.FixDebridGone(s.manager.Context(), opts)
 	if err != nil && res.Deleted > 0 {
 		// The deletes happened; report them with why the re-grab did not start.
@@ -1486,12 +1720,17 @@ func (s *Server) handleListUnverified(w http.ResponseWriter, r *http.Request) {
 // handleReplaceUnverified re-grabs the replaceable files (tail truncated,
 // volumes out of order) of unverified
 // entries without blocklisting their releases. Body: {"names": [...],
-// "limit": N}; no names means every such entry, limit defaults to 25. 409
-// while another repair run is active.
+// "ids": {"<name>": [...]}, "limit": N, "force": bool}; ids are the
+// unverified files' info hashes the page showed (see refuseStaleRepairRows);
+// no names means every such entry, limit defaults to 25; force re-grabs a
+// posting the Arr brought back after a re-grab away from it (listed as
+// deferred otherwise). 409 while another repair run is active.
 func (s *Server) handleReplaceUnverified(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Names []string `json:"names,omitempty"`
-		Limit int      `json:"limit,omitempty"`
+		Names []string     `json:"names,omitempty"`
+		IDs   repairRowIDs `json:"ids,omitempty"`
+		Limit int          `json:"limit,omitempty"`
+		Force bool         `json:"force,omitempty"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := json.ConfigDefault.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1504,10 +1743,13 @@ func (s *Server) handleReplaceUnverified(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "Repair service not available", http.StatusServiceUnavailable)
 		return
 	}
+	if s.refuseStaleRepairRows(w, backup.ActionReplaceUnverified, req.Names, req.IDs, unverifiedFileIDs) {
+		return
+	}
 	if s.preActionRefused(w, r, backup.ActionReplaceUnverified) {
 		return
 	}
-	res, err := svc.ReplaceUnverified(s.manager.Context(), req.Names, req.Limit)
+	res, err := svc.ReplaceUnverified(s.manager.Context(), req.Names, req.Limit, req.Force)
 	if err != nil {
 		status := http.StatusBadRequest
 		if strings.Contains(err.Error(), "already running") {
@@ -1520,11 +1762,14 @@ func (s *Server) handleReplaceUnverified(w http.ResponseWriter, r *http.Request)
 }
 
 // handleClearBroken clears currently broken files without asking the Arr to
-// re-search for replacements. Body: {"names": ["...", ...]}. Empty/missing
-// names ⇒ clear every broken entry in storage.
+// re-search for replacements. Body: {"names": ["...", ...], "ids": {"<name>":
+// [...]}}; ids are the broken files' info hashes the caller saw (see
+// refuseStaleRepairRows). Empty/missing names ⇒ clear every broken entry in
+// storage.
 func (s *Server) handleClearBroken(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Names []string `json:"names,omitempty"`
+		Names []string     `json:"names,omitempty"`
+		IDs   repairRowIDs `json:"ids,omitempty"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := json.ConfigDefault.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1535,6 +1780,12 @@ func (s *Server) handleClearBroken(w http.ResponseWriter, r *http.Request) {
 	svc := s.manager.Repair()
 	if svc == nil {
 		http.Error(w, "Repair service not available", http.StatusServiceUnavailable)
+		return
+	}
+	if s.refuseStaleRepairRows(w, backup.ActionClearBroken, req.Names, req.IDs, brokenFileIDs) {
+		return
+	}
+	if s.preActionRefused(w, r, backup.ActionClearBroken) {
 		return
 	}
 	run, err := svc.ClearBroken(s.manager.Context(), req.Names)
@@ -1559,6 +1810,9 @@ func (s *Server) handleClearSuperseded(w http.ResponseWriter, r *http.Request) {
 	svc := s.manager.Repair()
 	if svc == nil {
 		http.Error(w, "Repair service not available", http.StatusServiceUnavailable)
+		return
+	}
+	if s.preActionRefused(w, r, backup.ActionClearSuperseded) {
 		return
 	}
 	result, err := svc.ClearSuperseded(s.manager.Context())
@@ -1614,8 +1868,8 @@ func (s *Server) handleClearRepairState(w http.ResponseWriter, r *http.Request) 
 
 // handleClearDecodeVerification zeroes the DecodeVerifiedAt,
 // DecodeVerifiedFingerprint and DecodeVerifiedCoverage fields on all
-// EntryHealth records, forcing the next sweep to re-run decode verification on
-// every entry.
+// EntryHealth records. Each entry is decoded again at its next check; this does
+// not make any entry due sooner.
 func (s *Server) handleClearDecodeVerification(w http.ResponseWriter, r *http.Request) {
 	svc := s.manager.Repair()
 	if svc == nil {
@@ -1652,12 +1906,20 @@ func parseRepairHealthStatus(raw string) (storage.HealthStatus, bool) {
 	}
 }
 
-func (s *Server) handleRefreshAPIToken(w http.ResponseWriter, _ *http.Request) {
-	token, err := s.refreshAPIToken()
+func (s *Server) handleRefreshAPIToken(w http.ResponseWriter, r *http.Request) {
+	signedIn := s.validSession(r, config.Get())
+	token, updated, err := s.refreshAPIToken()
+	if errors.Is(err, errNoLogin) {
+		s.sendJSONError(w, "No login is set up, so there is no API token to refresh", http.StatusConflict)
+		return
+	}
 	if err != nil {
 		s.logger.Error().Err(err).Msg("Failed to refresh API token")
 		http.Error(w, "Failed to refresh token: "+err.Error(), http.StatusInternalServerError)
 		return
+	}
+	if signedIn {
+		s.renewSession(w, r, updated, "")
 	}
 
 	utils.JSONResponse(w, map[string]any{
@@ -1676,6 +1938,9 @@ func (s *Server) handleUpdateAuth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+
+	// Asked before the save, which makes the caller's session stale.
+	signedIn := s.validSession(r, config.Get())
 
 	// Check if trying to disable authentication (both empty)
 	if req.Username == "" && req.Password == "" {
@@ -1725,20 +1990,22 @@ func (s *Server) handleUpdateAuth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Update and save the auth settings, then the main config
-	_, err = config.Update(func(next *config.Config) error {
+	updated, err := config.Update(func(next *config.Config) error {
+		// Switched on before the read: GetAuth returns nil with the login
+		// off, and the stored API token would be replaced.
+		next.UseAuth = true
 		auth := next.GetAuth()
-		if auth == nil {
-			auth = &config.Auth{}
-		}
 		auth.Username = req.Username
 		auth.Password = string(hashedPassword)
-		next.UseAuth = true
 		return next.SaveAuth(auth)
 	})
 	if err != nil {
 		s.logger.Error().Err(err).Msg("Failed to save auth config")
 		http.Error(w, "Failed to save authentication settings", http.StatusInternalServerError)
 		return
+	}
+	if signedIn {
+		s.renewSession(w, r, updated, req.Username)
 	}
 
 	utils.JSONResponse(w, map[string]string{

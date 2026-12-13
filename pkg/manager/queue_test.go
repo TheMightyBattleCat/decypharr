@@ -34,6 +34,9 @@ func TestQueueDeleteRemovesFilesWhenRequested(t *testing.T) {
 	if _, err := os.Stat(downloadedPath); !os.IsNotExist(err) {
 		t.Fatalf("expected downloaded files to be removed, got %v", err)
 	}
+	if _, err := queue.storage.GetQueued(entry.InfoHash); err == nil {
+		t.Fatal("expected the queue record to be removed")
+	}
 }
 
 func newQueueDeleteTest(t *testing.T) (*Queue, *storage.Entry, string) {
@@ -49,10 +52,12 @@ func newQueueDeleteTest(t *testing.T) (*Queue, *storage.Entry, string) {
 		}
 	})
 
-	savePath := filepath.Join(t.TempDir(), "downloads")
+	// A delete removes only a release folder inside its category folder.
+	savePath := filepath.Join(t.TempDir(), "downloads", "radarr")
 	entry := &storage.Entry{
 		InfoHash: "0123456789abcdef",
 		Name:     "Example.mkv",
+		Category: "radarr",
 		SavePath: savePath,
 	}
 	downloadedPath := entry.DownloadPath()
@@ -91,7 +96,7 @@ func TestQueueDeleteStalledRemovesStuckQueuedEntries(t *testing.T) {
 				t.Fatalf("update queued entry: %v", err)
 			}
 
-			if err := queue.DeleteStalled(func(string) bool { return tc.pending }); err != nil {
+			if err := queue.DeleteStalled(true, func(string) bool { return tc.pending }, nil); err != nil {
 				t.Fatalf("delete stalled: %v", err)
 			}
 			_, err := queue.GetTorrent(entry.InfoHash)

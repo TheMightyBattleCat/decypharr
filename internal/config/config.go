@@ -1,16 +1,20 @@
 package config
 
 import (
+	"bytes"
 	"cmp"
 	"crypto/rand"
 	"encoding/hex"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -73,6 +77,9 @@ type Arr struct {
 	DownloadUncached *bool  `json:"download_uncached,omitempty"`
 	SelectedDebrid   string `json:"selected_debrid,omitempty"`
 	Source           string `json:"source,omitempty"` // The source of the arr, e.g. "auto", "config", "". Auto means it was automatically detected from the arr
+	// TLSSkipVerify accepts any certificate from this Arr. Off by default;
+	// only for an Arr behind a self-signed certificate.
+	TLSSkipVerify bool `json:"tls_skip_verify,omitempty"`
 	// WantedSearch schedules the Arr's own "search all missing" - see
 	// ArrWantedSearch. Read from the live config when the job fires, not
 	// from pkg/arr, so a download-client handshake can't drop it.
@@ -80,7 +87,7 @@ type Arr struct {
 }
 
 func (a Arr) IsZero() bool {
-	return a.Name == "" && a.Host == "" && a.Token == "" && !a.SkipRepair && a.DownloadUncached == nil && a.SelectedDebrid == "" && a.Source == "" && a.WantedSearch == (ArrWantedSearch{})
+	return a.Name == "" && a.Host == "" && a.Token == "" && !a.SkipRepair && a.DownloadUncached == nil && a.SelectedDebrid == "" && a.Source == "" && !a.TLSSkipVerify && a.WantedSearch == (ArrWantedSearch{})
 }
 
 // ArrWantedSearch asks a Sonarr/Radarr to search for every monitored item it
@@ -327,8 +334,12 @@ type RepairConfig struct {
 
 	// RepairOnPlaybackFailure, when true, escalates a streaming read that fails with a
 	// permanent NNTP article-not-found (430) into an immediate delete + re-search for the
-	// played file. Requires Enabled and AutoRepair to also be set. Only fires for reads
-	// through the built-in DFS mount — rclone/WebDAV playback does not trigger it.
+	// played file. Requires Enabled and AutoRepair to also be set. Fires for playback
+	// reads through the DFS mount and WebDAV. A release with PAR2 gets a PAR2 pass
+	// first, and gets it with this off too (par2_repair_mode decides). When false,
+	// nothing found during playback deletes or re-grabs a file: a PAR2 pass a
+	// viewer's read started that ends terminal leaves the file padded for the
+	// sweep, PAR2 release or not.
 	RepairOnPlaybackFailure bool `json:"repair_on_playback_failure,omitempty"`
 	SkipNZBRepair           bool `json:"skip_nzb_repair,omitempty"`
 
@@ -528,6 +539,9 @@ type Config struct {
 	// LogColor is "auto" (empty), "always" or "never": ANSI colour on console
 	// lines. auto honours NO_COLOR and colours a terminal or journald.
 	LogColor string   `json:"log_color,omitempty"`
+	// MemoryLimit is the Go heap's soft limit in bytes (debug.SetMemoryLimit).
+	// 0 = automatic (see GoMemoryLimit). Ignored when GOMEMLIMIT is set.
+	MemoryLimit int64 `json:"memory_limit,omitempty"`
 	Debrids  []Debrid `json:"debrids,omitzero"`
 
 	Arrs        []Arr       `json:"arrs,omitzero"`
@@ -586,9 +600,8 @@ type Config struct {
 	VirtualFolders        []VirtualFolder          `json:"virtual_folders,omitempty"`
 	DefaultDownloadAction DownloadAction           `json:"default_download_action,omitempty"`
 
-	RefreshDirs  string `json:"refresh_dirs,omitempty"`
-	Retries      int    `json:"retries,omitempty"`
-	SkipAutoMove bool   `json:"skip_auto_move,omitempty"`
+	RefreshDirs string `json:"refresh_dirs,omitempty"`
+	Retries     int    `json:"retries,omitempty"`
 
 	Repair RepairConfig `json:"repair,omitzero"`
 
@@ -626,7 +639,73 @@ func (c *Config) TorrentsFile() string {
 	return filepath.Join(GetMainPath(), "torrents.json")
 }
 
+// fileModeLog reports what loading did to the files (tightenFileMode,
+// removeTempCopies). The logger package imports this one, so it prints like
+// the other messages from loading.
+var fileModeLog = func(level, msg string) {
+	fmt.Printf("%s: %s\n", level, msg)
+}
+
+// tightenFileMode makes path owner-only if its group or others have any
+// access: a file written by an older version stays 644 until rewritten. A
+// failure is reported and does not stop the start.
+func tightenFileMode(path string) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 == 0 {
+		return
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		fileModeLog("WARN", fmt.Sprintf("%s is readable by other users (mode %o) and could not be made owner-only: %v", path, info.Mode().Perm(), err))
+		return
+	}
+	fileModeLog("INFO", fmt.Sprintf("made %s owner-only (mode was %o, now 600)", path, info.Mode().Perm()))
+}
+
+// processStart is when this process started, near enough.
+var processStart = time.Now()
+
+// tempCopyMargin is how much older than processStart a temp copy must be to
+// be removed. The healthcheck loads the same folder while the server runs:
+// a save's temp file from just before it started may still be in use.
+const tempCopyMargin = time.Minute
+
+// removeTempCopies removes the temp files that a save killed mid-write left
+// in the config folder. Each can be a full copy of the settings or the login.
+func (c *Config) removeTempCopies() {
+	entries, err := os.ReadDir(GetMainPath())
+	if err != nil {
+		return
+	}
+	prefixes := []string{filepath.Base(c.JsonFile()) + ".tmp-", filepath.Base(c.AuthFile()) + ".tmp-"}
+	cutoff := processStart.Add(-tempCopyMargin)
+	removed := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.Type().IsRegular() || !slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(name, p) }) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.ModTime().Before(cutoff) {
+			continue
+		}
+		if os.Remove(filepath.Join(GetMainPath(), name)) == nil {
+			removed++
+		}
+	}
+	if removed > 0 {
+		fileModeLog("INFO", fmt.Sprintf("removed %d temp file(s) left by interrupted saves in %s", removed, GetMainPath()))
+	}
+}
+
 func (c *Config) loadConfig() error {
+	// Both hold secrets.
+	tightenFileMode(c.JsonFile())
+	tightenFileMode(c.AuthFile())
+	c.removeTempCopies()
+
 	// Load the config file
 	// Read the JSON config file directly
 	configFile := c.JsonFile()
@@ -639,14 +718,24 @@ func (c *Config) loadConfig() error {
 			if err := c.createConfig(); err != nil {
 				return fmt.Errorf("failed to create config file: %w", err)
 			}
-			return c.Save()
+			if err := c.Save(); err != nil {
+				return err
+			}
+			// After the save, so none of them is written to config.json.
+			c.applyEnvOverrides()
+			return nil
 		}
 		return fmt.Errorf("error reading config file: %w", err)
 	}
 
-	// Parse JSON
-	if err := json.Unmarshal(data, &c); err != nil {
+	// Parse JSON. Anything but an object is refused here: "null" decodes
+	// without an error, and the defaults would then be saved over the file.
+	object := bytes.HasPrefix(bytes.TrimLeft(data, " \t\r\n"), []byte("{"))
+	if !object || json.Unmarshal(data, c) != nil {
 		// The parser's error quotes the file text (secrets); leave it out.
+		if wrong := wrongType(data, new(Config)); object && wrong != "" {
+			return fmt.Errorf("config.json: %s (%s): fix it or restore it from a backup", wrong, configFile)
+		}
 		return fmt.Errorf("config.json is not valid JSON (%s): fix it or restore it from a backup", configFile)
 	}
 	// An auth.json that exists but cannot be read is not "no login yet":
@@ -654,6 +743,7 @@ func (c *Config) loadConfig() error {
 	if _, _, err := loadAuthFile(c.AuthFile()); err != nil {
 		return err
 	}
+	c.enableUnmarkedNotifications(data)
 	hadSessionSecret := c.SessionSecret != ""
 	hadStrmSecret := c.Strm.Secret != ""
 
@@ -699,6 +789,20 @@ func (c *Config) Validate() error {
 		return err
 	}
 
+	return nil
+}
+
+// ValidateRemoveStalledAfter refuses a remove_stalled_after that is set but
+// does not parse as a duration above zero (blank leaves the job off). parse
+// is the parser the queue reads it with. Not part of Validate: a saved bad
+// value must not send an install to the setup wizard.
+func (c *Config) ValidateRemoveStalledAfter(parse func(string) (time.Duration, error)) error {
+	if c.RemoveStalledAfter == "" {
+		return nil
+	}
+	if d, err := parse(c.RemoveStalledAfter); err != nil || d <= 0 {
+		return fmt.Errorf("remove_stalled_after: %q is not a duration above zero, such as 10m or 2h", c.RemoveStalledAfter)
+	}
 	return nil
 }
 
@@ -763,15 +867,71 @@ func loadAuthFile(path string) (*Auth, bool, error) {
 		return &Auth{}, true, fmt.Errorf("auth.json is unreadable (%s: %w): fix it or remove it to set a new login", path, err)
 	}
 	auth := &Auth{}
-	if err := json.Unmarshal(data, auth); err != nil {
+	// Anything but an object is refused here: "null" decodes without an
+	// error, and a new login would then be written over the file.
+	object := bytes.HasPrefix(bytes.TrimLeft(data, " \t\r\n"), []byte("{"))
+	if !object || json.Unmarshal(data, auth) != nil {
 		// The parser's error quotes the file text (secrets); leave it out.
+		if wrong := wrongType(data, new(Auth)); object && wrong != "" {
+			return &Auth{}, true, fmt.Errorf("auth.json: %s (%s): fix it or remove it to set a new login", wrong, path)
+		}
 		return &Auth{}, true, fmt.Errorf("auth.json is unreadable (%s is not valid JSON): fix it or remove it to set a new login", path)
 	}
 	return auth, true, nil
 }
 
+// wrongType says which key of a valid JSON document holds a value that does
+// not fit v, or "" when that is not what is wrong with data. It names the key
+// and the types only, never the value. The standard library is used because
+// its type error carries them as fields.
+func wrongType(data []byte, v any) string {
+	var mismatch *stdjson.UnmarshalTypeError
+	if !errors.As(stdjson.Unmarshal(data, v), &mismatch) || mismatch.Field == "" {
+		return ""
+	}
+	var want string
+	switch mismatch.Type.Kind() {
+	case reflect.Bool:
+		want = "true or false"
+	case reflect.String:
+		want = "a string"
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		want = "a whole number"
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		want = "a whole number, zero or more"
+	case reflect.Float32, reflect.Float64:
+		want = "a number"
+	case reflect.Slice, reflect.Array:
+		want = "a list"
+	case reflect.Struct, reflect.Map:
+		want = "an object"
+	default:
+		want = mismatch.Type.String()
+	}
+	// Value is the JSON type, followed by the literal for some numbers.
+	kind, _, _ := strings.Cut(mismatch.Value, " ")
+	found := map[string]string{
+		"string": "a string",
+		"number": "a number",
+		"bool":   "true or false",
+		"array":  "a list",
+		"object": "an object",
+	}[kind]
+	if found == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s must be %s, found %s", mismatch.Field, want, found)
+}
+
+// heldAuth has an entry for each copy Update is editing: the auth.json bytes
+// SaveAuth holds back for Save to write with config.json (nil until then).
+// It is kept outside Config so that Clone and comparisons never see it.
+var heldAuth sync.Map // *Config -> []byte
+
 // SaveAuth stores auth in auth.json (owner-only) with a new session version,
-// so browser sessions from before the change must log in again.
+// so browser sessions from before the change must log in again. Inside
+// Update the file is not written here but by Save, once the new config.json
+// is safely on disk.
 func (c *Config) SaveAuth(auth *Auth) error {
 	if auth == nil {
 		return errors.New("authentication settings are required")
@@ -785,7 +945,9 @@ func (c *Config) SaveAuth(auth *Auth) error {
 	if err := os.Chmod(c.AuthFile(), 0600); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := writeFileAtomic(c.AuthFile(), data, 0600); err != nil {
+	if _, held := heldAuth.Load(c); held {
+		heldAuth.Store(c, data)
+	} else if err := writeFileAtomic(c.AuthFile(), data, 0600); err != nil {
 		return err
 	}
 	c.Auth = &updated
@@ -797,7 +959,9 @@ func (c *Config) NeedsAuth() bool {
 }
 
 // migrateQBitTorrentToManager migrates deprecated QBitTorrent config to Manager
-// This ensures backward compatibility with existing configs
+// This ensures backward compatibility with existing configs. The old block is
+// then dropped, so a value changed or emptied later is not copied back over by
+// the next save, and the save writes only the top-level fields.
 func (c *Config) migrateQBitTorrentToManager() {
 	// If Manager fields are not set but QBitTorrent fields are, migrate them
 	if c.DownloadFolder == "" && c.QBitTorrent.DownloadFolder != "" {
@@ -820,6 +984,8 @@ func (c *Config) migrateQBitTorrentToManager() {
 		c.AlwaysRmTrackerUrls = c.QBitTorrent.AlwaysRmTrackerUrls
 	}
 
+	c.QBitTorrent = QBitTorrent{}
+
 	// Set default download folder if not set
 	if c.DownloadFolder == "" {
 		c.DownloadFolder = filepath.Join(GetMainPath(), "downloads")
@@ -837,7 +1003,8 @@ func (c *Config) migrateQBitTorrentToManager() {
 }
 
 // migrateNotifications migrates deprecated DiscordWebhook and CallbackURL to Notifications
-// This ensures backward compatibility with existing configs
+// This ensures backward compatibility with existing configs. The old keys are
+// then dropped, so a URL cleared later is not copied back from them.
 func (c *Config) migrateNotifications() {
 	// Migrate deprecated webhook URL to Notifications
 	if c.Notifications.WebhookURL == "" && c.DiscordWebhook != "" {
@@ -851,8 +1018,22 @@ func (c *Config) migrateNotifications() {
 		c.Notifications.Enabled = true
 	}
 
-	// Auto-enable notifications if any URL is configured
-	if c.Notifications.WebhookURL != "" || c.Notifications.CallbackURL != "" {
+	c.DiscordWebhook, c.CallbackURL = "", ""
+}
+
+// enableUnmarkedNotifications turns notifications on for a config.json that
+// has a notification URL and no "enabled" key. A file with the key keeps what
+// it says, so notifications can be switched off with the URLs left in place.
+func (c *Config) enableUnmarkedNotifications(data []byte) {
+	var file struct {
+		Notifications struct {
+			Enabled *bool `json:"enabled"`
+		} `json:"notifications"`
+	}
+	if json.Unmarshal(data, &file) != nil || file.Notifications.Enabled != nil {
+		return
+	}
+	if c.Notifications.hasURL() {
 		c.Notifications.Enabled = true
 	}
 }
@@ -974,9 +1155,10 @@ func (c *Config) setDefaults() {
 		c.LogLevel = DefaultLogLevel
 	}
 
-	// Rclone defaults
+	// Rclone defaults. The values saved under mount.rclone come first; the
+	// deprecated top-level rclone block only fills what they leave unset.
 	if c.Mount.Type == MountTypeRclone {
-		c.Mount.Rclone.Port = cmp.Or(c.Rclone.Port, DefaultRclonePort)
+		c.Mount.Rclone.Port = cmp.Or(c.Mount.Rclone.Port, c.Rclone.Port, DefaultRclonePort)
 		if c.Mount.Rclone.AsyncRead == nil {
 			_asyncTrue := true
 			c.Mount.Rclone.AsyncRead = &_asyncTrue
@@ -997,10 +1179,10 @@ func (c *Config) setDefaults() {
 			c.Mount.Rclone.Transfers = 4 // Default number of transfers
 		}
 		if c.Mount.Rclone.VfsCacheMode != "off" {
-			c.Mount.Rclone.VfsCachePollInterval = cmp.Or(c.Rclone.VfsCachePollInterval, "1m") // Clean cache every minute
+			c.Mount.Rclone.VfsCachePollInterval = cmp.Or(c.Mount.Rclone.VfsCachePollInterval, c.Rclone.VfsCachePollInterval, "1m") // Clean cache every minute
 		}
-		c.Mount.Rclone.DirCacheTime = cmp.Or(c.Rclone.DirCacheTime, "5m")
-		c.Mount.Rclone.LogLevel = cmp.Or(c.Rclone.LogLevel, strings.ToUpper(DefaultLogLevel))
+		c.Mount.Rclone.DirCacheTime = cmp.Or(c.Mount.Rclone.DirCacheTime, c.Rclone.DirCacheTime, "5m")
+		c.Mount.Rclone.LogLevel = cmp.Or(c.Mount.Rclone.LogLevel, c.Rclone.LogLevel, strings.ToUpper(DefaultLogLevel))
 	}
 
 	// DFS defaults
@@ -1185,7 +1367,7 @@ func (c *Config) Save() error {
 	if err != nil {
 		return err
 	}
-	if err := writeFileAtomic(c.JsonFile(), data, 0600); err != nil {
+	if err := c.writeFiles(data); err != nil {
 		fmt.Printf("Failed to write config file: %v\n", err)
 		return err
 	}
@@ -1194,6 +1376,35 @@ func (c *Config) Save() error {
 	}
 	if hook := OnSaved; hook != nil {
 		hook(data)
+	}
+	return nil
+}
+
+// writeFiles replaces config.json and, when a credential change is held,
+// auth.json. Both are written out in full before either is renamed into
+// place, so a failed write (a full disk) leaves both as they were.
+func (c *Config) writeFiles(data []byte) error {
+	config, err := stageFile(c.JsonFile(), data, 0600)
+	if err != nil {
+		return err
+	}
+	defer config.discard()
+	var auth *stagedFile
+	held, _ := heldAuth.Load(c)
+	if pending, _ := held.([]byte); pending != nil {
+		if auth, err = stageFile(c.AuthFile(), pending, 0600); err != nil {
+			return err
+		}
+		defer auth.discard()
+	}
+	if err := config.commit(); err != nil {
+		return err
+	}
+	if auth != nil {
+		if err := auth.commit(); err != nil {
+			return err
+		}
+		heldAuth.Store(c, []byte(nil))
 	}
 	return nil
 }
@@ -1229,11 +1440,11 @@ func clearHotFields(c *Config) {
 	c.MinFileSize = ""
 	c.MaxFileSize = ""
 	c.NZBUserAgent = ""
-	c.DownloadFolder = ""
+	// DownloadFolder, Categories and AlwaysRmTrackerUrls are deliberately
+	// cold: the SABnzbd and qBittorrent handlers copy them when they are
+	// built, so a live change would not reach either API.
 	c.SkipPreCache = false
 	c.SkipMultiSeason = false
-	c.AlwaysRmTrackerUrls = false
-	c.Categories = nil
 	// FolderNaming is deliberately cold: entries keep the folder (and item
 	// key) they were saved under until each is re-saved, so a live change
 	// would leave the listing mixed across entries. A restart makes the
@@ -1242,7 +1453,6 @@ func clearHotFields(c *Config) {
 	c.VirtualFolders = nil
 	c.DefaultDownloadAction = ""
 	c.RefreshDirs = ""
-	c.SkipAutoMove = false
 	// Repair is read live, except three fields fixed when the services are
 	// built: the repair pool's share of NNTP connections, the prefetch width
 	// taken from VerificationConnections, and the urgent PAR2 lane's size.
@@ -1293,6 +1503,10 @@ func (c *Config) RequiresRestart(n *Config) bool {
 	a, b := *c, *n
 	clearHotFields(&a)
 	clearHotFields(&b)
+	// An unset bind address listens on every interface, as 0.0.0.0 does; a
+	// settings save writes the second over the first.
+	a.BindAddress = cmp.Or(a.BindAddress, "0.0.0.0")
+	b.BindAddress = cmp.Or(b.BindAddress, "0.0.0.0")
 	return !reflect.DeepEqual(a, b)
 }
 
@@ -1320,43 +1534,94 @@ func (c *Config) SetupError() string {
 }
 
 // writeFileAtomic replaces path with data so a failed or interrupted write
-// leaves the old file in place: it writes a temp file in the same folder,
-// syncs it, renames it over the target and syncs the folder.
+// leaves the old file in place.
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
+	f, err := stageFile(path, data, perm)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	fail := func(err error) error {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
+	defer f.discard()
+	return f.commit()
+}
+
+// renameFile is os.Rename; tests replace it to act out a bind mount.
+var renameFile = os.Rename
+
+// reserveSpace is reserveFileSpace; tests replace it to act out a full disk.
+var reserveSpace = reserveFileSpace
+
+// overwriteInPlace writes data over path without replacing the file, for a
+// target that cannot be renamed over. The new length is reserved before any
+// byte changes, so a full disk returns its error with the old content whole;
+// only then is the file written from the start and cut to the new length.
+func overwriteInPlace(path string, data []byte, perm os.FileMode) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, perm)
+	if err != nil {
 		return err
 	}
-	if _, err := tmp.Write(data); err != nil {
-		return fail(err)
+	err = reserveSpace(file, int64(len(data)))
+	if err == nil {
+		_, err = file.WriteAt(data, 0)
 	}
-	if err := tmp.Sync(); err != nil {
-		return fail(err)
+	if err == nil {
+		err = file.Truncate(int64(len(data)))
 	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
+	if err == nil {
+		err = file.Sync()
 	}
-	if err := os.Chmod(tmpName, perm); err != nil {
-		_ = os.Remove(tmpName)
-		return err
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
+	return err
+}
+
+// stagedFile is new content for path, written to a temp file in the same
+// folder and not yet renamed over it.
+type stagedFile struct {
+	path, tmp string
+	data      []byte
+	perm      os.FileMode
+}
+
+// stageFile writes data to a temp file beside path and syncs it. path is
+// not touched until commit.
+func stageFile(path string, data []byte, perm os.FileMode) (*stagedFile, error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return nil, err
+	}
+	f := &stagedFile{path: path, tmp: tmp.Name(), data: data, perm: perm}
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Chmod(f.tmp, perm)
+	}
+	if err != nil {
+		f.discard()
+		return nil, err
+	}
+	return f, nil
+}
+
+// discard removes the temp file; after a commit there is none left.
+func (f *stagedFile) discard() { _ = os.Remove(f.tmp) }
+
+// commit renames the temp file over the target and syncs the folder.
+func (f *stagedFile) commit() error {
+	if err := renameFile(f.tmp, f.path); err != nil {
 		// A single-file bind mount cannot be replaced by rename.
 		if errors.Is(err, syscall.EBUSY) {
-			return os.WriteFile(path, data, perm)
+			f.discard() // free its space first
+			return overwriteInPlace(f.path, f.data, f.perm)
 		}
 		return err
 	}
-	if d, err := os.Open(dir); err == nil {
+	if d, err := os.Open(filepath.Dir(f.path)); err == nil {
 		_ = d.Sync()
 		_ = d.Close()
 	}

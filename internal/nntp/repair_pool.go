@@ -33,6 +33,10 @@ type RepairPool struct {
 	wg      sync.WaitGroup
 	quit    chan struct{}
 	once    sync.Once
+	// submitMu orders Submit against Stop's drain: Submit holds it shared
+	// while it may enqueue, and Stop takes it exclusively after closing
+	// quit, so no task lands in the channel after Stop has emptied it.
+	submitMu sync.RWMutex
 }
 
 // repairTask describes one chunk of work the pool will execute. done is
@@ -159,11 +163,14 @@ func (p *RepairPool) Capacity() int {
 // for none). done is invoked on a worker goroutine
 // exactly once when the chunk has been processed (or rejected). Returns
 // an error and does NOT call done when the caller's ctx expires before a
-// worker takes the task, or when the pool has been stopped.
+// worker takes the task, or when the pool has been stopped. A task accepted
+// but still queued when Stop runs gets done(nil, errRepairPoolClosed).
 func (p *RepairPool) Submit(ctx context.Context, msgIDs []string, hint *statHint, done func([]StatResult, error)) error {
 	if p == nil {
 		return errRepairPoolClosed
 	}
+	p.submitMu.RLock()
+	defer p.submitMu.RUnlock()
 	task := repairTask{ctx: ctx, msgIDs: msgIDs, hint: hint, done: done}
 	// quit takes priority: once Stop closes it, refuse new work even if
 	// the buffered tasks channel still has room.
@@ -182,17 +189,30 @@ func (p *RepairPool) Submit(ctx context.Context, msgIDs []string, hint *statHint
 	}
 }
 
-// Stop signals workers to drain and exit. Blocks until all in-flight
-// chunks finish. Pending tasks still in the channel are abandoned —
-// their done callbacks never fire, which is acceptable because Stop is
-// only called during Client teardown when callers' contexts are already
-// being cancelled upstream.
+// Stop signals workers to exit and blocks until the chunks they are running
+// finish. Chunks still queued are then answered with errRepairPoolClosed, so
+// a BatchStat waiting on them returns at once instead of when its caller's
+// context ends (and leaves no goroutine waiting for them).
 func (p *RepairPool) Stop() {
 	if p == nil {
 		return
 	}
 	p.once.Do(func() { close(p.quit) })
+	// quit is closed, so a Submit blocked on a full channel gives up; once
+	// every Submit has left, nothing more can be enqueued.
+	p.submitMu.Lock()
+	p.submitMu.Unlock() //nolint:staticcheck // empty section: a barrier
 	p.wg.Wait()
+	for {
+		select {
+		case t := <-p.tasks:
+			if t.done != nil {
+				t.done(nil, errRepairPoolClosed)
+			}
+		default:
+			return
+		}
+	}
 }
 
 // worker pulls chunks until the pool stops. A worker with a home takes chunks

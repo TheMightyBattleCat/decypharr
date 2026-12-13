@@ -29,7 +29,8 @@ type Pool struct {
 	diskLimit  atomic.Int64 // on-disk present bytes ceiling; 0 = unlimited
 	backWindow int64        // bytes retained behind a read head before punching
 
-	memInUse  atomic.Int64 // sum of resident block RAM across Buffers
+	memInUse  atomic.Int64 // sum of mapped block RAM across Buffers: resident plus free lists
+	memFree   atomic.Int64 // the part of memInUse idle on Buffers' free lists
 	diskInUse atomic.Int64 // sum of on-disk present bytes across Buffers
 
 	mu      sync.RWMutex
@@ -55,8 +56,9 @@ type PoolConfig struct {
 	// Name labels the pool for logging/metrics ("dfs", "usenet").
 	Name string
 
-	// MemoryBudget caps the sum of resident block RAM across all Buffers in
-	// this pool. 0 = unlimited.
+	// MemoryBudget caps the sum of block RAM across all Buffers in this
+	// pool, counting the blocks each Buffer keeps on its free list for
+	// reuse as well as its resident ones. 0 = unlimited.
 	MemoryBudget int64
 
 	// DiskLimit caps the sum of on-disk present bytes across all Buffers. When
@@ -72,7 +74,12 @@ type PoolConfig struct {
 
 // PoolStats reports pool-wide counters.
 type PoolStats struct {
+	// MemoryInUse is every block the pool's Buffers hold mapped: resident
+	// blocks plus the idle ones on their free lists. FreeListBytes and
+	// FreeListBlocks are the free-list part of it.
 	MemoryInUse    int64
+	FreeListBytes  int64
+	FreeListBlocks int64
 	MemoryBudget   int64
 	DiskInUse      int64
 	DiskLimit      int64
@@ -144,8 +151,11 @@ func (p *Pool) Stats() PoolStats {
 	p.mu.RLock()
 	n := len(p.buffers)
 	p.mu.RUnlock()
+	free := p.memFree.Load()
 	return PoolStats{
 		MemoryInUse:    p.memInUse.Load(),
+		FreeListBytes:  free,
+		FreeListBlocks: free / int64(blockSize),
 		MemoryBudget:   p.memBudget.Load(),
 		DiskInUse:      p.diskInUse.Load(),
 		DiskLimit:      p.diskLimit.Load(),
@@ -188,14 +198,73 @@ func (p *Pool) Close() error {
 
 // --- RAM admission ----------------------------------------------------------
 
-// wouldExceedMemory reports whether caching one more block would push the
-// pool's resident total past the budget.
+// wouldExceedMemory reports whether mapping one more block would push the
+// pool's total (resident blocks plus free lists) past the budget.
 func (p *Pool) wouldExceedMemory() bool {
 	b := p.memBudget.Load()
 	return b > 0 && p.memInUse.Load()+int64(blockSize) > b
 }
 
-func (p *Pool) addBlock() { p.memInUse.Add(int64(blockSize)) }
+// roomFor reports whether b may take one more block within the pool budget.
+// A block from b's own free list is already counted, so it is always room.
+// Otherwise, when the budget is full but other Buffers hold idle blocks on
+// their free lists, those are released first: idle reuse headroom must not
+// make an active Buffer write through to disk or evict its own blocks, which
+// it would not have done before the free lists were counted. Safe under b.mu
+// (read or write): it takes only the pool lock and other allocators' locks.
+func (p *Pool) roomFor(b *Buffer) bool {
+	if !p.wouldExceedMemory() || b.alloc.hasFree() {
+		return true
+	}
+	if p.memFree.Load() <= 0 {
+		return false
+	}
+	p.mu.RLock()
+	others := make([]*Buffer, 0, len(p.buffers))
+	for o := range p.buffers {
+		if o != b {
+			others = append(others, o)
+		}
+	}
+	p.mu.RUnlock()
+	for _, o := range others {
+		o.alloc.trim()
+		if !p.wouldExceedMemory() {
+			return true
+		}
+	}
+	return !p.wouldExceedMemory()
+}
+
+// Block accounting, called by blockAllocator. A nil Pool (an allocator not
+// bound to one) records nothing.
+func (p *Pool) mapped(n int) {
+	if p != nil {
+		p.memInUse.Add(int64(n) * int64(blockSize))
+	}
+}
+
+func (p *Pool) unmapped(n, fromFree int) {
+	if p != nil {
+		p.memInUse.Add(-int64(n) * int64(blockSize))
+		p.memFree.Add(-int64(fromFree) * int64(blockSize))
+	}
+}
+
+func (p *Pool) residentToFree() {
+	if p != nil {
+		p.memFree.Add(int64(blockSize))
+	}
+}
+
+func (p *Pool) freeToResident() {
+	if p != nil {
+		p.memFree.Add(-int64(blockSize))
+	}
+}
+
+// dropBytes releases resident block RAM that was unmapped directly (a
+// closing Buffer's resident blocks).
 func (p *Pool) dropBytes(n int64) {
 	if n > 0 {
 		p.memInUse.Add(-n)

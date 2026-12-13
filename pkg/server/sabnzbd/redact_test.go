@@ -12,6 +12,9 @@ import (
 )
 
 func TestAddNZBURLLogAndErrorHaveNoKey(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -20,7 +23,7 @@ func TestAddNZBURLLogAndErrorHaveNoKey(t *testing.T) {
 	l.Close()
 	var buf bytes.Buffer
 	s := &SABnzbd{logger: zerolog.New(&buf)}
-	_, err = s.addNZBURL(context.Background(), "http://"+addr+"/dl?apikey=SECRET&r=SECRET2", nil, config.DownloadAction(""), "")
+	_, err = s.addNZBURL(context.Background(), "http://"+addr+"/dl?apikey=SECRET&r=SECRET2", "", nil, config.DownloadAction(""), "")
 	if err == nil {
 		t.Fatal("expected an error")
 	}

@@ -26,6 +26,29 @@ func stubNZBProviders(t *testing.T, ready func() (bool, string)) {
 
 func providersReady() (bool, string) { return true, "" }
 
+// parserError is the error the real parser gives for content, as the queued
+// parse hands it to retryNZBParse. The content must fail before any NNTP work:
+// the parser has no client.
+func parserError(t *testing.T, content string) error {
+	t.Helper()
+	_, _, err := parser.NewParser(nil, 1, zerolog.Nop()).Parse(t.Context(), "release", []byte(content))
+	if err == nil {
+		t.Fatalf("parsed %q, want an error", content)
+	}
+	return err
+}
+
+// emptyNZBError is the error a queued parse gets for an empty staged NZB,
+// which is rejected before the Usenet client is used.
+func emptyNZBError(t *testing.T) error {
+	t.Helper()
+	_, _, err := (&usenet.Usenet{}).ParseWithID(t.Context(), "nzb-1", "release", nil, "")
+	if !errors.Is(err, usenet.ErrInvalidNZB) {
+		t.Errorf("ParseWithID(empty) = %v, want ErrInvalidNZB", err)
+	}
+	return err
+}
+
 func TestRetryNZBParseOnlyRetriesErrorsThatMayPass(t *testing.T) {
 	stubNZBProviders(t, providersReady)
 	m := &Manager{logger: zerolog.Nop()}
@@ -43,7 +66,11 @@ func TestRetryNZBParseOnlyRetriesErrorsThatMayPass(t *testing.T) {
 		ctx  func() context.Context
 	}{
 		{"dead release", fmt.Errorf("stat: %w", parser.ErrReleaseUnavailable), t.Context},
+		{"empty NZB", emptyNZBError(t), t.Context},
 		{"invalid NZB", fmt.Errorf("%w: missing <nzb> tag", usenet.ErrInvalidNZB), t.Context},
+		{"malformed XML", parserError(t, "<nzb><file subject=\"a\x00b\"></file></nzb>"), t.Context},
+		{"no valid message ID", parserError(t, `<nzb><file subject="one.bin" poster="p"><segments>`+
+			`<segment bytes="100" number="1">a b@test</segment></segments></file></nzb>`), t.Context},
 		{"stopping", transient, func() context.Context {
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
@@ -77,7 +104,8 @@ func TestRetryNZBParseOnlyRetriesErrorsThatMayPass(t *testing.T) {
 }
 
 // A 430 failover settled on while a provider was never asked is the
-// parser's "could not check": parsed again, not failed as a dead release.
+// parser's "could not check": parsed again, not failed as a dead release,
+// and not counted as a parse attempt.
 func TestRetryNZBParseRetriesAPartialNotFound(t *testing.T) {
 	stubNZBProviders(t, providersReady)
 	m := &Manager{logger: zerolog.Nop()}
@@ -93,8 +121,8 @@ func TestRetryNZBParseRetriesAPartialNotFound(t *testing.T) {
 	if !m.retryNZBParse(t.Context(), job, err) {
 		t.Fatalf("retryNZBParse(%v) = false, want another parse", err)
 	}
-	if job.ParseAttempts != 1 {
-		t.Fatalf("ParseAttempts = %d, want 1", job.ParseAttempts)
+	if job.ParseAttempts != 0 || job.ProviderWaits != 1 {
+		t.Fatalf("ParseAttempts=%d ProviderWaits=%d, want 0 and 1", job.ParseAttempts, job.ProviderWaits)
 	}
 }
 

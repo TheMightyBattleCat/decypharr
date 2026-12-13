@@ -113,7 +113,8 @@ blurred.*
 - A file that was put together wrongly (as opposed to a damaged posting) is re-grabbed without blocklisting
   the release, because the release itself is fine.
 - An article that turns out to belong to a different upload, served under a reused message ID, is refused
-  instead of being stitched into your file.
+  instead of being stitched into your file. The provider that served it is asked last for the rest of that
+  file, until it serves a right article for it.
 - A RAR archive that holds compressed (not stored) video cannot be streamed. The import fails with that
   reason instead of quietly bringing in only the files beside the video, such as the `.nfo`.
 - An NZB with no video in it at all, where every file's name makes its type clear, is marked unavailable: the
@@ -356,9 +357,10 @@ the data folder.
   the machine does not lose the backups. The remote must be empty or already hold this backup, nothing on it
   is ever overwritten, and snapshots that retention deletes locally are deleted there too. Use an encrypted
   (crypt) remote: the backups hold your API keys and settings. The Backups page says whether it is.
-- **A snapshot before anything risky.** Before clearing state, a stale-NZB or link clean-up, a Replace, an
-  entry delete or a database upgrade, a small safety snapshot is taken (a few megabytes, taken in seconds).
-  If it cannot be taken the action still runs and says so, unless you set that action to be refused instead.
+- **A snapshot before anything risky.** Before clearing state, a stale-NZB or link clean-up, a Replace, Fix
+  broken, Fix debrid-gone, Clear broken, Clear superseded, removing old Plex versions, an entry delete or a
+  database upgrade, a small safety snapshot is taken (a few megabytes, taken in seconds). If it cannot be
+  taken the action still runs and says so, unless you set that action to be refused instead.
 - **Undelete.** The Backups page lists recently removed entries and brings one back, or exports a single NZB
   record, without a restart.
 - **Settings history.** Every settings save is kept and can be browsed and reverted.

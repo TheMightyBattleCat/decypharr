@@ -100,7 +100,7 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 	}
 	link, err := s.fetchLink(ctx, entry, filename, attempt)
 	if err != nil {
-		return s.handleBadLink(ctx, err, entry, link, attempt)
+		return s.handleBadLink(ctx, err, entry, filename, link, attempt)
 	}
 
 	// Is link already validated
@@ -154,7 +154,9 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 	return emptyDownloadLink, validationErr
 }
 
-func (s *Service) handleBadLink(ctx context.Context, err error, entry *storage.Entry, dl types.DownloadLink, attempt int) (types.DownloadLink, error) {
+// filename is the file the caller asked for: dl is the empty link that came
+// back with err, so its Filename is blank.
+func (s *Service) handleBadLink(ctx context.Context, err error, entry *storage.Entry, filename string, dl types.DownloadLink, attempt int) (types.DownloadLink, error) {
 	// A provider that no longer serves the file (or hands back no link) is
 	// repaired by re-inserting the entry. Other errors - an outage, a rate or
 	// traffic limit - are returned as they are: a re-insert during an outage
@@ -169,8 +171,8 @@ func (s *Service) handleBadLink(ctx context.Context, err error, entry *storage.E
 			return emptyDownloadLink, fmt.Errorf("can't repair %s since it's been marked as bad", entry.GetFolder())
 		}
 		if attempt >= MaxReinsertionAttempt {
-			s.markEntryBad(entry, dl.Filename, attempt, reason)
-			return emptyDownloadLink, fmt.Errorf("entry %s file %s still unresolvable after %d re-insertion attempts", entry.GetFolder(), dl.Filename, attempt)
+			s.markEntryBad(entry, filename, attempt, reason)
+			return emptyDownloadLink, fmt.Errorf("entry %s file %s still unresolvable after %d re-insertion attempts", entry.GetFolder(), filename, attempt)
 		}
 		if err := s.repairer(ctx, entry); err != nil {
 			return emptyDownloadLink, err
@@ -178,10 +180,10 @@ func (s *Service) handleBadLink(ctx context.Context, err error, entry *storage.E
 
 		if entry.Bad {
 			// Entry is still bad
-			return emptyDownloadLink, fmt.Errorf("entry %s(%s) still bad after repair, un-repairable", entry.GetFolder(), dl.Link)
+			return emptyDownloadLink, fmt.Errorf("entry %s file %s still bad after repair, un-repairable", entry.GetFolder(), filename)
 		}
 		// Bypass singleflight re-entry to avoid deadlock
-		return s.fetchAndValidate(ctx, entry, dl.Filename, attempt+1)
+		return s.fetchAndValidate(ctx, entry, filename, attempt+1)
 	}
 	// Just return the error
 	return dl, err
@@ -306,7 +308,7 @@ func (s *Service) getPlacementFile(entry *storage.Entry, filename string) (*stor
 	}
 
 	placementFile := placement.Files[filename]
-	if placementFile == nil || (placementFile.Link == "" && placementFile.Id == "") {
+	if s.needsRefresh(entry.ActiveProvider, placementFile) {
 		if s.entryRefresher == nil {
 			return nil, NewPermanentError(
 				fmt.Errorf("file %s not available and no refresher configured", filename),
@@ -350,6 +352,29 @@ func (s *Service) getPlacementFile(entry *storage.Entry, filename string) (*stor
 	}
 
 	return placementFile, nil
+}
+
+// needsRefresh reports whether a placement file lacks what its provider
+// needs to serve it. Real-Debrid, AllDebrid and DebridLink unrestrict the
+// file's link, so a file stored with only an ID (an uncached torrent
+// stored before it finished) is refreshed rather than sent as an empty
+// link; the other providers resolve a file by its ID.
+func (s *Service) needsRefresh(provider string, file *storage.ProviderFile) bool {
+	if file == nil || (file.Link == "" && file.Id == "") {
+		return true
+	}
+	if file.Link != "" {
+		return false
+	}
+	client, err := s.getClient(provider)
+	if err != nil {
+		return false
+	}
+	switch client.Config().Provider {
+	case "realdebrid", "alldebrid", "debridlink":
+		return true
+	}
+	return false
 }
 
 // validateLink validates a download link by making a HEAD request
@@ -407,7 +432,9 @@ func (s *Service) disableLinkAccount(link types.DownloadLink, linkErr *Error) er
 		return fmt.Errorf("account not found for token %s", utils.Mask(link.Token))
 	}
 
-	accountManager.Disable(account)
+	// Every account issue is a used-up traffic allowance: rest the key until
+	// the daily reset so the next account sync does not turn it back on.
+	accountManager.SetAside(account)
 
 	// Remove all validations for all the links
 	s.validated.Clear()

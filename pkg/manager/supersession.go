@@ -447,12 +447,16 @@ func excludeFilesFromItem(item *storage.EntryItem, exclude map[string]struct{}) 
 // managed-source repair sweep's own broken files - which never carry Arr metadata,
 // since managed candidates never resolve Arr context at all - are exactly as
 // eligible as ones that do.
-func (r *Repair) dropSupersededCandidates(in map[string]*candidate, refs map[string]map[string]string, log zerolog.Logger) map[string]*candidate {
+//
+// cleanup says whether a fully-superseded entry nothing references may also
+// be deleted; the caller passes false when this sweep may not heal (auto-repair
+// off for the run, the post-restore hold, the brake), and the broken record
+// is then only cleared.
+func (r *Repair) dropSupersededCandidates(in map[string]*candidate, refs map[string]map[string]string, cleanup bool, log zerolog.Logger) map[string]*candidate {
 	if refs == nil {
 		return in
 	}
 
-	cleanup := r.cfg().CleanupSuperseded
 	dropped := 0
 	for name := range in {
 		h, err := r.manager.storage.GetEntryHealth(name)
@@ -497,7 +501,10 @@ func (r *Repair) filterSupersededHealths(ctx context.Context, healths *xsync.Map
 		return
 	}
 
-	cleanup := r.cfg().CleanupSuperseded
+	// During the post-restore hold the Arr's references and the restored
+	// records may not agree yet: clear the record, delete nothing.
+	cleanup := r.cfg().CleanupSuperseded &&
+		r.manager.destructiveGate(destructiveRequest{action: "superseded delete", quiet: true}).allowed()
 	toDelete := make([]string, 0)
 	healths.Range(func(name string, h *storage.EntryHealth) bool {
 		res := classifySupersession(h, refs)
@@ -572,7 +579,10 @@ func (r *Repair) ClearSuperseded(ctx context.Context) (SupersededClearResult, er
 		return result, fmt.Errorf("failed to build Arr reference set: %w", err)
 	}
 
-	cleanup := r.cfg().CleanupSuperseded
+	// As in Fix: during the post-restore hold, clear records but delete no
+	// entry.
+	cleanup := r.cfg().CleanupSuperseded &&
+		r.manager.destructiveGate(destructiveRequest{action: "superseded delete", quiet: true}).allowed()
 	_ = r.manager.storage.ForEachEntryHealth(func(h *storage.EntryHealth) error {
 		if h == nil || h.Status != storage.HealthBroken || len(h.BrokenFiles) == 0 {
 			return nil

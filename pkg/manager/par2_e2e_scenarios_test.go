@@ -219,9 +219,10 @@ func TestP2EPar2EndToEnd(t *testing.T) {
 			h.srv.setWrong(f2.ids[2], f1.ids[2])
 		}},
 		// One provider: no other copy to ask, and the bad packet makes the
-		// shortfall transient (row 70). S10d's body holds no PAR2 packet, so
-		// nothing is skipped and its shortfall stays terminal.
-		{name: "S10c_recovery_wrongbody_other_volume", want: p2eFailed("transient"), dead: s0, setup: func(h *p2eHarness) {
+		// shortfall suspect, not terminal on this first pass (row 70). S10d's
+		// body holds no PAR2 packet, so nothing is skipped and its shortfall
+		// stays terminal.
+		{name: "S10c_recovery_wrongbody_other_volume", want: p2eFailed("suspect"), dead: s0, setup: func(h *p2eHarness) {
 			deadNotFound(h)
 			h.srv.setWrong(vol("vol00+").ids[0], vol("vol06+").ids[0])
 		}},
@@ -340,7 +341,7 @@ func p2eRoundtrip(t *testing.T, h *p2eHarness) {
 // and the pass completes. A recovery article whose body fails only its PAR2
 // packet MD5 is asked of the second provider once (row 70), and the pass
 // completes; when the second provider serves the same bad body the shortfall
-// is transient, not terminal. An intact article whose body passes the
+// is suspect, not terminal. An intact article whose body passes the
 // identity check and fails only after decode (a twin file's same part fails
 // its slice's IFSC; a CRC-valid short body) is asked of the second provider
 // once too, and the pass completes.
@@ -368,12 +369,12 @@ func TestP2EPar2TwoProvidersDisagree(t *testing.T) {
 		// A mis-served recovery article is asked of the other provider once
 		// (row 70).
 		{"recovery_wrongbody_on_primary", vol0.ids[0], func(id string) { primary.setWrong(id, vol6.ids[0]) }, p2eCompleted(2), true, 1},
-		// Both serve the same wrong body: asked once, then a transient
+		// Both serve the same wrong body: asked once, then a suspect
 		// shortfall, not a terminal one.
 		{"recovery_wrongbody_on_both", vol0.ids[0], func(id string) {
 			primary.setWrong(id, vol6.ids[0])
 			backup.setWrong(id, vol6.ids[0])
-		}, p2eFailed("transient"), true, 1},
+		}, p2eFailed("suspect"), true, 1},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

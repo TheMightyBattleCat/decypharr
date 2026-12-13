@@ -28,8 +28,8 @@ func ContextWithDeadSignal(ctx context.Context, sig *DeadSegmentSignal) context.
 // WebDAV endpoint, so a context value the caller sets never reaches the
 // fetcher. Instead the caller registers a *DeadSegmentSignal keyed by
 // (infoHash, fileName) for the life of its probe, and the WebDAV handler looks
-// it up when it recognises the internal bearer token and attaches it to the
-// request context the fetcher sees (see webdav.handleDownload). The fetcher
+// it up for a probe-token read and attaches it to the request context the
+// fetcher sees (see webdav.verificationReadContext). The fetcher
 // trips it on a confirmed-dead segment; the caller then reads Detected().
 //
 // Two probes of one file can overlap (a manual recheck during the sweep, an
@@ -38,7 +38,8 @@ func ContextWithDeadSignal(ctx context.Context, sig *DeadSegmentSignal) context.
 // pass a file whose dead segment it had read. So the reads get a per-file hub
 // signal that trips every probe registered for the file; a probe that
 // registers after the hub tripped starts tripped, since the dead segment is a
-// fact about the file.
+// fact about the file. A partial answer (TripPartial: some provider gave no
+// answer) is not, so a later probe does not start with it.
 var (
 	deadSignalMu       sync.Mutex
 	deadSignalRegistry = map[string]*deadSignalShare{}
@@ -72,6 +73,15 @@ func registerDeadSignal(infoHash, fileName string, sig *DeadSegmentSignal) {
 				m.Trip()
 			}
 		})
+		// A partial answer goes to the probes registered when it happens,
+		// every time it happens.
+		share.hub.ForwardPartial(func() {
+			deadSignalMu.Lock()
+			defer deadSignalMu.Unlock()
+			for m := range share.members {
+				m.TripPartial()
+			}
+		})
 		deadSignalRegistry[key] = share
 	}
 	share.members[sig] = struct{}{}
@@ -102,7 +112,7 @@ func unregisterDeadSignal(infoHash, fileName string, sig *DeadSegmentSignal) {
 // DeadSignalForVerificationRead returns the signal a verification read of
 // infoHash/fileName carries - tripping it trips every probe registered for
 // the file - or nil when none is. Called by the WebDAV handler on an
-// internal-bearer (ffprobe verification) read.
+// probe-token (ffprobe verification) read.
 func DeadSignalForVerificationRead(infoHash, fileName string) *DeadSegmentSignal {
 	deadSignalMu.Lock()
 	defer deadSignalMu.Unlock()

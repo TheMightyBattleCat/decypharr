@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"slices"
 	"sync/atomic"
 
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -52,9 +53,10 @@ type dfsCacheRangeForgetter interface {
 // dfsCacheFolder returns the name the DFS cache files nzbID's entry under:
 // the mount folder, entry.GetFolder(), which follows folder_naming. That is
 // entry.Name only with the default naming, so PAR2 must not use the name
-// it logs. A season split out of a multi-season NZB has no folder of its
-// own: its files are served from the parent's folder, and the parent is the
-// entry stored under nzbID. fallback is used when the entry can't be read.
+// it logs. fallback is used when the entry can't be read. It names one
+// folder, enough to read intact bytes from; anything that drops a cached
+// copy must use dfsCacheFolders, since a split season pack serves its files
+// under more than one folder.
 func (p *Par2Repair) dfsCacheFolder(nzbID, fallback string) string {
 	if p.manager != nil {
 		if entry, err := p.manager.GetEntry(nzbID); err == nil && entry != nil {
@@ -64,6 +66,43 @@ func (p *Par2Repair) dfsCacheFolder(nzbID, fallback string) string {
 		}
 	}
 	return fallback
+}
+
+// dfsCacheFolders returns every folder the DFS cache may hold file of
+// nzbID under. A season split out of a multi-season NZB is an entry of its
+// own, with its own folder on WebDAV and the mount, while its files keep
+// the pack's NZB ID as their InfoHash; the pack itself stays stored under
+// nzbID. A viewer reading through a season folder caches the bytes under
+// that folder, so the list is the parent's folder plus the folder of every
+// stored entry whose copy of file belongs to nzbID, without duplicates.
+// fallback is the only folder when none resolves.
+func (m *Manager) dfsCacheFolders(nzbID, file, fallback string) []string {
+	var folders []string
+	add := func(e *storage.Entry) {
+		folder := e.GetFolder()
+		if folder == "" || folder == "." || slices.Contains(folders, folder) {
+			return
+		}
+		folders = append(folders, folder)
+	}
+	if m != nil && m.storage != nil {
+		if entry, err := m.GetEntry(nzbID); err == nil && entry != nil {
+			add(entry)
+		}
+		_ = m.storage.ForEach(func(e *storage.Entry) error {
+			if e.InfoHash == nzbID {
+				return nil
+			}
+			if f := e.Files[file]; f != nil && f.InfoHash == nzbID {
+				add(e)
+			}
+			return nil
+		})
+	}
+	if len(folders) == 0 && fallback != "" {
+		folders = append(folders, fallback)
+	}
+	return folders
 }
 
 // dfsCacheForgetter resolves the DFS range-invalidation seam via the same

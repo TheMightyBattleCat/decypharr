@@ -67,7 +67,7 @@ func TestCredentialChangesInvalidateBrowserSessions(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "token":
-				if _, err := s.refreshAPIToken(); err != nil {
+				if _, _, err := s.refreshAPIToken(); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -134,5 +134,77 @@ func TestSettingsSaveKeepsBrowserSession(t *testing.T) {
 	})).ServeHTTP(response, request)
 	if response.Code != http.StatusNoContent {
 		t.Fatalf("session after a settings save: status = %d, want 204", response.Code)
+	}
+}
+
+// A new API token or login signs other browsers out, but not the one that
+// made the change: its next call must still be accepted.
+func TestCredentialChangeKeepsTheCallersSession(t *testing.T) {
+	changes := []struct{ name, path, body string }{
+		{"refresh token", "/api/refresh-token", ""},
+		{"new login", "/api/update-auth", `{"username":"admin2","password":"new-password","confirm_password":"new-password"}`},
+	}
+	for _, change := range changes {
+		t.Run(change.name, func(t *testing.T) {
+			cfg := useTestAuth(t, "old-password", "old-token")
+			s := &Server{logger: zerolog.Nop(), cookie: sessions.NewCookieStore([]byte(cfg.SecretKey()))}
+			signIn := func() *http.Cookie {
+				rec := httptest.NewRecorder()
+				s.LoginHandler(rec, httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(`{"username":"admin","password":"old-password"}`)))
+				if rec.Code != http.StatusSeeOther {
+					t.Fatalf("login status = %d: %s", rec.Code, rec.Body.String())
+				}
+				return rec.Result().Cookies()[0]
+			}
+			clicking, other := signIn(), signIn()
+
+			handler := s.handleUpdateAuth
+			if change.path == "/api/refresh-token" {
+				handler = s.handleRefreshAPIToken
+			}
+			request := httptest.NewRequest(http.MethodPost, change.path, strings.NewReader(change.body))
+			request.AddCookie(clicking)
+			response := httptest.NewRecorder()
+			s.authMiddleware(s.requireSession(http.HandlerFunc(handler))).ServeHTTP(response, request)
+			if response.Code != http.StatusOK {
+				t.Fatalf("change status = %d: %s", response.Code, response.Body.String())
+			}
+			// A browser keeps the old cookie unless the answer replaces it.
+			for _, c := range response.Result().Cookies() {
+				if c.Name == clicking.Name && c.MaxAge >= 0 {
+					clicking = c
+				}
+			}
+
+			valid := func(c *http.Cookie) bool {
+				r := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+				r.AddCookie(c)
+				return s.validSession(r, config.Get())
+			}
+			if !valid(clicking) {
+				t.Errorf("the session that made the change is signed out")
+			}
+			if valid(other) {
+				t.Errorf("another browser's session survived the change")
+			}
+		})
+	}
+}
+
+// A caller with no valid session is not handed one by a credential change.
+func TestCredentialChangeWithoutSessionSetsNoCookie(t *testing.T) {
+	cfg := useTestAuth(t, "password", "token")
+	s := &Server{logger: zerolog.Nop(), cookie: sessions.NewCookieStore([]byte(cfg.SecretKey()))}
+
+	for _, handler := range []http.HandlerFunc{s.handleRefreshAPIToken, s.handleUpdateAuth} {
+		response := httptest.NewRecorder()
+		body := `{"username":"admin","password":"new-password","confirm_password":"new-password"}`
+		handler(response, httptest.NewRequest(http.MethodPost, "/api/test", strings.NewReader(body)))
+		if response.Code != http.StatusOK {
+			t.Fatalf("status = %d: %s", response.Code, response.Body.String())
+		}
+		if cookies := response.Result().Cookies(); len(cookies) != 0 {
+			t.Fatalf("a caller with no session got %d cookies", len(cookies))
+		}
 	}
 }

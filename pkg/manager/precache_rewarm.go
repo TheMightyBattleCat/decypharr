@@ -142,7 +142,7 @@ func (p *Precache) burstEpisode(ctx context.Context, ref walkIdentity, next arr.
 // uses). ok=false when it is not a decypharr symlink or not usenet-backed
 // (overlay/repair is usenet-only).
 func (p *Precache) episodeEntry(next arr.NextEpisodeInfo) (*storage.Entry, string, bool) {
-	target := readSymlinkTarget(next.Path)
+	target, _ := readSymlinkTarget(next.Path)
 	if target == "" {
 		p.logger.Debug().Str("file", next.Path).Msg("next-episode precache: next episode is not a local symlink")
 		return nil, "", false

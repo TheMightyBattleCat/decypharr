@@ -233,3 +233,20 @@ func TestNotePlaybackWaitThreshold(t *testing.T) {
 		t.Error("a reader's own stall paused its own burst")
 	}
 }
+
+// A file played from the buffer in front of the reader (the DFS mount's
+// cache) gets only touches, never a wait. It still counts as being played,
+// so its read-ahead keeps going while another file stalls.
+func TestFetchRangeTouchedByCachedPlaybackDoesNotYield(t *testing.T) {
+	burst, played, board := yieldTestReaders(t, time.Minute)
+	now := time.Now()
+	board.note(played, now)
+	burst.NotePlaybackTouch(now)
+
+	if took, err := fetchRangeTook(t, context.Background(), burst, 2*time.Second); err != nil || took > 200*time.Millisecond {
+		t.Fatalf("FetchRange on a file played from the mount cache took %v (err %v), want no pause", took, err)
+	}
+	if board.stalledOther(played, now) {
+		t.Error("a touch marked a stall")
+	}
+}

@@ -18,8 +18,8 @@ func newTestArrLibraryMap(t *testing.T) *arrLibraryMap {
 
 func TestArrLibraryMap_NilSafe(t *testing.T) {
 	var a *arrLibraryMap
-	a.record("entry", "file.mkv", "/some/path")
-	a.removeEntry("entry")
+	a.record(arrLibraryMapEntry{EntryName: "entry", FileName: "file.mkv"}, "/some/path")
+	a.removeEntry("entry", "h", nil)
 	if _, ok := a.lookup("/some/path"); ok {
 		t.Error("lookup on nil map should never find anything")
 	}
@@ -33,7 +33,7 @@ func TestArrLibraryMap_RecordLookupRemove(t *testing.T) {
 
 	symlinkPath := "/downloads/nzb/Some.Release.Name/Some.Release.Name.mkv"
 	mountPath := "/mnt/rclone/__all__/Some.Release.Name/Some.Release.Name.mkv"
-	a.record("Some.Release.Name", "Some.Release.Name.mkv", symlinkPath, mountPath)
+	a.record(arrLibraryMapEntry{EntryName: "Some.Release.Name", FileName: "Some.Release.Name.mkv", InfoHash: "some-hash"}, symlinkPath, mountPath)
 
 	for _, p := range []string{symlinkPath, mountPath} {
 		e, ok := a.lookup(p)
@@ -50,7 +50,7 @@ func TestArrLibraryMap_RecordLookupRemove(t *testing.T) {
 		t.Errorf("lookupBasename = %+v, want a single match", matches)
 	}
 
-	a.removeEntry("Some.Release.Name")
+	a.removeEntry("Some.Release.Name", "some-hash", nil)
 	if _, ok := a.lookup(symlinkPath); ok {
 		t.Error("mapping should be gone after removeEntry")
 	}
@@ -67,7 +67,7 @@ func TestArrLibraryMap_SurvivesRestart(t *testing.T) {
 
 	first := &arrLibraryMap{path: path, byPath: make(map[string]arrLibraryMapEntry), logger: zerolog.Nop()}
 	symlinkPath := "/downloads/nzb/Inheritors.S02E07.iTALiAN.1080p.WEB.H264-CHEOPE/Inheritors.S02E07.iTALiAN.1080p.WEB.H264-CHEOPE.mkv"
-	first.record("Inheritors.S02E07.iTALiAN.1080p.WEB.H264-CHEOPE", "Inheritors.S02E07.iTALiAN.1080p.WEB.H264-CHEOPE.mkv", symlinkPath)
+	first.record(arrLibraryMapEntry{EntryName: "Inheritors.S02E07.iTALiAN.1080p.WEB.H264-CHEOPE", FileName: "Inheritors.S02E07.iTALiAN.1080p.WEB.H264-CHEOPE.mkv"}, symlinkPath)
 
 	restarted := &arrLibraryMap{path: path, byPath: make(map[string]arrLibraryMapEntry), logger: zerolog.Nop()}
 	restarted.load()

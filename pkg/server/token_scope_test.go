@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"html/template"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -188,5 +190,36 @@ func TestTokenOnlyCannotChangeLoginOrConfig(t *testing.T) {
 	cookie = signIn(t, router) // rotating the token ends every session
 	if rec := callWithSession(router, cookie, http.MethodPost, "/api/update-auth", `{"username":"","password":""}`); rec.Code != http.StatusOK || config.Get().UseAuth {
 		t.Fatalf("session POST /api/update-auth: %d, use_auth %v", rec.Code, config.Get().UseAuth)
+	}
+}
+
+// Refreshing the API token works with a login set up, and answers 409 and
+// saves nothing with the login turned off.
+func TestRefreshTokenWithNoLogin(t *testing.T) {
+	router, cookie, _ := tokenScopeServer(t)
+	rec := callWithSession(router, cookie, http.MethodPost, "/api/refresh-token", "")
+	if rec.Code != http.StatusOK || config.Get().GetAuth().APIToken == "tok" {
+		t.Fatalf("with a login: %d %s", rec.Code, rec.Body.String())
+	}
+
+	if _, err := config.Update(func(c *config.Config) error {
+		c.UseAuth = false
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := config.Get()
+	authBefore, err := os.ReadFile(before.AuthFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec = callWithSession(router, cookie, http.MethodPost, "/api/refresh-token", "")
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "No login is set up") {
+		t.Fatalf("with no login: %d %s, want 409", rec.Code, strings.TrimSpace(rec.Body.String()))
+	}
+	authAfter, err := os.ReadFile(before.AuthFile())
+	if err != nil || !bytes.Equal(authBefore, authAfter) {
+		t.Fatalf("auth.json changed (err %v)", err)
 	}
 }

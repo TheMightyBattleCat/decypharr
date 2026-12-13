@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/logger"
 	"github.com/sirrobot01/decypharr/internal/utils"
 )
 
@@ -137,7 +139,41 @@ func ParseFuseConfig() *FuseConfig {
 	// retry settings
 	fuseConfig.Retries = mainCfg.Retries
 
+	fuseConfig.clampCacheDiskSize(logger.New("dfs"))
+
 	return fuseConfig
+}
+
+// minCacheStreams is how many streams' read-ahead the disk cache must hold
+// at once. Under a budget smaller than the bytes in flight, eviction for one
+// read's download punches out another's before it is copied, and some reads
+// are never served until the read timeout.
+const minCacheStreams = 4
+
+// clampCacheDiskSize raises a set disk budget to minCacheStreams times one
+// stream's read-ahead plus a chunk, with one warning. 0 (no limit) is kept.
+func (c *FuseConfig) clampCacheDiskSize(log zerolog.Logger) {
+	if c.CacheDiskSize <= 0 {
+		return
+	}
+	// The same fallbacks NewDownloaders uses for unset sizes.
+	chunk := c.ChunkSize
+	if chunk <= 0 {
+		chunk = 4 * 1024 * 1024
+	}
+	readAhead := c.ReadAheadSize
+	if readAhead <= 0 {
+		readAhead = chunk * 4
+	}
+	floor := minCacheStreams * (readAhead + chunk)
+	if c.CacheDiskSize >= floor {
+		return
+	}
+	log.Warn().
+		Int64("disk_cache_size", c.CacheDiskSize).
+		Int64("minimum", floor).
+		Msgf("DFS disk_cache_size %d bytes is below the minimum of %d bytes (%d streams of read-ahead plus a chunk); using the minimum", c.CacheDiskSize, floor, minCacheStreams)
+	c.CacheDiskSize = floor
 }
 
 // parseUmask parses umask strings like "0022"

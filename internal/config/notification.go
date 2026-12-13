@@ -1,6 +1,10 @@
 package config
 
-import "slices"
+import (
+	"slices"
+
+	json "github.com/bytedance/sonic"
+)
 
 // NotificationEvent defines the type of notification event
 type NotificationEvent string
@@ -40,6 +44,32 @@ const (
 	EventLinksDropped       NotificationEvent = "links_dropped"
 )
 
+// NotificationEventInfo describes one event for the settings page.
+type NotificationEventInfo struct {
+	Event NotificationEvent `json:"event"`
+	Label string            `json:"label"`
+	Group string            `json:"group"`
+}
+
+// NotificationEventList is every event that is sent, in page order; the
+// settings page draws one checkbox from each. A new event constant belongs
+// here. EventRepairPending is left out: nothing sends it.
+var NotificationEventList = []NotificationEventInfo{
+	{EventDownloadComplete, "Download Complete", "Downloads"},
+	{EventDownloadFailed, "Download Failed", "Downloads"},
+	{EventRepairComplete, "Repair Complete", "Repair sweep"},
+	{EventRepairFailed, "Repair Failed", "Repair sweep"},
+	{EventRepairCancelled, "Repair Cancelled", "Repair sweep"},
+	{EventPar2RepairComplete, "PAR2 Repair Complete", "PAR2 and overlay"},
+	{EventPar2RepairFailed, "PAR2 Repair Failed", "PAR2 and overlay"},
+	{EventOverlayFileFailed, "File Needs Re-grab", "PAR2 and overlay"},
+	{EventPrecacheReady, "Next Episode Pre-cached", "Pre-cache"},
+	{EventBackupFailed, "Backup Failed", "Backups and links"},
+	{EventBackupStale, "Backup Stale", "Backups and links"},
+	{EventBackupLinksMissing, "Library Links Missing", "Backups and links"},
+	{EventLinksDropped, "Link Count Dropped", "Backups and links"},
+}
+
 // Notifications holds all notification configuration
 type Notifications struct {
 	// Enabled controls whether notifications are globally enabled
@@ -54,6 +84,25 @@ type Notifications struct {
 	// Events is a list of enabled notification events
 	// If empty, all events are enabled
 	Events []NotificationEvent `json:"events,omitempty"`
+}
+
+func (n Notifications) hasURL() bool {
+	return n.WebhookURL != "" || n.CallbackURL != ""
+}
+
+// MarshalJSON writes "enabled": false when a URL is set, as a missing key
+// there loads as enabled. With no URL, false is left out, so a URL added to
+// the file by hand later still turns notifications on.
+func (n Notifications) MarshalJSON() ([]byte, error) {
+	type plain Notifications
+	out := struct {
+		Enabled *bool `json:"enabled,omitempty"`
+		plain
+	}{plain: plain(n)}
+	if n.Enabled || n.hasURL() {
+		out.Enabled = &n.Enabled
+	}
+	return json.Marshal(out)
 }
 
 // IsEventEnabled checks if a specific event is enabled for notifications

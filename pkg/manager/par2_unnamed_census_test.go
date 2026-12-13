@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 
@@ -157,8 +158,8 @@ func (c *countingPar2Fetch) fetch(_ context.Context, id string) ([]byte, error) 
 }
 
 // A pass on an obfuscated posting fetches the index file and then volumes
-// smallest first, only as many as the damage needs (plus fetchMoreVolumes'
-// one slack volume) - never the largest volumes.
+// smallest first, only as many as the damage needs - no spare volume while
+// none came back gone, and never the largest volumes.
 func TestUnnamedPostingFetchesOnlyTheVolumesNeeded(t *testing.T) {
 	const mib = 1 << 20
 	files := []storage.Par2FileRef{
@@ -180,10 +181,10 @@ func TestUnnamedPostingFetchesOnlyTheVolumesNeeded(t *testing.T) {
 		needed uint32
 		want   []string
 	}{
-		// v10 holds 1 slice: it covers the need, v20 is the slack volume.
-		{1, []string{"idx.par2", "v10.par2", "v20.par2"}},
-		// v10+v20 hold 3: they cover 2, v40 is the slack volume.
-		{2, []string{"idx.par2", "v10.par2", "v20.par2", "v40.par2"}},
+		// v10 holds 1 slice: it covers the need alone.
+		{1, []string{"idx.par2", "v10.par2"}},
+		// v10+v20 hold 3: they cover 2.
+		{2, []string{"idx.par2", "v10.par2", "v20.par2"}},
 	}
 	for _, tc := range cases {
 		f.calls = map[string]int{"idx.par2": 1}
@@ -199,8 +200,10 @@ func TestUnnamedPostingFetchesOnlyTheVolumesNeeded(t *testing.T) {
 				t.Errorf("needed %d: %s fetched %d times, want once", tc.needed, name, f.calls[name])
 			}
 		}
-		if f.calls["v80.par2"] != 0 {
-			t.Errorf("needed %d: the largest volume was fetched", tc.needed)
+		for _, file := range files {
+			if !slices.Contains(tc.want, file.Name) && f.calls[file.Name] != 0 {
+				t.Errorf("needed %d: %s fetched %d times, want none (not needed)", tc.needed, file.Name, f.calls[file.Name])
+			}
 		}
 	}
 }

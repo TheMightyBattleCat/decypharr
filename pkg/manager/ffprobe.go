@@ -13,6 +13,9 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	json "github.com/bytedance/sonic"
@@ -226,6 +229,119 @@ type ffprobeChecker struct {
 	// to corroborate a too-short verdict without shelling out to a real
 	// ffprobe process.
 	tailIntactFn func(ctx context.Context, infoHash, fileName string, probed time.Duration) bool
+
+	// cannotRun is set when a probe died before it reached the file (see
+	// ffprobeCannotRun): every later check skips ffprobe and is
+	// inconclusive, as with no binary at all. The zero value is usable.
+	// The import gate's checker lives for the whole process, so the flag
+	// is not final: recheckMu guards lastRecheck, and at most once per
+	// ffprobeRecheckInterval a check runs "-version" again and clears the
+	// flag when the binary works.
+	cannotRun   atomic.Bool
+	recheckMu   sync.Mutex
+	lastRecheck time.Time
+
+	// webdavRefusalWarned keeps noteWebDAVRefusal's WARN to one per checker.
+	// The import gate's checker lives for the whole process.
+	webdavRefusalWarned atomic.Bool
+}
+
+// ffprobeVersionTimeout bounds the "-version" run that tells whether the
+// binary can start at all; ffprobeRecheckInterval is how often a checker
+// that found the binary unable to run tries it again.
+const (
+	ffprobeVersionTimeout  = 10 * time.Second
+	ffprobeRecheckInterval = time.Minute
+)
+
+// ffprobeVersionErr runs "<bin> -version" and returns why it failed, or nil.
+// A binary whose shared libraries are gone is on PATH but dies here, before
+// it could read any file.
+func ffprobeVersionErr(ctx context.Context, bin string) error {
+	cctx, cancel := context.WithTimeout(ctx, ffprobeVersionTimeout)
+	defer cancel()
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(cctx, bin, "-version")
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if line := firstLine(stderr.String()); line != "" {
+			return fmt.Errorf("%w: %s", err, line)
+		}
+		return err
+	}
+	return nil
+}
+
+// ffprobeCannotRun reports a probe that ended before ffprobe reached the
+// file, which says nothing about the file: the binary could not be started,
+// it was killed by a signal (macOS dyld aborts on a missing library), it
+// exited 127 (the shell's and glibc's "cannot run"), or the loader said a
+// shared library is missing. A container ffprobe could not parse exits 1
+// with its own message and is not one of these.
+func ffprobeCannotRun(runErr error, stderr string) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(runErr, &exitErr) {
+		return true
+	}
+	if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return true
+	}
+	if exitErr.ExitCode() == 127 {
+		return true
+	}
+	return strings.Contains(stderr, "error while loading shared libraries") ||
+		strings.Contains(stderr, "Library not loaded")
+}
+
+// runnable reports whether this checker may run ffprobe. Once a probe found
+// the binary unable to run, the answer is false until a "-version" run,
+// tried at most once per ffprobeRecheckInterval, succeeds again.
+func (f *ffprobeChecker) runnable(ctx context.Context) bool {
+	if !f.cannotRun.Load() {
+		return true
+	}
+	f.recheckMu.Lock()
+	defer f.recheckMu.Unlock()
+	if !f.cannotRun.Load() {
+		return true
+	}
+	if time.Since(f.lastRecheck) < ffprobeRecheckInterval {
+		return false
+	}
+	f.lastRecheck = time.Now()
+	if err := ffprobeVersionErr(ctx, f.binPath); err != nil {
+		f.logger.Debug().Err(err).Str("path", f.binPath).Msg("Repair: ffprobe still cannot run; files stay unverified")
+		return false
+	}
+	f.cannotRun.Store(false)
+	f.logger.Info().Str("path", f.binPath).Msg("Repair: ffprobe runs again; validation resumed")
+	return true
+}
+
+// markCannotRun records a probe that never reached the file, with one WARN
+// for the change, and starts the recheck interval.
+func (f *ffprobeChecker) markCannotRun(fileName, stderr string, runErr error) {
+	f.recheckMu.Lock()
+	f.lastRecheck = time.Now()
+	f.recheckMu.Unlock()
+	if f.cannotRun.CompareAndSwap(false, true) {
+		f.logger.Warn().Err(runErr).Str("path", f.binPath).Str("file", fileName).Str("stderr", firstLine(stderr)).
+			Msg("Repair: the ffprobe binary cannot run; files are left unverified, not broken, until it runs again")
+	}
+}
+
+// noteWebDAVRefusal records a metadata probe our own WebDAV answered with a
+// 4xx (a wrong port or url_base, a refused token, a file it does not find).
+// Nothing was read, so the file is left unverified, and a retry would get the
+// same answer.
+func (f *ffprobeChecker) noteWebDAVRefusal(ctx context.Context, infoHash, fileName, status string) {
+	noteUnverified(ctx, unverifiedInconclusive)
+	noteRefused(ctx)
+	if f.webdavRefusalWarned.CompareAndSwap(false, true) {
+		// The URL carries no token: that travels in the -headers argument.
+		f.logger.Warn().Str("url", f.probeTarget(infoHash, fileName)).Str("status", status).
+			Msg("Repair: the ffprobe check cannot reach decypharr's own WebDAV: check url_base and the port")
+	}
 }
 
 // newFFProbeChecker builds a checker for one repair sweep run, or returns nil (with
@@ -257,8 +373,9 @@ func newImportFFProbeChecker(cfg *config.Config, m *Manager, log zerolog.Logger)
 // buildFFProbeChecker does the binary/WebDAV/auth/timeout resolution shared
 // by both newFFProbeChecker and newImportFFProbeChecker. Returns nil (with
 // exactly one WARN) when ffprobe can't actually be used: binary missing, or
-// WebDAV disabled. Callers must treat nil as "proceed without validation"
-// rather than failing whatever they're doing.
+// WebDAV disabled, or a binary that fails "ffprobe -version" (a shared
+// library gone after an upgrade). Callers must treat nil as "proceed without
+// validation" rather than failing whatever they're doing.
 //
 // defaultTimeout is the per-probe floor used when repair.ffprobe_timeout
 // isn't set. Both callers currently pass ffprobeVerifyBaseTimeout (the sweep
@@ -274,6 +391,10 @@ func buildFFProbeChecker(cfg *config.Config, m *Manager, log zerolog.Logger, def
 	resolved, err := exec.LookPath(binPath)
 	if err != nil {
 		log.Warn().Err(err).Str("path", binPath).Msg("Repair: ffprobe validation is enabled but the ffprobe binary was not found on PATH; proceeding without it")
+		return nil
+	}
+	if err := ffprobeVersionErr(context.Background(), resolved); err != nil {
+		log.Warn().Err(err).Str("path", resolved).Msg("Repair: ffprobe validation is enabled but the ffprobe binary cannot run; proceeding without it")
 		return nil
 	}
 	if cfg.DisableWebDav {
@@ -377,9 +498,15 @@ type ffprobeStream struct {
 	CodecName    string `json:"codec_name"`
 	AvgFrameRate string `json:"avg_frame_rate"`
 	RFrameRate   string `json:"r_frame_rate"`
-	Disposition  struct {
+	// Duration is the stream's own length in seconds, which MP4 carries.
+	// Matroska carries it as the DURATION tag ("HH:MM:SS.nnnnnnnnn") instead.
+	Duration    string `json:"duration"`
+	Disposition struct {
 		AttachedPic int `json:"attached_pic"`
 	} `json:"disposition"`
+	Tags struct {
+		Duration string `json:"DURATION"`
+	} `json:"tags"`
 }
 
 // budgetStats annotates a verdict log event with the verification read's
@@ -434,6 +561,12 @@ func budgetStats(ev *zerolog.Event, b *VerifyBudget) *zerolog.Event {
 // file with no usable container index (see decodeWindows). Empty whenever the
 // result did not come from a decode pass.
 func (f *ffprobeChecker) check(ctx context.Context, infoHash, fileName string, expected expectedRuntime, skipDecode bool, budget *VerifyBudget) (ok bool, reason string, conclusive bool, coverage string) {
+	// A binary that cannot run proves nothing about any file: skip it, as
+	// with no binary. No cause is noted, so the sweep brake does not read
+	// every later file as a failed read.
+	if !f.runnable(ctx) {
+		return true, "", false, ""
+	}
 	scope := decodeScopeFromContext(ctx)
 	if scope == nil {
 		scope = &decodeScope{}
@@ -483,6 +616,15 @@ func (f *ffprobeChecker) check(ctx context.Context, infoHash, fileName string, e
 	}
 
 	if runErr != nil {
+		if ffprobeCannotRun(runErr, stderr.String()) {
+			f.markCannotRun(fileName, stderr.String(), runErr)
+			noteUnverified(ctx, unverifiedInconclusive)
+			return true, "", false, ""
+		}
+		if status, refused := webdavRefusal(stderr.String()); refused {
+			f.noteWebDAVRefusal(ctx, infoHash, fileName, status)
+			return true, "", false, ""
+		}
 		if ffprobeReadFailed(stderr.String()) {
 			// The body stopped short (a transport error behind a response
 			// whose headers were already sent), not a container that
@@ -521,6 +663,7 @@ func (f *ffprobeChecker) check(ctx context.Context, infoHash, fileName string, e
 		return false, ffprobeReasonNoDuration, true, ""
 	}
 	duration := time.Duration(durationSec * float64(time.Second))
+	decodeDur := decodeDuration(duration, videoStreamDuration(probe.Streams))
 
 	if expected.Seconds <= 0 {
 		ceiling := ffprobeCeilingOther
@@ -531,7 +674,7 @@ func (f *ffprobeChecker) check(ctx context.Context, infoHash, fileName string, e
 			return false, ffprobeReasonAbsurdDuration, true, ""
 		}
 		if !skipDecode {
-			return f.decodeWindows(ctx, infoHash, fileName, duration, expected.Bytes, budget)
+			return f.decodeWindows(ctx, infoHash, fileName, decodeDur, expected.Bytes, budget)
 		}
 		// Decode verification was skipped for this call, so nothing was
 		// deep-verified - not conclusive.
@@ -561,7 +704,7 @@ func (f *ffprobeChecker) check(ctx context.Context, infoHash, fileName string, e
 				Int("expected_minutes", int(expectedDur.Minutes())).
 				Msg("Repair: runtime shorter than Arr metadata but stream is complete to its own header duration; treating as metadata mismatch (split release or as-aired special), not marking broken")
 			if !skipDecode {
-				return f.decodeWindows(ctx, infoHash, fileName, duration, expected.Bytes, budget)
+				return f.decodeWindows(ctx, infoHash, fileName, decodeDur, expected.Bytes, budget)
 			}
 			return true, "", false, ""
 		}
@@ -575,7 +718,7 @@ func (f *ffprobeChecker) check(ctx context.Context, infoHash, fileName string, e
 		f.logger.Debug().Str("infohash", infoHash).Str("file", fileName).Float64("ratio", ratio).Msg("Repair: ffprobe duration differs from expected but within tolerance; not marking broken")
 	}
 	if !skipDecode {
-		return f.decodeWindows(ctx, infoHash, fileName, duration, expected.Bytes, budget)
+		return f.decodeWindows(ctx, infoHash, fileName, decodeDur, expected.Bytes, budget)
 	}
 	return true, "", false, ""
 }
@@ -743,6 +886,56 @@ func videoFrameRate(streams []ffprobeStream) float64 {
 		return 0
 	}
 	return 0
+}
+
+// videoStreamDuration is the length of the video stream the decode probes
+// select (the first that is not cover art, as videoFrameRate), 0 when the
+// probe gave none.
+func videoStreamDuration(streams []ffprobeStream) time.Duration {
+	for _, s := range streams {
+		if s.CodecType != "video" || s.Disposition.AttachedPic != 0 {
+			continue
+		}
+		if sec, err := strconv.ParseFloat(strings.TrimSpace(s.Duration), 64); err == nil && sec > 0 {
+			return time.Duration(sec * float64(time.Second))
+		}
+		return parseTagDuration(s.Tags.Duration)
+	}
+	return 0
+}
+
+// parseTagDuration reads a Matroska DURATION tag ("00:43:55.680000000"), 0
+// when it is not one.
+func parseTagDuration(v string) time.Duration {
+	parts := strings.Split(strings.TrimSpace(v), ":")
+	if len(parts) != 3 {
+		return 0
+	}
+	h, err1 := strconv.Atoi(parts[0])
+	m, err2 := strconv.Atoi(parts[1])
+	sec, err3 := strconv.ParseFloat(parts[2], 64)
+	if err1 != nil || err2 != nil || err3 != nil || h < 0 || m < 0 || sec < 0 {
+		return 0
+	}
+	return time.Duration(h)*time.Hour + time.Duration(m)*time.Minute + time.Duration(sec*float64(time.Second))
+}
+
+// decodeDuration is the length the decode windows are spread over: the video
+// stream's own length when it is the shorter. The container's duration is
+// its longest stream's, and an audio or subtitle track can run minutes past
+// the video (an x265 BluRay season whose audio ran 5 minutes past every
+// episode's video, a web episode whose subtitles ran 2 minutes past it). A
+// window placed after the video ends seeks to the last keyframe and decodes
+// the final frames, which the spread's position check then reads as data
+// stored in the wrong place: all seven "assembled out of order" verdicts of
+// the first sweep after that check shipped were this. A video length under
+// half the container's is not trusted (a tag the muxer never updated), and
+// the container's duration is kept.
+func decodeDuration(container, video time.Duration) time.Duration {
+	if video <= 0 || video >= container || video < container/2 {
+		return container
+	}
+	return video
 }
 
 // parseFrameRate reads ffprobe's "num/den" rational, 0 when it is not one.

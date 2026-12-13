@@ -212,7 +212,7 @@ func TestHandleArrWebhookCleanup_LibraryMatchTiers(t *testing.T) {
 			name: "movie: reported path exact-matches the recorded symlink path",
 			setup: func(t *testing.T, m *Manager) {
 				addTestEntry(t, m, twoFileEntry("wintercats-hash", wintercatsEntry, wintercatsFile, old, false, config.ProtocolNZB))
-				m.arrLibraryMap.record(wintercatsEntry, wintercatsFile,
+				m.arrLibraryMap.record(arrLibraryMapEntry{EntryName: wintercatsEntry, FileName: wintercatsFile},
 					"/downloads/nzb/"+wintercatsEntry+"/"+wintercatsFile,
 					"/mnt/rclone/__all__/"+wintercatsEntry+"/"+wintercatsFile,
 				)
@@ -230,7 +230,7 @@ func TestHandleArrWebhookCleanup_LibraryMatchTiers(t *testing.T) {
 			name: "movie: renamed reported path falls back to a recorded basename match",
 			setup: func(t *testing.T, m *Manager) {
 				addTestEntry(t, m, twoFileEntry("wintercats-hash-2", wintercatsEntry, wintercatsFile, old, false, config.ProtocolNZB))
-				m.arrLibraryMap.record(wintercatsEntry, wintercatsFile,
+				m.arrLibraryMap.record(arrLibraryMapEntry{EntryName: wintercatsEntry, FileName: wintercatsFile},
 					"/downloads/nzb/"+wintercatsEntry+"/"+wintercatsFile,
 				)
 			},
@@ -357,5 +357,28 @@ func TestHandleArrWebhookCleanup_MissingEntry_NoMatch(t *testing.T) {
 	}
 	if matchedBy != "" {
 		t.Errorf("matchedBy = %q, want empty", matchedBy)
+	}
+}
+
+// After a webhook removal, a store that cannot answer (closed for a restart
+// or a database swap) is not "gone": the stored NZB, health record and cache
+// dir are left alone. A store that answers a plain no still tears down.
+func TestWebhookTeardownAfterRemoval_ClosedStoreTearsNothingDown(t *testing.T) {
+	m := newTestManager(t)
+	if got := m.webhookTeardownAfterRemoval("gone-hash", "Gone.Release"); got == "store-unavailable" || got == "file-removed" {
+		t.Fatalf("open store, entry gone: action = %q, want the teardown to run", got)
+	}
+
+	addTestEntry(t, m, &storage.Entry{
+		InfoHash: "live-hash",
+		Name:     "Live.Release",
+		Protocol: config.ProtocolNZB,
+		Files:    map[string]*storage.File{"a.mkv": {Name: "a.mkv", Size: 1}},
+	})
+	if err := m.storage.Close(); err != nil {
+		t.Fatalf("closing storage: %v", err)
+	}
+	if got := m.webhookTeardownAfterRemoval("live-hash", "Live.Release"); got != "store-unavailable" {
+		t.Fatalf("closed store: action = %q, want %q (no teardown)", got, "store-unavailable")
 	}
 }

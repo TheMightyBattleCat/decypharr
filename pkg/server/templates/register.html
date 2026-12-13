@@ -24,7 +24,6 @@
                 </div>
                 <div class="mt-6 space-y-2">
                     <button type="submit" class="btn btn-primary w-full">Save</button>
-                    <button type="button" id="skipAuthBtn" class="btn btn-secondary w-full">Skip</button>
                 </div>
             </form>
         </div>
@@ -34,7 +33,6 @@
 <script>
     document.addEventListener('DOMContentLoaded', function () {
         const authForm = document.getElementById('authForm');
-        const skipAuthBtn = document.getElementById('skipAuthBtn');
 
         authForm.addEventListener('submit', async function (e) {
             e.preventDefault();
@@ -70,21 +68,6 @@
                 })
                 .catch(error => {
                     alert('Registration failed: ' + error.message);
-                });
-        });
-
-        // Handle skip auth button
-        skipAuthBtn.addEventListener('click', function () {
-            window.decypharrUtils.fetcher('/skip-auth', {method: 'POST'})
-                .then(response => {
-                    if (response.ok) {
-                        window.location.href = window.decypharrUtils.joinURL(window.urlBase, '/');
-                    } else {
-                        throw new Error('Failed to skip authentication');
-                    }
-                })
-                .catch(error => {
-                    alert('Error: ' + error.message);
                 });
         });
     });

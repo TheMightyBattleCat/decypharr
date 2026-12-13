@@ -4,9 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
 	"time"
 
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/utils"
@@ -25,7 +30,13 @@ func (m *Manager) AddNewTorrent(ctx context.Context, importReq *ImportRequest) e
 		return fmt.Errorf("arr is required")
 	}
 
-	return m.torrentSubmissions.Do(ctx, torrentSubmissionKey(importReq), func() error {
+	// Only a missing row counts as gone: a store that cannot be read must not
+	// turn repeated adds into repeated provider submissions.
+	held := func() bool {
+		_, err := m.queue.GetTorrent(importReq.Magnet.InfoHash)
+		return !errors.Is(err, appendstore.ErrKeyNotFound)
+	}
+	return m.torrentSubmissions.Do(ctx, torrentSubmissionKey(importReq), held, func() error {
 		// qBittorrent treats adding an existing hash as an idempotent success.
 		// Check again inside the singleflight call so concurrent requests cannot
 		// both pass the lookup and submit the same hash to a provider.
@@ -37,16 +48,20 @@ func (m *Manager) AddNewTorrent(ctx context.Context, importReq *ImportRequest) e
 }
 
 func (m *Manager) addNewTorrent(ctx context.Context, importReq *ImportRequest) error {
+	savePath, err := entrySavePath(importReq.DownloadFolder, importReq.Arr.Name)
+	if err != nil {
+		return err
+	}
 	debridTorrent, err := m.SendToDebrid(ctx, importReq)
 	if err != nil {
 		if isTooManyActiveDownloads(err) {
 			m.logger.Warn().Msgf("Too many active downloads, marking as queued: %s", importReq.Magnet.Name)
-			return m.queueTorrentRetry(importReq)
+			return m.queueTorrentRetry(importReq, savePath)
 		}
 		return fmt.Errorf("failed to submit torrent to debrid: %w", err)
 	}
 
-	torrent := newTorrentQueueEntry(importReq, debridTypes.TorrentStatusQueued)
+	torrent := newTorrentQueueEntry(importReq, savePath, debridTypes.TorrentStatusQueued)
 	torrent.DownloadUncached = debridTorrent.DownloadUncached
 	applyDebridTorrentToEntry(torrent, debridTorrent)
 
@@ -59,8 +74,7 @@ func (m *Manager) addNewTorrent(ctx context.Context, importReq *ImportRequest) e
 	job.Entry = torrent
 	job.DebridTorrent = debridTorrent
 	if err := m.SubmitJob(job); err != nil {
-		torrent.MarkAsError(err)
-		_ = m.queue.Update(torrent)
+		_ = m.failEntry(torrent, err)
 		return fmt.Errorf("failed to queue torrent: %w", err)
 	}
 	return nil
@@ -101,8 +115,8 @@ func (m *Manager) processTorrentJob(ctx context.Context, job *Job) error {
 	return nil
 }
 
-func (m *Manager) queueTorrentRetry(importReq *ImportRequest) error {
-	torrent := newTorrentQueueEntry(importReq, debridTypes.TorrentStatusQueued)
+func (m *Manager) queueTorrentRetry(importReq *ImportRequest, savePath string) error {
+	torrent := newTorrentQueueEntry(importReq, savePath, debridTypes.TorrentStatusQueued)
 	if err := m.queue.Add(torrent); err != nil {
 		return fmt.Errorf("failed to add torrent to queue: %w", err)
 	}
@@ -114,25 +128,36 @@ func (m *Manager) queueTorrentRetry(importReq *ImportRequest) error {
 	job.ID = torrent.InfoHash
 	job.Entry = torrent
 	if err := m.SubmitJob(job); err != nil {
-		torrent.MarkAsError(err)
-		_ = m.queue.Update(torrent)
+		_ = m.failEntry(torrent, err)
 		return fmt.Errorf("failed to queue torrent: %w", err)
 	}
 	return nil
 }
 
-func newTorrentQueueEntry(importReq *ImportRequest, status debridTypes.TorrentStatus) *storage.Entry {
+// entrySavePath is the folder a new entry is saved under: root joined with
+// its category. The category must be empty (root itself) or one plain folder
+// name, so it can never lead outside root.
+func entrySavePath(root, category string) (string, error) {
+	if category != "" && !utils.IsPathElement(category) {
+		return "", fmt.Errorf("invalid category %q: it must be one folder name", category)
+	}
+	return filepath.Join(root, category), nil
+}
+
+// newTorrentQueueEntry builds the queue row for importReq; savePath comes
+// from entrySavePath.
+func newTorrentQueueEntry(importReq *ImportRequest, savePath string, status debridTypes.TorrentStatus) *storage.Entry {
 	now := time.Now()
 	torrent := &storage.Entry{
 		InfoHash:         importReq.Magnet.InfoHash,
-		Name:             importReq.Magnet.Name,
+		Name:             torrentEntryName(importReq.Magnet.Name, importReq.Magnet.InfoHash),
 		OriginalFilename: importReq.Magnet.Name,
 		Protocol:         config.ProtocolTorrent,
 		Size:             importReq.Magnet.Size,
 		Bytes:            importReq.Magnet.Size,
 		Magnet:           importReq.Magnet.Link,
 		Category:         importReq.Arr.Name,
-		SavePath:         filepath.Join(importReq.DownloadFolder, importReq.Arr.Name),
+		SavePath:         savePath,
 		Status:           status,
 		State:            storage.EntryStateDownloading,
 		Progress:         0,
@@ -148,6 +173,19 @@ func newTorrentQueueEntry(importReq *ImportRequest, status debridTypes.TorrentSt
 	}
 	torrent.ContentPath = torrent.DownloadPath()
 	return torrent
+}
+
+// torrentEntryName is the name a torrent row is stored and foldered under:
+// the magnet's dn, then the provider's name. Either can be empty, "." or
+// ".." or hold a separator, and the name is joined onto the category folder
+// (and removed with it on a delete), so such a name is cleaned to one path
+// element, or replaced by the infohash when nothing is left. Other names are
+// kept exactly.
+func torrentEntryName(name, infoHash string) string {
+	if name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `/\`) {
+		return name
+	}
+	return utils.PathElementName(name, infoHash)
 }
 
 func isTooManyActiveDownloads(err error) bool {
@@ -170,6 +208,11 @@ func (m *Manager) processQueuedEntries() {
 		}
 		// Skip entries that are actively being downloading
 		if entry.IsDownloading {
+			continue
+		}
+		// A finished download whose entry save failed on the data disk
+		// waits out its back-off before the save is tried again.
+		if m.entrySave.waiting(entry.InfoHash, time.Now()) {
 			continue
 		}
 		// Skip if a previous tick's goroutine hasn't finished yet for this hash.
@@ -201,21 +244,18 @@ func (m *Manager) processQueuedNZB(entry *storage.Entry) {
 	metadata, err := m.usenet.GetNZBHeader(entry.InfoHash)
 	if err != nil {
 		m.logger.Error().Err(err).Str("name", entry.Name).Msg("Error getting NZB metadata")
-		entry.MarkAsError(err)
-		_ = m.queue.Update(entry)
+		_ = m.failEntry(entry, err)
 		return
 	}
 	if metadata == nil {
 		m.logger.Error().Str("name", entry.Name).Msg("NZB metadata not found")
-		entry.MarkAsError(fmt.Errorf("nzb metadata not found"))
-		_ = m.queue.Update(entry)
+		_ = m.failEntry(entry, fmt.Errorf("nzb metadata not found"))
 		return
 	}
 	switch metadata.Status {
 	case usenet.NZBStatusFailed:
 		m.logger.Error().Str("name", entry.Name).Msg("NZB processing failed")
-		entry.MarkAsError(fmt.Errorf("nzb processing failed"))
-		_ = m.queue.Update(entry)
+		_ = m.failEntry(entry, fmt.Errorf("nzb processing failed"))
 		return
 	case usenet.NZBStatusParsing, usenet.NZBStatusDownloading:
 		// Still processing, skip for now
@@ -223,14 +263,12 @@ func (m *Manager) processQueuedNZB(entry *storage.Entry) {
 	case usenet.NZBStatusCompleted:
 		if err := m.processNZB(m.ctx, entry, metadata); err != nil {
 			m.logger.Error().Err(err).Str("name", entry.Name).Msg("Error processing queued NZB")
-			entry.MarkAsError(err)
-			_ = m.queue.Update(entry)
+			_ = m.failEntry(entry, err)
 			return
 		}
 	default:
 		m.logger.Error().Str("name", entry.Name).Msgf("Unknown NZB status: %s", metadata.Status)
-		entry.MarkAsError(fmt.Errorf("unknown nzb status: %s", metadata.Status))
-		_ = m.queue.Update(entry)
+		_ = m.failEntry(entry, fmt.Errorf("unknown nzb status: %s", metadata.Status))
 		return
 	}
 }
@@ -240,16 +278,14 @@ func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
 	placement := entry.GetActiveProvider()
 	if placement == nil {
 		m.logger.Error().Str("name", entry.Name).Msg("No active placement found for queued entry")
-		entry.MarkAsError(fmt.Errorf("no active placement found"))
-		_ = m.queue.Update(entry)
+		_ = m.failEntry(entry, fmt.Errorf("no active placement found"))
 		return
 	}
 
 	client := m.ProviderClient(entry.ActiveProvider)
 	if client == nil {
 		m.logger.Error().Str("debrid", entry.ActiveProvider).Msg("Provider client not found")
-		entry.MarkAsError(fmt.Errorf("debrid client not found: %s", entry.ActiveProvider))
-		_ = m.queue.Update(entry)
+		_ = m.failEntry(entry, fmt.Errorf("debrid client not found: %s", entry.ActiveProvider))
 		return
 	}
 
@@ -266,20 +302,37 @@ func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
 		Size:             entry.Size,
 		Files:            make(map[string]debridTypes.File),
 		DownloadUncached: entry.DownloadUncached,
+		Debrid:           entry.ActiveProvider,
 	}
 
-	dbT, err := client.CheckStatus(debridTorrent)
+	ctx := m.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dbT, err := client.CheckStatus(ctx, debridTorrent)
 	if err != nil {
-		m.logger.Error().Err(err).Str("name", entry.Name).Msg("Error checking status")
-		entry.MarkAsError(err)
+		// Only a complete answer ends the download: the provider no
+		// longer has the torrent, or reports it failed. Anything else (an
+		// outage, an unreadable answer, a stuck file selection, shutdown)
+		// keeps the row downloading for the next pass. The provider's
+		// copy is never deleted here: a long uncached download would lose
+		// its progress.
+		dead := dbT != nil && dbT.Status == debridTypes.TorrentStatusError
+		if errors.Is(err, customerror.TorrentNotFoundError) || dead {
+			m.logger.Error().Err(err).Str("name", entry.Name).Msg("Error checking status")
+			_ = m.failEntry(entry, err)
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		entry.ErrorCount++
+		entry.LastError = err.Error()
+		now := time.Now()
+		entry.LastErrorTime = &now
+		m.logger.Warn().Err(err).Str("name", entry.Name).Int("failed_polls", entry.ErrorCount).
+			Msg("Status check failed; the download stays queued and is asked again")
 		_ = m.queue.Update(entry)
-
-		// Delete from debrid on error
-		go func() {
-			if dbT != nil && dbT.Id != "" {
-				_ = client.DeleteTorrent(dbT.Id)
-			}
-		}()
 		return
 	}
 
@@ -287,8 +340,7 @@ func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
 
 	if debridTorrent == nil {
 		m.logger.Error().Str("name", entry.Name).Msg("Provider entry not found")
-		entry.MarkAsError(fmt.Errorf("debrid entry not found"))
-		_ = m.queue.Update(entry)
+		_ = m.failEntry(entry, fmt.Errorf("debrid entry not found"))
 		return
 	}
 
@@ -298,26 +350,39 @@ func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
 			Str("name", debridTorrent.Name).
 			Str("status", string(debridTorrent.Status)).
 			Msg("Entry in error state")
-		entry.MarkAsError(fmt.Errorf("entry in error state on debrid: %s", debridTorrent.Debrid))
-		_ = m.queue.Update(entry)
+		_ = m.failEntry(entry, fmt.Errorf("entry in error state on debrid: %s", debridTorrent.Debrid))
 		return
 	}
 
-	// Update entry progress
-	entry.Progress = debridTorrent.Progress / 100.0
+	// Update entry progress. remove_stalled_after counts from the last
+	// change, so a slow download that still moves is never stalled.
+	now := time.Now()
+	progress := debridTorrent.Progress / 100.0
+	if progress != entry.Progress || entry.LastProgressAt.IsZero() {
+		entry.LastProgressAt = now
+	}
+	entry.Progress = progress
 	entry.Speed = debridTorrent.Speed
 	entry.Size = debridTorrent.GetSize()
 	entry.Seeders = debridTorrent.Seeders
-	entry.UpdatedAt = time.Now()
+	entry.UpdatedAt = now
 
 	// Update placement progress
 	if placement := entry.GetActiveProvider(); placement != nil {
 		placement.Progress = entry.Progress
 	}
 
+	// An uncached torrent was stored with the file list the provider gave
+	// at submission, without links. Store the finished torrent's files and
+	// links before the release is reported complete, so its first read
+	// does not ask the provider to unrestrict an empty link.
+	done := debridTorrent.Status == debridTypes.TorrentStatusDownloaded
+	if done && len(debridTorrent.GetFiles()) > 0 {
+		applyDebridTorrentToEntry(entry, debridTorrent)
+	}
+
 	_ = m.queue.Update(entry)
-	// Check if done or failed
-	if debridTorrent.Status == debridTypes.TorrentStatusDownloaded {
+	if done {
 		m.processAction(entry)
 	}
 }
@@ -339,17 +404,31 @@ func (m *Manager) processAction(entry *storage.Entry) {
 	}
 
 	// Now add entry to the main storage
-	if err := m.AddOrUpdate(entry, func(t *storage.Entry) {
+	if err := saveCompletedEntry(m, entry, func(t *storage.Entry) {
 		m.InvalidateEntryCache()
 		if err := m.RefreshMount(); err != nil {
 			m.logger.Error().Err(err).Msg("Mount refresh failed")
 		}
 	}); err != nil {
+		if isDataDiskWriteError(err) {
+			err = customerror.WithClass(err, customerror.ClassLocal)
+		}
+		if customerror.ClassOf(err) == customerror.ClassLocal {
+			// Our own state could not be written: the release is fine.
+			// The job stays queued (never Failed, which the Arr would
+			// blocklist) and the queue pass saves it again later.
+			retryIn := m.entrySave.failed(entry.InfoHash, err, time.Now())
+			m.logger.Error().Err(err).Str("name", entry.Name).Dur("retry_in", retryIn).
+				Msg("Data disk full or not writable: the completed download stays queued and is saved again later")
+			entry.IsDownloading = false
+			_ = m.queue.Update(entry)
+			return
+		}
 		m.logger.Error().Err(err).Str("name", entry.Name).Msg("Failed to persist completed download")
-		entry.MarkAsError(err)
-		_ = m.queue.Update(entry)
+		_ = m.failEntry(entry, err)
 		return
 	}
+	m.entrySave.saved(entry.InfoHash)
 	err := m.downloader.download(entry)
 	if err != nil {
 		if errors.Is(err, context.Canceled) && m.ctx.Err() != nil {
@@ -363,8 +442,7 @@ func (m *Manager) processAction(entry *storage.Entry) {
 			Err(err).
 			Str("name", entry.Name).
 			Msg("Error running post-download action")
-		entry.MarkAsError(err)
-		_ = m.queue.Update(entry)
+		_ = m.failEntry(entry, err)
 		return
 	}
 }
@@ -393,7 +471,7 @@ func applyDebridTorrentToEntry(torrent *storage.Entry, debridTorrent *debridType
 	torrent.ActiveProvider = debridTorrent.Debrid
 	torrent.Bytes = debridTorrent.GetSize()
 	torrent.Size = debridTorrent.GetSize()
-	torrent.Name = debridTorrent.Name
+	torrent.Name = torrentEntryName(debridTorrent.Name, torrent.InfoHash)
 	torrent.OriginalFilename = debridTorrent.OriginalFilename
 	torrent.UpdatedAt = time.Now()
 
@@ -412,6 +490,9 @@ func applyDebridTorrentToEntry(torrent *storage.Entry, debridTorrent *debridType
 	if debridTorrent.Status != debridTypes.TorrentStatusDownloaded {
 		return
 	}
+	// The entry too: a cached release goes from add to import without a
+	// status pass, and a row at 0% reads as a stalled download.
+	torrent.Progress = 1.0
 	if placement := torrent.GetActiveProvider(); placement != nil {
 		now := time.Now()
 		placement.DownloadedAt = &now
@@ -482,7 +563,7 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 		}
 		_logger.Info().Str("id", dbt.Id).Msgf("Entry: %s submitted to %s", dbt.Name, db.Config().Name)
 
-		torrent, err := db.CheckStatus(dbt)
+		torrent, err := db.CheckStatus(ctx, dbt)
 		reported := errors.Is(err, customerror.TorrentNotCachedError)
 		if reported {
 			m.hearsay.RecordAdd(decision, false)
@@ -513,4 +594,95 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 	}
 	joinedErrors := errors.Join(errs...)
 	return nil, fmt.Errorf("failed to process torrent: %w", joinedErrors)
+}
+
+// saveCompletedEntry writes a finished download's entry to the main
+// store. Tests replace it to make that one write fail.
+var saveCompletedEntry = func(m *Manager, entry *storage.Entry, callback func(t *storage.Entry)) error {
+	return m.AddOrUpdate(entry, callback)
+}
+
+// Back-off between tries to save a finished download's entry after the
+// data disk refused the write. Kept short: the queue pass (30 s by
+// default) sets the pace; this only stops a fast pass from hammering a
+// full disk.
+const (
+	entrySaveRetryFirst = 5 * time.Second
+	entrySaveRetryMax   = 20 * time.Second
+)
+
+// isDataDiskWriteError reports whether a store error is the disk refusing
+// a write (full, over quota, file too large, or another I/O error on a
+// store file), as opposed to an entry that cannot be encoded.
+func isDataDiskWriteError(err error) bool {
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EFBIG) || errors.Is(err, syscall.EDQUOT) {
+		return true
+	}
+	_, ok := errors.AsType[*fs.PathError](err)
+	return ok
+}
+
+type entrySaveRetry struct {
+	next  time.Time
+	delay time.Duration
+}
+
+// entrySaveState tracks finished downloads whose entry save failed on the
+// data disk. The zero value is ready to use.
+type entrySaveState struct {
+	mu      sync.Mutex
+	retry   map[string]entrySaveRetry
+	since   time.Time // first failed save since the last good one; zero when none
+	lastErr string
+}
+
+// failed records a failed save and returns the wait before the next try.
+func (s *entrySaveState) failed(infoHash string, err error, now time.Time) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.retry == nil {
+		s.retry = make(map[string]entrySaveRetry)
+	}
+	for h, r := range s.retry {
+		if now.Sub(r.next) > time.Hour { // the row went away meanwhile
+			delete(s.retry, h)
+		}
+	}
+	delay := entrySaveRetryFirst
+	if r, ok := s.retry[infoHash]; ok {
+		delay = min(2*r.delay, entrySaveRetryMax)
+	}
+	s.retry[infoHash] = entrySaveRetry{next: now.Add(delay), delay: delay}
+	if s.since.IsZero() {
+		s.since = now
+	}
+	s.lastErr = err.Error()
+	return delay
+}
+
+// saved clears the back-off for infoHash and the disk-full flag: a write
+// went through.
+func (s *entrySaveState) saved(infoHash string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.retry, infoHash)
+	s.since = time.Time{}
+	s.lastErr = ""
+}
+
+// waiting reports whether infoHash's next save try is still in the future.
+func (s *entrySaveState) waiting(infoHash string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.retry[infoHash]
+	return ok && now.Before(r.next)
+}
+
+// DataDiskFull reports since when finished downloads could not be saved
+// to the data disk, with the last write error; a zero time when the last
+// save went through.
+func (m *Manager) DataDiskFull() (since time.Time, lastErr string) {
+	m.entrySave.mu.Lock()
+	defer m.entrySave.mu.Unlock()
+	return m.entrySave.since, m.entrySave.lastErr
 }

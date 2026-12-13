@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	json "github.com/bytedance/sonic"
@@ -35,7 +36,9 @@ type DebridLink struct {
 	logger                zerolog.Logger
 	config                config.Debrid
 
-	Profile *types.Profile `json:"profile,omitempty"`
+	// profileMu guards profile.
+	profileMu sync.Mutex
+	profile   *types.Profile
 }
 
 func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*DebridLink, error) {
@@ -54,6 +57,7 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*DebridLink
 		request.WithRateLimiter(ratelimits["main"]),
 		request.WithMaxRetries(cfg.Retries),
 		request.WithRetryableStatus(http.StatusTooManyRequests, http.StatusBadGateway),
+		request.WithSkipTLSVerify(dc.TLSSkipVerify),
 	}
 	if dc.Proxy != "" {
 		opts = append(opts, request.WithProxy(dc.Proxy))
@@ -63,6 +67,7 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*DebridLink
 		request.WithRateLimiter(ratelimits["repair"]),
 		request.WithMaxRetries(4),
 		request.WithRetryableStatus(http.StatusTooManyRequests),
+		request.WithSkipTLSVerify(dc.TLSSkipVerify),
 	}
 	if dc.Proxy != "" {
 		repairOpts = append(repairOpts, request.WithProxy(dc.Proxy))
@@ -238,12 +243,12 @@ func (dl *DebridLink) UpdateTorrent(t *types.Torrent) error {
 		return fmt.Errorf("error getting torrent")
 	}
 	if res.Value == nil {
-		return fmt.Errorf("torrent not found")
+		return customerror.TorrentNotFoundError
 	}
 	dt := *res.Value
 
 	if len(dt) == 0 {
-		return fmt.Errorf("torrent not found")
+		return customerror.TorrentNotFoundError
 	}
 	data := dt[0]
 	status := types.TorrentStatusDownloading
@@ -371,11 +376,11 @@ func (dl *DebridLink) SubmitMagnet(t *types.Torrent) (*types.Torrent, error) {
 	return t, nil
 }
 
-func (dl *DebridLink) CheckStatus(torrent *types.Torrent) (*types.Torrent, error) {
+func (dl *DebridLink) CheckStatus(ctx context.Context, torrent *types.Torrent) (*types.Torrent, error) {
 	for {
 		err := dl.UpdateTorrent(torrent)
 		if err != nil || torrent == nil {
-			return torrent, err
+			return torrent, customerror.NewProviderTransientError(err)
 		}
 		switch torrent.Status {
 		case types.TorrentStatusDownloading:
@@ -442,15 +447,17 @@ func (dl *DebridLink) GetTorrents() ([]*types.Torrent, error) {
 	torrents := make([]*types.Torrent, 0)
 	var fetchErr error
 	for {
-		t, err := dl.getTorrents(page, perPage)
+		// Pages end on one with no items, not on one with no downloaded
+		// torrent: a page of torrents still downloading is not the end.
+		raw, t, err := dl.getTorrents(page, perPage)
 		if err != nil {
 			fetchErr = err
 			break
 		}
-		if len(t) == 0 {
+		torrents = append(torrents, t...)
+		if raw == 0 {
 			break
 		}
-		torrents = append(torrents, t...)
 		page++
 	}
 	if fetchErr != nil {
@@ -537,7 +544,9 @@ func (dl *DebridLink) RefreshDownloadLinks() error {
 	return dl.accountsManager.RefreshLinks(dl.fetchDownloadLinks)
 }
 
-func (dl *DebridLink) getTorrents(page, perPage int) ([]*types.Torrent, error) {
+// getTorrents reads one page of the seedbox list. raw is the number of items
+// the page held, before the downloaded-only filter.
+func (dl *DebridLink) getTorrents(page, perPage int) (int, []*types.Torrent, error) {
 	torrents := make([]*types.Torrent, 0)
 	var res torrentInfo
 
@@ -548,21 +557,21 @@ func (dl *DebridLink) getTorrents(page, perPage int) ([]*types.Torrent, error) {
 
 	resp, err := dl.doGet("/seedbox/list", params, &res)
 	if err != nil {
-		return torrents, err
+		return 0, torrents, err
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return torrents, fmt.Errorf("debridlink API error: Status: %d", resp.StatusCode)
+		return 0, torrents, fmt.Errorf("debridlink API error: Status: %d", resp.StatusCode)
 	}
 
 	if !res.Success || res.Value == nil {
-		return nil, fmt.Errorf("error getting torrents")
+		return 0, nil, fmt.Errorf("error getting torrents")
 	}
 
 	data := *res.Value
 
 	if len(data) == 0 {
-		return torrents, nil
+		return 0, torrents, nil
 	}
 	for _, t := range data {
 		if t.Status != 100 {
@@ -610,7 +619,7 @@ func (dl *DebridLink) getTorrents(page, perPage int) ([]*types.Torrent, error) {
 		torrents = append(torrents, torrent)
 	}
 
-	return torrents, nil
+	return len(data), torrents, nil
 }
 
 func (dl *DebridLink) CheckFile(ctx context.Context, _, link string) error {
@@ -641,9 +650,13 @@ func (dl *DebridLink) GetAvailableSlots() (int, error) {
 }
 
 func (dl *DebridLink) GetProfile() (*types.Profile, error) {
-	if dl.Profile != nil {
-		return dl.Profile, nil
+	dl.profileMu.Lock()
+	if dl.profile != nil {
+		cp := *dl.profile
+		dl.profileMu.Unlock()
+		return &cp, nil
 	}
+	dl.profileMu.Unlock()
 	var res UserInfo
 
 	resp, err := dl.doGet("/account/infos", nil, &res)
@@ -676,8 +689,11 @@ func (dl *DebridLink) GetProfile() (*types.Profile, error) {
 	} else {
 		profile.Type = "free"
 	}
-	dl.Profile = profile
-	return profile, nil
+	dl.profileMu.Lock()
+	dl.profile = profile
+	dl.profileMu.Unlock()
+	cp := *profile
+	return &cp, nil
 }
 
 func (dl *DebridLink) AccountManager() *account.Manager {

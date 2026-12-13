@@ -24,6 +24,9 @@ type Debrid struct {
 	Workers                      int      `json:"workers,omitempty"`
 	AutoExpireLinksAfter         string   `json:"auto_expire_links_after,omitempty"`
 	UserAgent                    string   `json:"user_agent,omitempty"`
+	// TLSSkipVerify accepts any certificate from the provider's API and
+	// download-key hosts. Off by default; only for a self-signed setup.
+	TLSSkipVerify bool `json:"tls_skip_verify,omitempty"`
 
 	// Folder
 	Folder        string `json:"folder,omitempty"`          // Deprecated. Use Mount MountPath instead.

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
@@ -73,6 +76,15 @@ type Cache struct {
 	createGroup singleflight.Group
 	threshold   int64
 	cleanupMu   sync.Mutex
+
+	// entryDirLocks serialise creating an item's files in an entry
+	// directory (newItem) with removing that directory as empty
+	// (scanDiskCandidates), striped by entry name - see entryDirLock.
+	entryDirLocks [64]sync.Mutex
+
+	// onEmptyEntryDir, if set, runs when the disk scan has read an entry
+	// directory as empty and before it takes the entry's lock. Tests only.
+	onEmptyEntryDir func(entryName string)
 
 	// Stats counters
 	cacheHits       atomic.Int64
@@ -394,10 +406,11 @@ func (c *Cache) scanDiskCandidates() diskScanResult {
 
 		// Remove empty directories
 		if len(subEntries) == 0 {
-			if err := os.RemoveAll(entryDir); err != nil && !os.IsNotExist(err) {
+			removed, err := c.removeEmptyEntryDir(entryName, entryDir)
+			if err != nil {
 				c.logger.Warn().Err(err).Str("path", entryDir).Msg("failed to remove empty cache directory")
 				result.errors++
-			} else {
+			} else if removed {
 				result.emptyDirsRemoved++
 			}
 			continue
@@ -631,6 +644,61 @@ func (c *Cache) storeDiskStats(candidates []candidateEntry, removed map[string]s
 	c.diskItems.Store(count)
 }
 
+// entryDirLock returns the lock that guards entryName's cache directory.
+func (c *Cache) entryDirLock(entryName string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(entryName))
+	return &c.entryDirLocks[h.Sum32()%uint32(len(c.entryDirLocks))]
+}
+
+// removeEmptyEntryDir removes entryName's cache directory, which the disk
+// scan read as empty. A new item creates its file there between its
+// MkdirAll and its open (newItem), so the decision is taken again under the
+// entry's lock: the directory stays while any live item belongs to the
+// entry, or once it holds a file. removed=false with a nil error is such a
+// skip.
+func (c *Cache) removeEmptyEntryDir(entryName, entryDir string) (removed bool, err error) {
+	if c.onEmptyEntryDir != nil {
+		c.onEmptyEntryDir(entryName)
+	}
+	mu := c.entryDirLock(entryName)
+	mu.Lock()
+	defer mu.Unlock()
+
+	live := false
+	c.items.Range(func(_ string, item *CacheItem) bool {
+		if item.entryName == entryName {
+			live = true
+			return false
+		}
+		return true
+	})
+	if live {
+		return false, nil
+	}
+	subEntries, err := os.ReadDir(entryDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if len(subEntries) > 0 {
+		return false, nil
+	}
+	// os.Remove refuses a directory that is no longer empty.
+	if err := os.Remove(entryDir); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		if again, rerr := os.ReadDir(entryDir); rerr == nil && len(again) > 0 {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 // newItem creates a new cache item. The underlying byte storage is a
 // buffer.Buffer over a sparse file at <CacheDir>/<entryName>/<filename>;
 // the buffer is seeded with any ranges from previously-persisted metadata
@@ -638,10 +706,6 @@ func (c *Cache) storeDiskStats(candidates []candidateEntry, removed map[string]s
 // re-downloading.
 func (c *Cache) newItem(key, entryName, filename string, fileSize int64) (*CacheItem, error) {
 	itemDir := filepath.Join(c.config.CacheDir, entryName)
-	if err := os.MkdirAll(itemDir, 0o755); err != nil {
-		return nil, fmt.Errorf("failed to create item dir: %w", err)
-	}
-
 	cachePath := filepath.Join(itemDir, filename)
 	metaPath := filepath.Join(itemDir, filename+".json")
 
@@ -689,7 +753,7 @@ func (c *Cache) newItem(key, entryName, filename string, fileSize int64) (*Cache
 	// belt-and-suspenders.
 	var item *CacheItem
 
-	buf, err := c.pool.NewBuffer(buffer.Config{
+	bufCfg := buffer.Config{
 		// 32 MB per-item RAM ceiling for the streaming working set; cold pages
 		// live in the OS page cache around the sparse file. Aggregate RAM
 		// across all open/cached files is bounded by the DFS buffer pool's
@@ -708,9 +772,10 @@ func (c *Cache) newItem(key, entryName, filename string, fileSize int64) (*Cache
 				item.onBufferEvict(off, length)
 			}
 		},
-	})
+	}
+	buf, err := c.createItemFile(entryName, itemDir, bufCfg)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create buffer: %w", err)
+		return nil, err
 	}
 
 	info.Size = fileSize
@@ -736,6 +801,33 @@ func (c *Cache) newItem(key, entryName, filename string, fileSize int64) (*Cache
 	item.startMetaWriter()
 	item.markMetadataDirty()
 	return item, nil
+}
+
+// createItemFile creates the item's directory and opens its data file
+// through a new buffer, under the entry's lock so the disk scan cannot
+// remove the directory in between (removeEmptyEntryDir). An open that still
+// finds the directory gone - ENOENT, or EINVAL as macOS reports it - makes
+// the directory again and opens once more.
+func (c *Cache) createItemFile(entryName, itemDir string, cfg buffer.Config) (*buffer.Buffer, error) {
+	mu := c.entryDirLock(entryName)
+	mu.Lock()
+	defer mu.Unlock()
+
+	var buf *buffer.Buffer
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		if mkErr := os.MkdirAll(itemDir, 0o755); mkErr != nil {
+			return nil, fmt.Errorf("failed to create item dir: %w", mkErr)
+		}
+		buf, err = c.pool.NewBuffer(cfg)
+		if err == nil {
+			return buf, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.EINVAL) {
+			break
+		}
+	}
+	return nil, fmt.Errorf("failed to create buffer: %w", err)
 }
 
 // loadSidecar reads the metadata newItem seeds a cache item from. A missing
@@ -1186,6 +1278,10 @@ type CacheItem struct {
 	identityAt atomic.Int64
 	retired    atomic.Bool
 
+	// playbackTouchAt is when a cache-hit client read last told the usenet
+	// reader this file is being played (unix nanos) - see touchPlayback.
+	playbackTouchAt atomic.Int64
+
 	buf      *buffer.Buffer
 	metaPath string
 
@@ -1469,6 +1565,37 @@ func (item *CacheItem) ReadAt(p []byte, off int64) (int, error) {
 	return item.ReadAtContext(context.Background(), p, off)
 }
 
+// downloadForRead is the download step of ReadAtContext. Tests swap it for
+// a fake, since a real download needs the manager.
+var downloadForRead = (*Downloaders).DownloadWithRetry
+
+// playbackTouchEvery spaces the "being played" marks a file's cache-hit reads
+// send. A player reads many times a second; one mark in this interval keeps
+// the file inside the read-ahead yield window (30 s) with room to spare.
+const playbackTouchEvery = 5 * time.Second
+
+// notePlaybackTouch tells the usenet reader behind item that a client read
+// was served from the cache. Tests swap it, since the real one needs the
+// manager.
+var notePlaybackTouch = func(dls *Downloaders, item *CacheItem) {
+	if dls.manager != nil {
+		dls.manager.NotePlaybackTouch(item.entry, item.filename)
+	}
+}
+
+// touchPlayback marks the file as being played after a client read the cache
+// served without a download. A read that missed already marks it, through
+// NotePlaybackWait. Without this, a film playing smoothly from the cache
+// looked unplayed, and its read-ahead paused whenever another file stalled.
+func (item *CacheItem) touchPlayback(dls *Downloaders, now time.Time) {
+	ns := now.UnixNano()
+	last := item.playbackTouchAt.Load()
+	if last != 0 && ns-last < int64(playbackTouchEvery) || !item.playbackTouchAt.CompareAndSwap(last, ns) {
+		return
+	}
+	notePlaybackTouch(dls, item)
+}
+
 // ReadAtContext reads from the sparse file, downloading if needed.
 // Respects ctx cancellation so callers (e.g. FUSE handles with a read timeout)
 // are not left blocked indefinitely when the client disconnects.
@@ -1501,49 +1628,63 @@ func (item *CacheItem) ReadAtContext(ctx context.Context, p []byte, off int64) (
 	if dls == nil {
 		return 0, errors.New("downloaders closed")
 	}
-
-	// Publish the read position BEFORE downloading and reading, not just after.
-	// The pool's disk backstop punches everything behind readHead-BackWindow; if
-	// readHead still pointed at the previous (forward) position during a seek-back,
-	// the backstop could punch the very range we re-download here right back out
-	// from under the read — and the buffer's lock-free fast read path would hand
-	// the resulting hole back as zeros with no error. Setting readHead to off
-	// first pulls the protected frontier over [off, ...) for the whole
-	// download-then-read sequence; we advance it to off+n afterward for forward
-	// progress. (SetReadHead is a cheap atomic store and non-monotonic by design,
-	// so pulling it back on a seek-back is exactly the intended behavior.)
-	if item.buf != nil {
-		item.buf.SetReadHead(off)
+	if alreadyCached && ctx.Err() == nil {
+		item.touchPlayback(dls, time.Now())
 	}
 
 	// Prioritize media-probe-style near-EOF reads so they don't queue behind
 	// bulk prefetch, and retry transient failures a few times before surfacing
 	// EIO — ffprobe treats a single read error as fatal.
 	priority := isProbeRead(off, readSize, item.info.Size)
-	waitStart := time.Now()
-	if err := dls.DownloadWithRetry(ctx, r, priority); err != nil {
-		return 0, fmt.Errorf("download failed: %w", err)
-	}
-	// A read that found its bytes missing waited here for the downloaders:
-	// that is the client waiting on the network, the signal that pauses other
-	// files' read-ahead bursts (the downloaders' own reads run ahead of the
-	// client and don't count). A read the client abandoned says nothing.
-	if !alreadyCached && ctx.Err() == nil && dls.manager != nil {
-		dls.manager.NotePlaybackWait(item.entry, item.filename, time.Since(waitStart))
-	}
+	var n int
+	var err error
+	// A range can be evicted between its download and the copy below: another
+	// read's download needed the room under the disk budget. The eviction
+	// drops it from the tracked ranges, so a second download fetches it again.
+	// One retry only, so a tracker that disagrees with the buffer still
+	// surfaces as an error instead of spinning.
+	for attempt := 0; attempt < 2; attempt++ {
+		// Publish the read position BEFORE downloading and reading, not just after.
+		// The pool's disk backstop punches everything behind readHead-BackWindow; if
+		// readHead still pointed at the previous (forward) position during a seek-back,
+		// the backstop could punch the very range we re-download here right back out
+		// from under the read — and the buffer's lock-free fast read path would hand
+		// the resulting hole back as zeros with no error. Setting readHead to off
+		// first pulls the protected frontier over [off, ...) for the whole
+		// download-then-read sequence; we advance it to off+n afterward for forward
+		// progress. (SetReadHead is a cheap atomic store and non-monotonic by design,
+		// so pulling it back on a seek-back is exactly the intended behavior.)
+		if item.buf != nil {
+			item.buf.SetReadHead(off)
+		}
+		waitStart := time.Now()
+		if err := downloadForRead(dls, ctx, r, priority); err != nil {
+			return 0, fmt.Errorf("download failed: %w", err)
+		}
+		// A read that found its bytes missing waited here for the downloaders:
+		// that is the client waiting on the network, the signal that pauses other
+		// files' read-ahead bursts (the downloaders' own reads run ahead of the
+		// client and don't count). A read the client abandoned says nothing.
+		if !alreadyCached && ctx.Err() == nil && dls.manager != nil {
+			dls.manager.NotePlaybackWait(item.entry, item.filename, time.Since(waitStart))
+		}
 
-	// Read via the buffer. It serves from its in-RAM block cache when hot
-	// and from its sparse disk file otherwise.
-	//
-	// We do NOT fadvise(DONTNEED) the range just read — that defeats kernel
-	// readahead and hurts prefetch. Instead, when DropBehindMargin is set, we
-	// drop the cache for data well behind the read head (see DropBehind): the
-	// margin keeps readahead and short seek-backs intact, and the bytes stay on
-	// disk so a longer seek-back re-reads locally instead of re-downloading.
-	if item.buf == nil {
-		return 0, errors.New("cache file closed")
+		// Read via the buffer. It serves from its in-RAM block cache when hot
+		// and from its sparse disk file otherwise.
+		//
+		// We do NOT fadvise(DONTNEED) the range just read — that defeats kernel
+		// readahead and hurts prefetch. Instead, when DropBehindMargin is set, we
+		// drop the cache for data well behind the read head (see DropBehind): the
+		// margin keeps readahead and short seek-backs intact, and the bytes stay on
+		// disk so a longer seek-back re-reads locally instead of re-downloading.
+		if item.buf == nil {
+			return 0, errors.New("cache file closed")
+		}
+		n, err = item.buf.ReadAt(p, off)
+		if !errors.Is(err, buffer.ErrNotPresent) {
+			break
+		}
 	}
-	n, err := item.buf.ReadAt(p, off)
 	if err == nil || errors.Is(err, io.EOF) {
 		// Advance the read position to the end of what we just served. The region
 		// we read was already protected by the SetReadHead(off) above; this moves
@@ -1555,10 +1696,9 @@ func (item *CacheItem) ReadAtContext(ctx context.Context, p []byte, off int64) (
 		}
 	}
 	if errors.Is(err, buffer.ErrNotPresent) {
-		// We checked info.Rs before downloading, so an ErrNotPresent here
-		// would mean the metadata is out of sync with the buffer. Surface
-		// as EIO-equivalent rather than confusing the caller with the
-		// internal sentinel.
+		// Still missing after a second download: the tracked ranges are out
+		// of sync with the buffer. Surface as EIO-equivalent rather than
+		// confusing the caller with the internal sentinel.
 		return n, fmt.Errorf("buffer reported missing range at %d+%d: %w", off, len(p), err)
 	}
 	return n, err

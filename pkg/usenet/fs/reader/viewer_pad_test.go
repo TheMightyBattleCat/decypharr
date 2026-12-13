@@ -31,6 +31,7 @@ func TestPlaybackReadPadsPastCaps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(store.Close)
 	store.SetPolicy(overlay.Policy{MaxRunSegments: 4, MaxTotalSegments: 0, MaxByteRatio: 1}) // any damage is past the caps
 	cfg := DefaultConfig()
 	cfg.DiskPath = t.TempDir()
@@ -78,6 +79,7 @@ func TestPlaybackReadRecoversSegmentBurstLeftFailed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(store.Close)
 	store.SetPolicy(overlay.Policy{MaxRunSegments: 10, MaxTotalSegments: 10, MaxByteRatio: 1})
 	cfg := DefaultConfig()
 	cfg.DiskPath = t.TempDir()

@@ -449,9 +449,11 @@ func RunCLI(ctx context.Context, args []string, env CLIEnv) int {
 			fmt.Fprintln(env.Err, "backup: choose --links-plan or --links-apply, not both")
 			return 2
 		}
-		// Storage opens the logger, which loads the config: point it at the
-		// data folder first, or a default config and logs/ land in the cwd.
-		config.SetConfigPath(*dataDir)
+		useTarget, done, err := cliTargetConfig(*dataDir)
+		if err != nil {
+			return fail(err)
+		}
+		defer done()
 		comps, err := ParseComponents(*only)
 		if err != nil {
 			return fail(err)
@@ -461,6 +463,21 @@ func RunCLI(ctx context.Context, args []string, env CLIEnv) int {
 		// otherwise.
 		if (*linksPlan || *linksApply) && strings.TrimSpace(*only) == "" {
 			comps = []Component{ComponentLinks}
+		}
+		withLinks := *linksPlan || *linksApply
+		for _, c := range comps {
+			if c == ComponentLinks {
+				withLinks = true
+			}
+		}
+		// The links step loads the config from the target. With no
+		// config.json there and none coming from this restore, it would
+		// write a default config.json and auth.json, so refuse first.
+		if withLinks && !wanted(comps, ComponentConfig) {
+			if _, serr := os.Lstat(filepath.Join(*dataDir, "config.json")); errors.Is(serr, os.ErrNotExist) {
+				fmt.Fprintln(env.Err, "backup: the target has no config.json: restore config first, or add --only config,links")
+				return 2
+			}
 		}
 		// The locks stay held until the restore and the database swap are
 		// done; they are released before the links step opens the stores.
@@ -473,12 +490,6 @@ func RunCLI(ctx context.Context, args []string, env CLIEnv) int {
 		if err != nil {
 			return fail(err)
 		}
-		withLinks := *linksPlan || *linksApply
-		for _, c := range comps {
-			if c == ComponentLinks {
-				withLinks = true
-			}
-		}
 		rep, err := RestoreToDataDir(ctx, repo, RestoreOptions{SnapshotID: id, DataDir: *dataDir, Only: comps, ApplyDB: true})
 		if duringRestoreHook != nil {
 			duringRestoreHook(*dataDir)
@@ -490,12 +501,40 @@ func RunCLI(ctx context.Context, args []string, env CLIEnv) int {
 		fmt.Fprintf(env.Out, "restored from snapshot %s into %s\n", rep.SnapshotID, *dataDir)
 		printRestoreReport(env, rep)
 		if withLinks {
+			// The links step runs under the config just restored.
+			useTarget()
 			return cliLinks(ctx, env, *dataDir, *repoDir, id, *linksApply)
 		}
 		return 0
 	}
 	fmt.Fprintf(env.Err, "backup: unknown command %q\n%s", verb, cliUsage)
 	return 2
+}
+
+// cliTargetConfig sets the config folder for a restore into dataDir. Storage
+// opens the logger, which loads the config: a folder with a config.json is
+// used as it is. One without would be given a default config.json, auth.json
+// and logs/, so a temp folder stands in until useTarget points back at
+// dataDir. done does the same and removes the temp folder.
+func cliTargetConfig(dataDir string) (useTarget, done func(), err error) {
+	if _, serr := os.Lstat(filepath.Join(dataDir, "config.json")); !errors.Is(serr, os.ErrNotExist) {
+		config.SetConfigPath(dataDir)
+		return func() {}, func() {}, nil
+	}
+	scratch, err := os.MkdirTemp("", "decypharr-restore-config-")
+	if err != nil {
+		return nil, nil, err
+	}
+	config.SetConfigPath(scratch)
+	useTarget = func() {
+		config.SetConfigPath(dataDir)
+		config.Reset()
+	}
+	done = func() {
+		useTarget()
+		_ = os.RemoveAll(scratch)
+	}
+	return useTarget, done, nil
 }
 
 func printRestoreReport(env CLIEnv, rep RestoreReport) {
@@ -559,7 +598,11 @@ func cliRestoreFile(ctx context.Context, env CLIEnv, file, dataDir, only string)
 		fmt.Fprintln(env.Err, "backup: --config <data dir> is required")
 		return 2
 	}
-	config.SetConfigPath(dataDir)
+	_, done, err := cliTargetConfig(dataDir)
+	if err != nil {
+		return fail(err)
+	}
+	defer done()
 	comps, err := ParseComponents(only)
 	if err != nil {
 		return fail(err)

@@ -12,7 +12,7 @@ func (q *QBit) Routes() http.Handler {
 	r.Group(func(r chi.Router) {
 		r.Post("/auth/login", q.handleLogin)
 		r.Route("/torrents", func(r chi.Router) {
-			r.Use(hashesContext)
+			r.Use(q.hashesContext)
 			r.Use(q.authContext)
 
 			r.Get("/info", q.handleTorrentsInfo)

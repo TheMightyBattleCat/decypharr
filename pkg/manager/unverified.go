@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
@@ -118,6 +119,9 @@ type unverifiedCause struct {
 	// noteDecodeErrors.
 	decodeCause string
 	detail      string
+	// refused is set when our own WebDAV answered the probe with a 4xx, so
+	// the import gate does not retry it.
+	refused bool
 }
 
 type unverifiedCauseCtxKey struct{}
@@ -135,6 +139,13 @@ func noteUnverified(ctx context.Context, reason string) {
 		if reason != unverifiedDecodeErrors {
 			c.decodeCause, c.detail = "", ""
 		}
+	}
+}
+
+// noteRefused marks ctx's unverifiedCause, if any, as a refused probe.
+func noteRefused(ctx context.Context) {
+	if c, _ := ctx.Value(unverifiedCauseCtxKey{}).(*unverifiedCause); c != nil {
+		c.refused = true
 	}
 }
 
@@ -229,10 +240,32 @@ type ReplaceUnverifiedResult struct {
 	Eligible int `json:"eligible"`
 	// Reordered lists the entries whose misordered files were all put back in
 	// order in place: nothing was re-grabbed for them.
-	Reordered []string           `json:"reordered,omitempty"`
-	Queued    []string           `json:"queued"`
+	Reordered []string `json:"reordered,omitempty"`
+	Queued    []string `json:"queued"`
+	// Deferred lists the entries left as they are because Replace cannot act
+	// on them now, each with why.
+	Deferred  []ReplaceDeferred  `json:"deferred,omitempty"`
 	Remaining int                `json:"remaining"`
 	Run       *storage.RepairRun `json:"run,omitempty"`
+}
+
+// ReplaceDeferred is an entry Replace left alone, and why. Forceable marks
+// one a press with force set re-grabs anyway.
+type ReplaceDeferred struct {
+	Name      string `json:"name"`
+	Reason    string `json:"reason"`
+	Forceable bool   `json:"forceable,omitempty"`
+}
+
+// replaceSamePostingReason is the deferral reason of an entry whose posting
+// the Arr brought back after a re-grab away from it, still assembled wrong.
+const replaceSamePostingReason = "the Arr brought back the same posting"
+
+// replaceRestore is the record Replace found for an entry it queued, and the
+// time it marked that entry broken.
+type replaceRestore struct {
+	orig     storage.EntryHealth
+	markedAt time.Time
 }
 
 // ReplaceUnverified re-grabs up to limit unverified entries' replaceable files,
@@ -241,8 +274,14 @@ type ReplaceUnverifiedResult struct {
 // deletes and re-searches it
 // through its Arr without blocklisting the release. Files left unverified for
 // any other reason are not touched - a timed-out check says nothing about the
-// file. When FixBroken refuses (a run is active), the records are restored.
-func (r *Repair) ReplaceUnverified(ctx context.Context, names []string, limit int) (ReplaceUnverifiedResult, error) {
+// file. An entry whose release another handler holds is left as it is and
+// listed as deferred. When FixBroken refuses (a run is active), the records
+// are restored, and so is the record of each entry the run ends without
+// acting on (no Arr owns it, or a claim was taken meanwhile). An entry whose
+// posting came back after a keep-release re-grab away from it is deferred
+// too, unless force is set: re-grabbing it would most likely bring the same
+// posting back again.
+func (r *Repair) ReplaceUnverified(ctx context.Context, names []string, limit int, force bool) (ReplaceUnverifiedResult, error) {
 	var res ReplaceUnverifiedResult
 	if limit <= 0 {
 		limit = defaultReplaceUnverifiedLimit
@@ -277,7 +316,7 @@ func (r *Repair) ReplaceUnverified(ctx context.Context, names []string, limit in
 	chosen := eligible[:min(limit, len(eligible))]
 	res.Remaining = len(eligible) - len(chosen)
 
-	originals := make([]storage.EntryHealth, 0, len(chosen))
+	originals := make(map[string]replaceRestore, len(chosen))
 	for _, h := range chosen {
 		// A misordered file whose right order is known and confirmed by its
 		// own content is fixed where it is. Only what that leaves is re-grabbed.
@@ -288,25 +327,36 @@ func (r *Repair) ReplaceUnverified(ctx context.Context, names []string, limit in
 				continue
 			}
 		}
+		// The run would defer to the handler holding the release and leave
+		// the playable file listed broken, so leave it unverified now.
+		if holder := r.replaceClaimHolder(h); holder != "" {
+			res.Deferred = append(res.Deferred, ReplaceDeferred{Name: h.EntryName, Reason: "being handled by " + holder})
+			continue
+		}
+		if !force && r.replacePostingRepeated(h) {
+			res.Deferred = append(res.Deferred, ReplaceDeferred{Name: h.EntryName, Reason: replaceSamePostingReason, Forceable: true})
+			continue
+		}
 		orig := *h
 		orig.UnverifiedFiles = slices.Clone(h.UnverifiedFiles)
 		orig.BrokenFiles = slices.Clone(h.BrokenFiles)
-		originals = append(originals, orig)
-		markReplaceableBroken(h, time.Now())
+		now := time.Now()
+		originals[h.EntryName] = replaceRestore{orig: orig, markedAt: now}
+		markReplaceableBroken(h, now)
 		r.saveHealth(h)
 		res.Queued = append(res.Queued, h.EntryName)
 	}
 
 	if len(res.Queued) == 0 {
-		r.logger.Info().Int("entries", len(res.Reordered)).Int("remaining", res.Remaining).
-			Msg("Repair: every chosen file was put back in volume order in place; nothing to re-grab")
+		r.logger.Info().Int("reordered", len(res.Reordered)).Int("deferred", len(res.Deferred)).Int("remaining", res.Remaining).
+			Msg("Repair: nothing to re-grab now; chosen files were put back in volume order in place or are being handled")
 		return res, nil
 	}
 
-	run, err := r.FixBroken(ctx, res.Queued)
+	run, err := r.fixBroken(ctx, res.Queued, originals)
 	if err != nil {
-		for i := range originals {
-			r.saveHealth(&originals[i])
+		for _, o := range originals {
+			r.saveHealth(&o.orig)
 		}
 		res.Queued = nil
 		res.Remaining = res.Eligible
@@ -316,6 +366,113 @@ func (r *Repair) ReplaceUnverified(ctx context.Context, names []string, limit in
 	r.logger.Info().Int("entries", len(res.Queued)).Int("remaining", res.Remaining).Str("run_id", run.ID).
 		Msg("Repair: replacing files assembled wrong at import, re-grabbing each release without blocklisting it")
 	return res, nil
+}
+
+// replaceClaimHolder names the handler holding the re-grab claim of a release
+// behind h's replaceable files, or "" when Fix could take each claim. A
+// terminal mark backed by a PAR2 pass's stored final verdict is no hold: the
+// heal reclaims it, as claimSweepRegrab does.
+func (r *Repair) replaceClaimHolder(h *storage.EntryHealth) string {
+	if r.handlers == nil {
+		return ""
+	}
+	for _, uf := range h.UnverifiedFiles {
+		if !isReplaceable(uf) || uf.InfoHash == "" {
+			continue
+		}
+		kind, terminal, held := r.handlers.State(uf.InfoHash)
+		if !held {
+			continue
+		}
+		if terminal && kind == handlerNone {
+			if state, err := r.manager.storage.GetPar2RepairState(uf.InfoHash); err == nil && state != nil && state.Terminal {
+				continue
+			}
+		}
+		switch kind {
+		case handlerRegrab:
+			return "a re-grab"
+		case handlerPar2Queued, handlerPar2Running:
+			return "a PAR2 repair"
+		default:
+			return "another repair"
+		}
+	}
+	return ""
+}
+
+// postingOf returns the posting identity of the NZB nzb, or "" when it
+// cannot be told.
+func (r *Repair) postingOf(nzb string) string {
+	if nzb == "" || r.postingID == nil {
+		return ""
+	}
+	return r.postingID(nzb)
+}
+
+// replacePostingRepeated reports whether a keep-release re-grab away from the
+// posting behind h's replaceable files already went ahead and h is a newer
+// import of that same posting. Replace's files carry no Arr identifiers yet,
+// so only the entry-name identity is checked; recordReplaceKeepRelease
+// records under it as well as under the Arr's.
+func (r *Repair) replacePostingRepeated(h *storage.EntryHealth) bool {
+	var nzb string
+	if i := slices.IndexFunc(h.UnverifiedFiles, func(uf storage.UnverifiedFile) bool { return isReplaceable(uf) && uf.InfoHash != "" }); i >= 0 {
+		nzb = h.UnverifiedFiles[i].InfoHash
+	}
+	posting := r.postingOf(nzb)
+	if posting == "" {
+		return false
+	}
+	return r.regrabGuard.keepReleaseRepeated(regrabIdentityKey("", 0, 0, h.EntryName), posting, nzb)
+}
+
+// recordReplaceKeepRelease notes, for each entry Replace queued that now has
+// an Arr file to act on, a keep-release re-grab away from its posting, under
+// the entry-name identity (what the next press checks) and each broken
+// file's Arr identity (what the automatic heal checks). Recording one the
+// run then does not act on is harmless: the same import is never a repeat.
+func (r *Repair) recordReplaceKeepRelease(healths *xsync.Map[string, *storage.EntryHealth], restore map[string]replaceRestore) {
+	for name := range restore {
+		h, ok := healths.Load(name)
+		if !ok || h == nil || !slices.ContainsFunc(h.BrokenFiles, hasArrFile) {
+			continue
+		}
+		nzb := h.BrokenFiles[0].InfoHash
+		posting := r.postingOf(nzb)
+		if posting == "" {
+			continue
+		}
+		r.regrabGuard.recordKeepRelease(regrabIdentityKey("", 0, 0, name), posting, nzb)
+		for _, bf := range h.BrokenFiles {
+			if hasArrFile(bf) {
+				r.regrabGuard.recordKeepRelease(regrabIdentityKey(bf.ArrName, bf.MediaID, bf.EpisodeID, name), posting, nzb)
+			}
+		}
+	}
+}
+
+// restoreUnactedReplaces puts back the record Replace found for each entry in
+// restore that the run did not act on, unless something else rewrote the
+// record since Replace marked it. Entries the run dropped from healths (the
+// Arr already replaced the file) keep what that wrote.
+func (r *Repair) restoreUnactedReplaces(healths *xsync.Map[string, *storage.EntryHealth], acted map[string]bool, restore map[string]replaceRestore) {
+	for name, o := range restore {
+		if acted[name] {
+			continue
+		}
+		if _, ok := healths.Load(name); !ok {
+			continue
+		}
+		cur, err := r.manager.storage.GetEntryHealth(name)
+		if err != nil || cur == nil || cur.Status != storage.HealthBroken || !cur.LastFailedAt.Equal(o.markedAt) {
+			continue
+		}
+		orig := o.orig
+		r.saveHealth(&orig)
+		r.logger.Info().Str("entry", name).
+			Msg("Replace: nothing was re-grabbed for this entry; it stays listed unverified")
+	}
 }
 
 // markReplaceableBroken turns h's replaceable files into broken files with

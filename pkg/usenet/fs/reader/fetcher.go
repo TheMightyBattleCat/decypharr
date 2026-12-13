@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,6 +73,22 @@ func isForcedMissing(messageID string) bool {
 // DownloadTimeout windows to land, and any success clears the streak.
 const maxDownloadTimeoutStreak = 3
 
+// bodyIdleDivisor sets a fetch's body idle deadline to DownloadTimeout
+// divided by it (20 s of the default 60 s): a provider that stops sending,
+// before the status line or partway through the body, then fails inside
+// the fetch's window and failover asks the next provider. At the full
+// NNTP idle deadline (60 s plus the janitor's sweep) DownloadTimeout ran
+// out first, and every try began on the stalled provider again.
+const bodyIdleDivisor = 3
+
+// segmentTimeouts is what the timed-out fetches of one segment heard:
+// the providers that timed out on it (the next fetch asks them last) and
+// every provider that gave any outcome for it (the pad waits for them all).
+type segmentTimeouts struct {
+	timedOut []string
+	heard    []string
+}
+
 // noteDownloadTimeout records one DownloadTimeout expiry for segIdx and returns
 // the resulting consecutive count.
 func (sf *SegmentFetcher) noteDownloadTimeout(segIdx int) int {
@@ -81,16 +98,108 @@ func (sf *SegmentFetcher) noteDownloadTimeout(segIdx int) int {
 	return sf.timeoutStreak[segIdx]
 }
 
+// noteTimeoutOutcomes adds what each provider answered in one timed-out
+// fetch of segIdx to its record.
+func (sf *SegmentFetcher) noteTimeoutOutcomes(segIdx int, outcomes []nntp.ProviderOutcome) {
+	if len(outcomes) == 0 {
+		return
+	}
+	sf.timeoutStreakMu.Lock()
+	defer sf.timeoutStreakMu.Unlock()
+	if sf.timeoutHosts == nil {
+		sf.timeoutHosts = make(map[int]*segmentTimeouts)
+	}
+	rec := sf.timeoutHosts[segIdx]
+	if rec == nil {
+		rec = &segmentTimeouts{}
+		sf.timeoutHosts[segIdx] = rec
+	}
+	for _, o := range outcomes {
+		if o.Kind == "timeout" && !slices.Contains(rec.timedOut, o.Host) {
+			rec.timedOut = append(rec.timedOut, o.Host)
+		}
+		if !slices.Contains(rec.heard, o.Host) {
+			rec.heard = append(rec.heard, o.Host)
+		}
+	}
+}
+
+// timedOutHosts returns the providers that timed out on segIdx since its
+// last success, for the next fetch to ask last.
+func (sf *SegmentFetcher) timedOutHosts(segIdx int) []string {
+	sf.timeoutStreakMu.Lock()
+	defer sf.timeoutStreakMu.Unlock()
+	if rec := sf.timeoutHosts[segIdx]; rec != nil {
+		return slices.Clone(rec.timedOut)
+	}
+	return nil
+}
+
+// noteForeignBody records that host served a different upload's article for
+// one of this file's segments; see foreignHosts.
+func (sf *SegmentFetcher) noteForeignBody(host string) {
+	sf.foreignHostsMu.Lock()
+	defer sf.foreignHostsMu.Unlock()
+	if !slices.Contains(sf.foreignHosts, host) {
+		sf.foreignHosts = append(sf.foreignHosts, host)
+	}
+}
+
+// noteRightBody records that host served this file's own article for a
+// segment, so it is no longer asked last for the file's other segments.
+func (sf *SegmentFetcher) noteRightBody(host string) {
+	sf.foreignHostsMu.Lock()
+	defer sf.foreignHostsMu.Unlock()
+	if i := slices.Index(sf.foreignHosts, host); i >= 0 {
+		sf.foreignHosts = slices.Delete(sf.foreignHosts, i, i+1)
+	}
+}
+
+// foreignBodyHosts returns the providers that served a different upload's
+// article for this file, for the fetches to ask last.
+func (sf *SegmentFetcher) foreignBodyHosts() []string {
+	sf.foreignHostsMu.Lock()
+	defer sf.foreignHostsMu.Unlock()
+	return slices.Clone(sf.foreignHosts)
+}
+
+// unheardProviders returns the configured providers no timed-out fetch of
+// segIdx has had an outcome from (nil without a client).
+func (sf *SegmentFetcher) unheardProviders(segIdx int) []string {
+	if sf.client == nil {
+		return nil
+	}
+	sf.timeoutStreakMu.Lock()
+	defer sf.timeoutStreakMu.Unlock()
+	var heard []string
+	if rec := sf.timeoutHosts[segIdx]; rec != nil {
+		heard = rec.heard
+	}
+	var unheard []string
+	for _, h := range sf.client.ProviderHosts() {
+		if !slices.Contains(heard, h) {
+			unheard = append(unheard, h)
+		}
+	}
+	return unheard
+}
+
 // clearDownloadTimeout forgets any timeout streak for segIdx. Called on every
 // successful download so a segment that is merely slow (or briefly unreachable)
 // never accumulates its way to a permanent verdict.
 func (sf *SegmentFetcher) clearDownloadTimeout(segIdx int) {
 	sf.timeoutStreakMu.Lock()
 	defer sf.timeoutStreakMu.Unlock()
-	if len(sf.timeoutStreak) == 0 {
+	if len(sf.timeoutStreak) == 0 && len(sf.timeoutHosts) == 0 {
 		return
 	}
 	delete(sf.timeoutStreak, segIdx)
+	delete(sf.timeoutHosts, segIdx)
+}
+
+// hadTimeout reports whether some provider timed out in outcomes.
+func hadTimeout(outcomes []nntp.ProviderOutcome) bool {
+	return slices.ContainsFunc(outcomes, func(o nntp.ProviderOutcome) bool { return o.Kind == "timeout" })
 }
 
 // articleUnservable reports whether err means no provider can serve the
@@ -111,10 +220,17 @@ func articleUnservable(err error) bool {
 //
 // A fetch the caller walked away from (DFS's no-progress watchdog, a closed
 // player) or the fetcher's own shutdown says nothing about the article and is
-// not counted. "Ran out of time" arrives in two shapes that both count:
+// not counted. "Ran out of time" arrives in three shapes that all count:
 // context.DeadlineExceeded when DownloadTimeout expires on an article that
-// keeps trickling just under the NNTP idle deadline, and
-// *nntp.Error{ErrorTypeTimeout} when the connection goes idle first.
+// keeps trickling just under the body idle deadline,
+// *nntp.Error{ErrorTypeTimeout} when the connection goes idle first, and
+// another provider's failure (a refusal, a hang-up) after one timed out.
+//
+// The pad also waits until every configured provider has had an outcome
+// in one of the segment's timed-out fetches: a provider the earlier tries
+// never reached may hold the article. A provider that is never reached
+// (down for good, over its quota) holds the pad back for at most
+// maxDownloadTimeoutStreak more tries, so no segment loops for good.
 //
 // Never on a verification read (ContextWithoutPadding): the conversion exists
 // so playback can pad a wedged article, and a verification read never pads -
@@ -125,25 +241,38 @@ func articleUnservable(err error) bool {
 // streak still counts, so the next playback read escalates as before.
 func (sf *SegmentFetcher) escalateTimeoutStreak(ctx context.Context, segIdx int, err error, timeout time.Duration) error {
 	isCtxDeadline := errors.Is(err, context.DeadlineExceeded)
-	if !isCtxDeadline && !nntp.IsTimeoutError(err) {
+	outcomes := nntp.FailoverOutcomes(err)
+	if !isCtxDeadline && !nntp.IsTimeoutError(err) && (!hadTimeout(outcomes) || articleUnservable(err)) {
 		return err
 	}
 	if ctx.Err() != nil || sf.ctx.Err() != nil {
 		return err
 	}
 	streak := sf.noteDownloadTimeout(segIdx)
+	sf.noteTimeoutOutcomes(segIdx, outcomes)
 	if streak < maxDownloadTimeoutStreak || paddingDisabled(ctx) {
+		return err
+	}
+	if unheard := sf.unheardProviders(segIdx); len(unheard) > 0 && streak < 2*maxDownloadTimeoutStreak {
+		sf.logger.Debug().
+			Int("segment", segIdx).
+			Int("timeouts", streak).
+			Strs("unheard", unheard).
+			Msg("segment timed out again; not padding before every provider was asked")
 		return err
 	}
 	shape := "nntp_idle_timeout"
 	if isCtxDeadline {
 		shape = "download_timeout"
+	} else if !nntp.IsTimeoutError(err) {
+		shape = "timeout_then_failure"
 	}
 	sf.logger.Warn().
 		Int("segment", segIdx).
 		Int("timeouts", streak).
 		Dur("download_timeout", timeout).
 		Str("shape", shape).
+		Strs("timed_out", sf.timedOutHosts(segIdx)).
 		Msg("segment repeatedly timed out; treating as unfetchable")
 	// The verdict is made and the slot ends up OnDisk (padded) or Failed
 	// either way, so stop tracking this segment rather than retaining an
@@ -173,6 +302,11 @@ type SegmentFetcher struct {
 	// Concurrency control
 	semaphore chan struct{} // Limits concurrent downloads
 
+	// lostMarkFetching, when set (tests only), runs in doFetch after a
+	// failed MarkFetching and before the slot's state is read, so a test
+	// can land another read's state change in that window.
+	lostMarkFetching func(segIdx int)
+
 	// Request deduplication
 	inFlight   map[int]*fetchPromise
 	inFlightMu sync.Mutex
@@ -183,10 +317,27 @@ type SegmentFetcher struct {
 	// be retried forever - see noteDownloadTimeout.
 	timeoutStreak   map[int]int
 	timeoutStreakMu sync.Mutex
+	// timeoutHosts is, per segment with a streak, which providers timed
+	// out and which had any outcome; under timeoutStreakMu, made on first
+	// use and cleared with the streak.
+	timeoutHosts map[int]*segmentTimeouts
 
 	// Committed articles whose yEnc part number matched their segment number,
 	// counted up to partNumberTrust - see articleMismatch.
 	partNumbersMatched atomic.Int32
+
+	// The yEnc name, size and total each posted file's committed articles
+	// carry, learned once two agree - see identityLearner.
+	identity identityLearner
+
+	// foreignHosts are the providers that served a different upload's
+	// article for one of this file's segments. A provider holding reused
+	// Message-IDs for a file tends to hold them for its other segments
+	// too, so the later fetches ask it last (not never: it may be the
+	// only one with an article). One that then serves a right body is
+	// taken off the list again.
+	foreignHosts   []string
+	foreignHostsMu sync.Mutex
 
 	// Background prefetch
 	prefetchCh     chan int
@@ -271,6 +422,7 @@ func NewSegmentFetcher(
 	for _, idx := range config.Overlay.PatchedSegments(config.OverlayFile) {
 		sf.MarkPatched(idx)
 	}
+	sf.identity.init(cache.GetSegment, cache.SegmentCount())
 
 	// Start fewer prefetch workers than foreground connection slots. Seeky
 	// callers such as ffprobe can jump to the tail while head read-ahead is
@@ -290,23 +442,94 @@ func NewSegmentFetcher(
 // Fetch downloads a segment synchronously, with deduplication.
 // Multiple goroutines calling Fetch for the same segment will share the download.
 func (sf *SegmentFetcher) Fetch(ctx context.Context, segIdx int) error {
-	return verificationReadError(ctx, segIdx, sf.fetch(ctx, segIdx))
-}
-
-// verificationReadError turns a partial not-found (some provider never
-// answered for the article) into a plain read failure for a verification
-// read, which must not take it for a dead segment: the provider that was
-// down, cooling down or over its quota may hold the article. However the
-// read got it - a fresh fetch, a slot another read left Failed, or a shared
-// in-flight fetch - the 430 is not passed on, so nothing above reads it as
-// missing, and fetchWithRetry asks the providers again. The slot itself
-// keeps the 430, so a playback read still pads it.
-func verificationReadError(ctx context.Context, segIdx int, err error) error {
-	if err == nil || !paddingDisabled(ctx) || !nntp.IsPartialNotFound(err) {
+	err := sf.fetch(ctx, segIdx)
+	if sf.padsThisReadOnly(ctx, err) {
 		return err
 	}
-	return fmt.Errorf("segment %d: article not found on the providers that answered, but %s gave no answer: %v",
-		segIdx, strings.Join(nntp.UnaskedProviders(err), ", "), err)
+	if paddingDisabled(ctx) && err != nil && nntp.IsPartialNotFound(err) {
+		// A verification read that got no answer from some provider. The
+		// checker sees only a failed read (noAnswerReadError below), so
+		// tell it why: the import gate then admits the file at once
+		// instead of waiting a minute for a provider that may stay down.
+		// Here, not in fetch, so a read that shared another read's fetch
+		// or met a slot left Failed trips it too.
+		DeadSignalFromContext(ctx).TripPartial()
+	}
+	return noAnswerReadError(segIdx, err)
+}
+
+// noAnswerError is a partial not-found or corrupt copy (some provider gave
+// no answer for the article) as every read but a client's own unbuffered
+// playback gets it. It unwraps to neither the 430 nor the decode error and
+// says a retry can help, so nothing above takes it for a dead segment or a
+// permanent failure: not a verification read's checker, not the DFS
+// downloaders' breaker and re-grab escalation, not a pre-cache burst. The
+// provider that was down, cooling down, over its quota or busy may hold
+// the article.
+type noAnswerError struct{ msg string }
+
+func (e *noAnswerError) Error() string     { return e.msg }
+func (e *noAnswerError) IsRetryable() bool { return true }
+
+// noAnswerReadError turns a partial not-found or corrupt copy into a
+// noAnswerError. However the read got it - a fresh fetch, a slot another
+// read left Failed, or a shared in-flight fetch - the 430 is not passed on,
+// and fetchWithRetry asks the providers again.
+func noAnswerReadError(segIdx int, err error) error {
+	if err == nil || !nntp.IsPartialNotFound(err) {
+		return err
+	}
+	return &noAnswerError{msg: fmt.Sprintf("segment %d: no provider that answered served the article, but %s gave no answer: %v",
+		segIdx, strings.Join(nntp.UnaskedProviders(err), ", "), err)}
+}
+
+// padsThisReadOnly reports whether err is a partial not-found or corrupt
+// copy that this read gets zero-filled in its own buffer (readFromCache)
+// while nothing is recorded or stored: the next read asks the providers
+// again. Only a client's unbuffered playback read (WebDAV) gets it, so the
+// player keeps going; a buffered one (the DFS downloaders, whose bytes go
+// into the durable cache) gets a noAnswerError and retries, and so does
+// every background read. Never for an entry under a sweep probe, nor with
+// playback padding switched off.
+func (sf *SegmentFetcher) padsThisReadOnly(ctx context.Context, err error) bool {
+	if err == nil || !nntp.IsPartialNotFound(err) || !articleUnservable(err) {
+		return false
+	}
+	ov := sf.config.Overlay
+	return ov != nil && !sf.config.PaddingOff &&
+		isPlaybackRead(ctx) && !bufferedPlayback(ctx) && !burstNoFill(ctx) && !copyOut(ctx) &&
+		!ov.IsSweepActive()
+}
+
+// readPads is the set of segments a read zero-fills in its own buffer (see
+// padsThisReadOnly). Safe for EnsureSegmentsConcurrent's workers; a nil set
+// takes nothing.
+type readPads struct {
+	mu   sync.Mutex
+	segs map[int]struct{}
+}
+
+func (r *readPads) add(segIdx int) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.segs == nil {
+		r.segs = make(map[int]struct{})
+	}
+	r.segs[segIdx] = struct{}{}
+	return true
+}
+
+func (r *readPads) has(segIdx int) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.segs[segIdx]
+	return ok
 }
 
 func (sf *SegmentFetcher) fetch(ctx context.Context, segIdx int) error {
@@ -332,6 +555,12 @@ retry:
 				continue // another reader took the slot meanwhile
 			}
 			if err := sf.cache.GetError(segIdx); err != nil {
+				if nntp.IsPartialNotFound(err) {
+					// Some provider gave no answer for it: that is no
+					// result to keep, so this read asks them again.
+					sf.cache.ResetFailed(segIdx)
+					continue
+				}
 				return err
 			}
 			// Failed with no recorded cause is not a result: fetch again
@@ -357,6 +586,12 @@ retry:
 			}
 			if (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) &&
 				ctx.Err() == nil && sf.ctx.Err() == nil {
+				goto retry
+			}
+			// The leader (a read-ahead, a pre-cache burst) found the
+			// article gone but took no overlay decision this read may
+			// take: back to the top, where the Failed slot gets it.
+			if deadForPlayback(ctx, err) {
 				goto retry
 			}
 			return err
@@ -394,6 +629,9 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 
 	// Try to mark as fetching (atomic transition Empty -> Fetching)
 	if !sf.cache.MarkFetching(segIdx) {
+		if sf.lostMarkFetching != nil {
+			sf.lostMarkFetching(segIdx)
+		}
 		// Someone else is fetching or it's already cached
 		state := sf.cache.GetState(segIdx)
 		switch state {
@@ -403,10 +641,29 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 			if sf.recoverFailedForPlayback(ctx, segIdx) {
 				return sf.padUnfit(ctx, segIdx)
 			}
-			return sf.cache.GetError(segIdx)
+			if err := sf.cache.GetError(segIdx); err != nil {
+				return err
+			}
+			// No cause: another read reset the slot to take it (the
+			// reset clears the cause) or it is Failed with none. Either
+			// way nothing is on disk for this read, so a nil here would
+			// pass for fetched data: go again instead.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := sf.ctx.Err(); err != nil {
+				return err
+			}
+			sf.cache.ResetFailed(segIdx)
+			return sf.doFetch(ctx, segIdx)
 		case StateFetching:
-			// Wait for the other fetcher
+			// Wait for the other fetcher. Its article-not-found is not
+			// this read's answer when this read may pad: go again, so
+			// the Failed branch above takes the overlay decision.
 			if err := sf.cache.WaitForSegment(ctx, segIdx); err != nil {
+				if deadForPlayback(ctx, err) {
+					return sf.doFetch(ctx, segIdx)
+				}
 				return err
 			}
 			return sf.padUnfit(ctx, segIdx)
@@ -415,6 +672,18 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 			// Wait for the punch to finish, then retry the fetch into the
 			// released range.
 			if err := sf.cache.WaitForEvictionRelease(ctx, segIdx); err != nil {
+				return err
+			}
+			return sf.doFetch(ctx, segIdx)
+		case StateEmpty:
+			// Another read reset or released the slot after this one's
+			// MarkFetching failed. Going on would download with the slot
+			// still Empty, unowned, so a third read could fetch it too:
+			// go again and take it.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := sf.ctx.Err(); err != nil {
 				return err
 			}
 			return sf.doFetch(ctx, segIdx)
@@ -452,6 +721,13 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 
 	downloadCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	downloadCtx = withPlaybackPriority(downloadCtx)
+	if burstNoFill(ctx) {
+		// Nobody waits on a burst: it may carry the one fetch that measures
+		// a slow primary again (nntp.WithBodyRetest).
+		downloadCtx = nntp.WithBodyRetest(downloadCtx)
+	}
+	bodyIdle := timeout / bodyIdleDivisor
 
 	// Test hook (DECYPHARR_FORCE_MISSING_SEGMENTS): treat this article as
 	// permanently missing without ever touching the network, so E2E tests can
@@ -465,15 +741,42 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 		// ExecuteWithFailover already retries per provider and across providers —
 		// a single call is sufficient.  An outer retry loop would multiply the
 		// total attempts by retries×providers, leading to very long failure times.
+		// A provider that timed out on this segment since its last
+		// success is asked last, so this try starts elsewhere.
+		// So is one that broke off the body earlier in this read; asking
+		// it again waits a growing pause, and stops after
+		// maxBrokenOffTries broken bodies.
+		brokenOff := brokenOffTriesFrom(ctx)
+		avoid := append(sf.timedOutHosts(segIdx), brokenOff.hosts()...)
+		avoid = append(avoid, sf.foreignBodyHosts()...)
 		execStart := time.Now()
-		err = sf.client.ExecuteWithFailover(downloadCtx, func(conn *nntp.Connection) error {
+		err = sf.client.ExecuteWithFailoverAvoiding(downloadCtx, avoid, func(conn *nntp.Connection) (tryErr error) {
 			connStart := time.Now()
-			defer func() { phases.onConn += time.Since(connStart) }()
+			defer func() {
+				took := time.Since(connStart)
+				phases.onConn += took
+				phases.noteTry(conn.Host(), took, tryErr)
+			}()
 
 			stopCancel := context.AfterFunc(downloadCtx, func() {
 				_ = conn.Close()
 			})
 			defer stopCancel()
+
+			host := conn.Host()
+			pause, ok := brokenOff.before(host)
+			if !ok {
+				return &brokenOffCapError{host: host, last: brokenOff.lastErr(host)}
+			}
+			if pause > 0 {
+				t := time.NewTimer(pause)
+				select {
+				case <-t.C:
+				case <-downloadCtx.Done():
+					t.Stop()
+					return downloadCtx.Err()
+				}
+			}
 
 			// Get the segment writer for the disk cache. Making room for it
 			// (StreamWriter's drainOverBudget) is time spent storing.
@@ -485,12 +788,15 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 
 			// Stream the decoded body into the chosen tier.
 			timed := &timedWriter{w: writer}
-			n, meta, err := conn.StreamBodyMeta(messageID, timed)
+			n, meta, err := conn.StreamBodyMetaIdle(messageID, timed, bodyIdle)
 			phases.store += timed.spent
 			if err != nil {
 				writer.Discard()
 				if ctxErr := downloadCtx.Err(); ctxErr != nil {
 					return ctxErr
+				}
+				if nntp.IsBodyBrokenOff(err) {
+					brokenOff.note(host, err)
 				}
 				return err
 			}
@@ -513,14 +819,20 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 			// cleanly. Refuse it before it is committed, as a 430 from this
 			// provider, so failover asks the next one; if none has the right
 			// part it is confirmed missing like any other dead article.
-			if reason := articleMismatch(meta, seg, sf.partNumbersMatched.Load() >= partNumberTrust); reason != "" {
+			reason := articleMismatch(meta, seg, sf.partNumbersMatched.Load() >= partNumberTrust)
+			if reason == "" {
+				reason = identityMismatch(meta, sf.identity.identity(seg))
+			}
+			if reason != "" {
 				writer.Discard()
+				sf.noteForeignBody(host)
 				sf.logger.Debug().
 					Str("component", "fetcher").
+					Str("provider", host).
 					Int("segment", segIdx).
 					Str("reason", reason).
 					Msg("Provider returned a different upload's article; trying the next provider")
-				return nntp.NewForeignArticleError(reason)
+				return nntp.NewForeignArticleError(host, reason)
 			}
 
 			// Commit (updates cache state to StateOnDisk). A body no longer
@@ -539,10 +851,16 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 			if meta != nil && meta.Part > 0 && meta.Part == int64(seg.Number) && sf.partNumbersMatched.Load() < partNumberTrust {
 				sf.partNumbersMatched.Add(1)
 			}
+			sf.identity.observe(meta, seg)
+			sf.noteRightBody(host)
 
 			return nil
 		})
 		phases.exec = time.Since(execStart)
+		// A stored message ID that cannot be sent (white space or a
+		// control character, from a record stored before NZB IDs were
+		// cleaned) is missing, for this segment only.
+		err = nntp.BadMessageIDAsNotFound(err)
 	}
 	sf.noteSlowFetch(ctx, segIdx, phases, err)
 
@@ -564,6 +882,13 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 		// starts over. That is what let one article wedge a whole file for
 		// 55 minutes (Grant S04E10) while other offsets read in under 1.5s.
 		err = sf.escalateTimeoutStreak(ctx, segIdx, err, timeout)
+
+		// A provider this read stopped asking: the read gets the broken
+		// body's own error, as it did when that provider was asked again.
+		var capped *brokenOffCapError
+		if errors.As(err, &capped) && capped.last != nil {
+			err = capped.last
+		}
 
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			sf.cache.ReleaseFetching(segIdx)
@@ -608,6 +933,27 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 					Int("segment", segIdx).
 					Strs("unasked", nntp.UnaskedProviders(err)).
 					Msg("segment not padded: entry under sweep probe")
+			} else if nntp.IsPartialNotFound(err) {
+				// Some provider gave no answer (down, busy, hung up,
+				// cooling down): it may hold the article. A PAR2 patch is
+				// the segment's real bytes and is served; otherwise nothing
+				// is decided - no dead record, no repair, no pad in the
+				// slot - and the slot is left Failed so the next read asks
+				// the providers again. A client's own playback read pads in
+				// its buffer only (padsThisReadOnly, readFromCache).
+				if patch, ok := sf.config.Overlay.PatchBytes(sf.config.OverlayFile, segIdx); ok &&
+					sf.putOverlayPatch(segIdx, patch, nntp.DescribeOutcomes(nntp.FailoverOutcomes(err))) {
+					sf.clearDownloadTimeout(segIdx)
+					sf.stats.Downloads.Add(1)
+					return nil
+				}
+				sf.logger.Debug().
+					Str("component", "fetcher").
+					Str("entry", sf.config.Overlay.NzbID()).
+					Str("file", sf.config.OverlayFile).
+					Int("segment", segIdx).
+					Strs("unasked", nntp.UnaskedProviders(err)).
+					Msg("segment not recorded: a provider gave no answer")
 			} else if sf.handleConfirmedMissing(ctx, segIdx, messageID, nntp.DescribeOutcomes(nntp.FailoverOutcomes(err))) {
 				// The slot now holds patch/pad bytes and is OnDisk, so the
 				// streak that may have brought us here is spent.
@@ -774,7 +1120,9 @@ func (sf *SegmentFetcher) recoverFailedForPlayback(ctx context.Context, segIdx i
 		return false
 	}
 	cached := sf.cache.GetError(segIdx)
-	if cached == nil || !articleUnservable(cached) {
+	// A partial answer is not an established absence: the provider that
+	// gave none may hold it, so fetch asks again instead.
+	if cached == nil || !articleUnservable(cached) || nntp.IsPartialNotFound(cached) {
 		return false
 	}
 	seg := sf.cache.GetSegment(segIdx)
@@ -791,6 +1139,18 @@ func (sf *SegmentFetcher) recoverFailedForPlayback(ctx context.Context, segIdx i
 	}
 	sf.cache.MarkFailed(segIdx, cached)
 	return false
+}
+
+// deadForPlayback reports whether err, which a playback read got while it
+// waited for a slot another fetch held (a read-ahead or pre-cache burst
+// past the pad caps, which does not pad), is an established absence the
+// overlay decides for this read, as recoverFailedForPlayback does for a
+// slot left Failed. Passing the other fetch's 430 on failed the viewer's
+// first read over a newly dead article, and on the DFS mount opened the
+// file's circuit breaker. A partial answer is no absence: fetch asks again.
+func deadForPlayback(ctx context.Context, err error) bool {
+	return err != nil && ctx.Err() == nil && isPlaybackRead(ctx) &&
+		articleUnservable(err) && !nntp.IsPartialNotFound(err)
 }
 
 // MarkPatched records that the overlay now holds a PAR2 patch for segIdx.
@@ -971,6 +1331,12 @@ func (sf *SegmentFetcher) prefetchOne(segIdx int) {
 // usually just confirms cache presence. fetchWithRetry keeps a single
 // transient segment failure from tearing down the whole stream.
 func (sf *SegmentFetcher) EnsureSegments(ctx context.Context, startSeg, endSeg int) error {
+	return sf.ensureSegments(ctx, startSeg, endSeg, nil)
+}
+
+// ensureSegments is EnsureSegments; a segment this read zero-fills in its
+// own buffer (padsThisReadOnly) goes into pads instead of failing the read.
+func (sf *SegmentFetcher) ensureSegments(ctx context.Context, startSeg, endSeg int, pads *readPads) error {
 	for i := startSeg; i <= endSeg; i++ {
 		state := sf.cache.GetState(i)
 		if state == StateOnDisk {
@@ -981,6 +1347,9 @@ func (sf *SegmentFetcher) EnsureSegments(ctx context.Context, startSeg, endSeg i
 			continue
 		}
 		if err := sf.fetchWithRetry(ctx, i); err != nil {
+			if sf.padsThisReadOnly(ctx, err) && pads.add(i) {
+				continue
+			}
 			return err
 		}
 	}
@@ -1003,6 +1372,12 @@ func (sf *SegmentFetcher) EnsureSegments(ctx context.Context, startSeg, endSeg i
 // error or the caller's ctx error - is returned, and the rest of the
 // window is still probed.
 func (sf *SegmentFetcher) EnsureSegmentsConcurrent(ctx context.Context, startSeg, endSeg int) error {
+	return sf.ensureSegmentsConcurrent(ctx, startSeg, endSeg, nil)
+}
+
+// ensureSegmentsConcurrent is EnsureSegmentsConcurrent with ensureSegments'
+// pads.
+func (sf *SegmentFetcher) ensureSegmentsConcurrent(ctx context.Context, startSeg, endSeg int, pads *readPads) error {
 	var needed []int
 	// padErr is a cached slot this read may not use (another read's pad):
 	// a dead segment already known, returned ahead of any fetch error once
@@ -1058,7 +1433,11 @@ func (sf *SegmentFetcher) EnsureSegmentsConcurrent(ctx context.Context, startSeg
 					record(err)
 					return
 				}
-				record(sf.fetchWithRetry(ctx, idx))
+				err := sf.fetchWithRetry(ctx, idx)
+				if sf.padsThisReadOnly(ctx, err) && pads.add(idx) {
+					continue
+				}
+				record(err)
 			}
 		}()
 	}
@@ -1070,6 +1449,109 @@ func (sf *SegmentFetcher) EnsureSegmentsConcurrent(ctx context.Context, startSeg
 	return firstErr
 }
 
+// maxBrokenOffTries is how many times one read asks the same provider for a
+// segment whose body that provider keeps breaking off (222, part of the
+// body, then a hang-up). brokenOffPause is the pause before the second try
+// and doubles for each one after it. Another provider is asked at once.
+const (
+	maxBrokenOffTries = 3
+	brokenOffPause    = 200 * time.Millisecond
+)
+
+// brokenOffTries is, for one read of one segment, how many bodies each
+// provider broke off. Shared by the fetches of that read (fetchWithRetry's
+// attempts and the failover tries inside each one); safe for concurrent use.
+type brokenOffTries struct {
+	mu     sync.Mutex
+	byHost map[string]int
+	last   map[string]error
+	capped bool
+}
+
+type brokenOffKey struct{}
+
+// withBrokenOffTries gives ctx a fresh brokenOffTries for one read of one
+// segment.
+func withBrokenOffTries(ctx context.Context) (context.Context, *brokenOffTries) {
+	t := &brokenOffTries{}
+	return context.WithValue(ctx, brokenOffKey{}, t), t
+}
+
+// brokenOffTriesFrom returns the read's record, or a new one that lasts one
+// fetch when the caller did not start one.
+func brokenOffTriesFrom(ctx context.Context) *brokenOffTries {
+	if t, ok := ctx.Value(brokenOffKey{}).(*brokenOffTries); ok && t != nil {
+		return t
+	}
+	return &brokenOffTries{}
+}
+
+// before says how long to wait before asking host again, and false once
+// host has broken off maxBrokenOffTries bodies in this read.
+func (t *brokenOffTries) before(host string) (time.Duration, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := t.byHost[host]
+	if n >= maxBrokenOffTries {
+		t.capped = true
+		return 0, false
+	}
+	if n == 0 {
+		return 0, true
+	}
+	return brokenOffPause << (n - 1), true
+}
+
+func (t *brokenOffTries) note(host string, err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.byHost == nil {
+		t.byHost = make(map[string]int)
+		t.last = make(map[string]error)
+	}
+	t.byHost[host]++
+	t.last[host] = err
+}
+
+// hosts lists the providers that broke off a body in this read, for the
+// next fetch to ask last.
+func (t *brokenOffTries) hosts() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var hs []string
+	for h := range t.byHost {
+		hs = append(hs, h)
+	}
+	slices.Sort(hs)
+	return hs
+}
+
+func (t *brokenOffTries) lastErr(host string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.last[host]
+}
+
+func (t *brokenOffTries) wasCapped() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.capped
+}
+
+// brokenOffCapError is the answer, without asking, for a provider that has
+// broken off maxBrokenOffTries bodies of the segment in this read. It does
+// not unwrap to the provider's connection error, so the failover call does
+// not close the connection and dial again: it stops at once. doFetch
+// hands the read the provider's last error in its place.
+type brokenOffCapError struct {
+	host string
+	last error
+}
+
+func (e *brokenOffCapError) Error() string {
+	return fmt.Sprintf("%s broke off the body %d times in this read; not asked again: %v", e.host, maxBrokenOffTries, e.last)
+}
+
 // fetchWithRetry fetches a single segment, retrying transient failures so a
 // momentary provider hiccup or stall does not tear down the whole stream.
 // Permanent failures (article-not-found) and cancellations return immediately.
@@ -1078,6 +1560,7 @@ func (sf *SegmentFetcher) fetchWithRetry(ctx context.Context, segIdx int) error 
 	if maxAttempts < 1 {
 		maxAttempts = 3
 	}
+	ctx, brokenOff := withBrokenOffTries(ctx)
 
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -1101,8 +1584,13 @@ func (sf *SegmentFetcher) fetchWithRetry(ctx context.Context, segIdx int) error 
 		}
 		lastErr = err
 
-		// Don't retry permanent errors or cancellations.
-		if nntp.IsArticleNotFoundError(err) || ctx.Err() != nil || sf.ctx.Err() != nil {
+		// Don't retry permanent errors or cancellations, nor a partial
+		// answer this read pads in its buffer (a corrupt one is no 430):
+		// the next read asks the providers again.
+		// Nor a provider this read has stopped asking: it broke off the
+		// body every time it was asked.
+		if nntp.IsArticleNotFoundError(err) || sf.padsThisReadOnly(ctx, err) || ctx.Err() != nil || sf.ctx.Err() != nil ||
+			brokenOff.wasCapped() {
 			return err
 		}
 	}

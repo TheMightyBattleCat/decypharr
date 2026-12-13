@@ -2,6 +2,7 @@ package strm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -11,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/rs/zerolog"
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -27,6 +29,8 @@ type Reconciler struct {
 	openStream func(context.Context, *storage.Entry, string) (io.ReadCloser, error)
 	logger     zerolog.Logger
 	sweepMu    sync.Mutex
+	// outside holds the targets already reported as leaving strm.path.
+	outside sync.Map
 }
 
 // NewReconciler creates the export service with its storage and stream source.
@@ -60,6 +64,24 @@ func entryDir(cfg *config.Config, entry *storage.Entry) string {
 	return filepath.Join(cfg.Strm.Path, entry.GetFolder())
 }
 
+// insideRoot reports whether path stays within the export tree at root. Entry
+// and file names come from the poster and may hold "..".
+func insideRoot(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// exportable is insideRoot that logs a refused target, once per target.
+func (s *Reconciler) exportable(root, target string) bool {
+	if insideRoot(root, target) {
+		return true
+	}
+	if _, seen := s.outside.LoadOrStore(target, struct{}{}); !seen {
+		s.logger.Warn().Str("target", target).Msg("strm: name leads outside strm.path, not exported")
+	}
+	return false
+}
+
 // desired returns the .strm files and sidecar downloads an entry should have.
 func (s *Reconciler) desired(entry *storage.Entry) ([]strmTarget, []*storage.File) {
 	cfg := config.Get()
@@ -72,8 +94,12 @@ func (s *Reconciler) desired(entry *storage.Entry) ([]strmTarget, []*storage.Fil
 	for _, f := range entry.GetActiveFiles() {
 		switch {
 		case utils.IsVideoFile(f.Name):
+			path := filepath.Join(dir, FileName(f.Name, cfg.Strm.KeepMediaExtension))
+			if !s.exportable(cfg.Strm.Path, path) {
+				continue
+			}
 			targets = append(targets, strmTarget{
-				path:    filepath.Join(dir, FileName(f.Name, cfg.Strm.KeepMediaExtension)),
+				path:    path,
 				content: FileURL(base, cfg.Strm.Secret, entry.InfoHash, f.ID, f.Name),
 			})
 		case cfg.Strm.SidecarsEnabled() && IsSidecar(f.Name) && f.Size > 0 && f.Size <= maxSidecar:
@@ -179,7 +205,11 @@ func (s *Reconciler) removeStale(entry *storage.Entry, targets []strmTarget, rep
 }
 
 func (s *Reconciler) syncSidecar(ctx context.Context, entry *storage.Entry, file *storage.File, rep *Report) {
-	dest := filepath.Join(entryDir(config.Get(), entry), file.Name)
+	cfg := config.Get()
+	dest := filepath.Join(entryDir(cfg, entry), file.Name)
+	if !s.exportable(cfg.Strm.Path, dest) {
+		return
+	}
 	if fi, err := os.Stat(dest); err == nil && fi.Size() == file.Size {
 		return
 	}
@@ -222,7 +252,8 @@ func (s *Reconciler) downloadSidecar(ctx context.Context, entry *storage.Entry, 
 // Sweep reconciles the whole export tree: every entry's folder is synced,
 // then any .strm left in the tree that is ours but no longer desired —
 // deleted entries, renamed files, stale folder names — is removed, pruning
-// directories that become empty.
+// directories that become empty. Entries stored or renamed while the sweep
+// runs are judged by what storage holds at the time of the removal.
 func (s *Reconciler) Sweep(ctx context.Context) (*Report, error) {
 	cfg := config.Get()
 	if !cfg.Strm.Active() {
@@ -266,6 +297,9 @@ func (s *Reconciler) Sweep(ctx context.Context) (*Report, error) {
 		return ctx.Err()
 	})
 	for _, path := range stale {
+		if !s.isStale(path) {
+			continue
+		}
 		if err := os.Remove(path); err != nil {
 			rep.addError(err)
 			continue
@@ -275,6 +309,32 @@ func (s *Reconciler) Sweep(ctx context.Context) (*Report, error) {
 	}
 
 	return rep, nil
+}
+
+// isStale reports whether the .strm at path is ours and no longer wanted. The
+// sweep's entry list may be old by now (imports and renames sync on their own
+// goroutines), so the file and its entry are read again here. A lookup that
+// fails for any reason but a missing key proves nothing, and the file stays.
+func (s *Reconciler) isStale(path string) bool {
+	content, err := readStrm(path)
+	if err != nil {
+		return false
+	}
+	infohash, _, ok := ParseURL(content)
+	if !ok {
+		return false
+	}
+	entry, err := s.storage.Get(infohash)
+	if err != nil {
+		return errors.Is(err, appendstore.ErrKeyNotFound)
+	}
+	targets, _ := s.desired(entry)
+	for _, t := range targets {
+		if t.path == path {
+			return false
+		}
+	}
+	return true
 }
 
 // SweepAsync runs a background sweep — the regenerate, config-change, and
@@ -303,18 +363,22 @@ func (s *Reconciler) SweepAsync(reason string) {
 
 // RemoveEntryAsync deletes an entry's .strm files right after the entry is
 // deleted, so its folder doesn't linger until the next sweep. Only files
-// carrying the entry's infohash are removed.
+// carrying the entry's infohash are removed. It also clears the old folder
+// of an entry that was renamed: pass the record as it was before the rename.
 func (s *Reconciler) RemoveEntryAsync(entry *storage.Entry) {
 	cfg := config.Get()
 	if !cfg.Strm.Active() {
 		return
 	}
-	go removeEntry(cfg, entry)
+	go s.removeEntry(cfg, entry)
 }
 
 // removeEntry is the work RemoveEntryAsync runs in the background.
-func removeEntry(cfg *config.Config, entry *storage.Entry) {
+func (s *Reconciler) removeEntry(cfg *config.Config, entry *storage.Entry) {
 	dir := entryDir(cfg, entry)
+	if !insideRoot(cfg.Strm.Path, dir) {
+		return
+	}
 	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".strm") {
 			return nil
@@ -329,13 +393,48 @@ func removeEntry(cfg *config.Config, entry *storage.Entry) {
 		return nil
 	})
 	// Sidecars carry no signature; remove them by name while we still
-	// know the entry's file list.
+	// know the entry's file list, except a name another stored entry in
+	// the same folder still has (a re-grab under the same name).
+	var sidecars []string
 	for _, f := range entry.Files {
-		if IsSidecar(f.Name) {
-			_ = os.Remove(filepath.Join(dir, f.Name))
+		if f != nil && IsSidecar(f.Name) {
+			sidecars = append(sidecars, f.Name)
+		}
+	}
+	if len(sidecars) > 0 {
+		shared, err := s.folderTwinFiles(entry)
+		if err != nil {
+			s.logger.Warn().Err(err).Str("entry", entry.Name).Msg("strm: kept the sidecars, the store could not be read")
+			sidecars = nil
+		}
+		for _, name := range sidecars {
+			path := filepath.Join(dir, name)
+			if _, ok := shared[name]; !ok && insideRoot(cfg.Strm.Path, path) {
+				_ = os.Remove(path)
+			}
 		}
 	}
 	pruneEmptyDirs(dir, cfg.Strm.Path)
+}
+
+// folderTwinFiles returns the file names, not deleted, that stored entries
+// other than entry have in entry's export folder. It reads every entry: the
+// name index keeps one row per file name, so it can miss a twin's file.
+func (s *Reconciler) folderTwinFiles(entry *storage.Entry) (map[string]struct{}, error) {
+	folder := entry.GetFolder()
+	names := make(map[string]struct{})
+	err := s.storage.ForEach(func(e *storage.Entry) error {
+		if e.InfoHash == entry.InfoHash || e.GetFolder() != folder {
+			return nil
+		}
+		for name, f := range e.Files {
+			if f != nil && !f.Deleted {
+				names[name] = struct{}{}
+			}
+		}
+		return nil
+	})
+	return names, err
 }
 
 // pruneEmptyDirs removes empty directories from dir up to (excluding) root.

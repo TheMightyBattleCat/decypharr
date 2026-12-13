@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"slices"
@@ -38,6 +39,8 @@ func main() {
 	// GetReader port from environment variable or use default
 	port := cmp.Or(os.Getenv("QBIT_PORT"), cfg.Port)
 
+	host := dialHost(cfg.BindAddress)
+
 	// Initialize status
 	status := HealthStatus{
 		QbitAPI:       false,
@@ -58,10 +61,10 @@ func main() {
 	baseUrl := cmp.Or(cfg.URLBase, "/")
 	auth := cfg.GetAuth()
 
-	status.QbitAPI = checkQbitAPI(ctx, client, baseUrl, port, auth, cfg.UseAuth)
-	status.WebUI = checkWebUI(ctx, client, baseUrl, port, auth, cfg.UseAuth)
+	status.QbitAPI = checkQbitAPI(ctx, client, host, baseUrl, port, auth, cfg.UseAuth)
+	status.WebUI = checkWebUI(ctx, client, host, baseUrl, port, auth, cfg.UseAuth)
 	// WebDAV is not served when it is disabled, so it cannot fail the check.
-	status.WebDAVService = cfg.DisableWebDav || checkBaseWebdav(ctx, client, baseUrl, port, cfg)
+	status.WebDAVService = cfg.DisableWebDav || checkBaseWebdav(ctx, client, host, baseUrl, port, cfg)
 	// Determine overall status
 	// Consider the application healthy if core services are running
 	status.OverallStatus = status.QbitAPI && status.WebUI && status.WebDAVService
@@ -80,8 +83,8 @@ func main() {
 	os.Exit(1)
 }
 
-func checkQbitAPI(ctx context.Context, client *http.Client, baseUrl, port string, auth *config.Auth, authMayBeRequired bool) bool {
-	url := localURL(port, baseUrl, "api/v2/app/version")
+func checkQbitAPI(ctx context.Context, client *http.Client, host, baseUrl, port string, auth *config.Auth, authMayBeRequired bool) bool {
+	url := localURL(host, port, baseUrl, "api/v2/app/version")
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return false
@@ -97,8 +100,8 @@ func checkQbitAPI(ctx context.Context, client *http.Client, baseUrl, port string
 	return isHealthyStatus(resp.StatusCode, authMayBeRequired, http.StatusOK)
 }
 
-func checkWebUI(ctx context.Context, client *http.Client, baseUrl, port string, auth *config.Auth, authMayBeRequired bool) bool {
-	req, err := http.NewRequestWithContext(ctx, "GET", localURL(port, baseUrl, "version"), nil)
+func checkWebUI(ctx context.Context, client *http.Client, host, baseUrl, port string, auth *config.Auth, authMayBeRequired bool) bool {
+	req, err := http.NewRequestWithContext(ctx, "GET", localURL(host, port, baseUrl, "version"), nil)
 	if err != nil {
 		return false
 	}
@@ -113,8 +116,8 @@ func checkWebUI(ctx context.Context, client *http.Client, baseUrl, port string, 
 	return isHealthyStatus(resp.StatusCode, authMayBeRequired, http.StatusOK) || isRedirect(resp.StatusCode)
 }
 
-func checkBaseWebdav(ctx context.Context, client *http.Client, baseUrl, port string, cfg *config.Config) bool {
-	url := localURL(port, baseUrl, "webdav/")
+func checkBaseWebdav(ctx context.Context, client *http.Client, host, baseUrl, port string, cfg *config.Config) bool {
+	url := localURL(host, port, baseUrl, "webdav/")
 	req, err := http.NewRequestWithContext(ctx, "PROPFIND", url, nil)
 	if err != nil {
 		return false
@@ -130,19 +133,33 @@ func checkBaseWebdav(ctx context.Context, client *http.Client, baseUrl, port str
 	return isHealthyStatus(resp.StatusCode, authMayBeRequired, http.StatusOK, http.StatusCreated, http.StatusMultiStatus)
 }
 
-func localURL(port, baseUrl, endpoint string) string {
+// dialHost is where the server can be reached from this machine: the
+// address it is bound to, or localhost when it listens on every address.
+// An IPv6 address may be given with or without brackets, as the server
+// accepts it.
+func dialHost(bindAddress string) string {
+	host := strings.TrimSuffix(strings.TrimPrefix(bindAddress, "["), "]")
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		return "localhost"
+	}
+	return host
+}
+
+func localURL(host, port, baseUrl, endpoint string) string {
 	base := strings.Trim(baseUrl, "/")
 	endpoint = strings.TrimLeft(endpoint, "/")
+	// A URL writes the % before the zone of a link-local address as %25.
+	root := "http://" + net.JoinHostPort(strings.Replace(host, "%", "%25", 1), port)
 
 	switch {
 	case base == "" && endpoint == "":
-		return fmt.Sprintf("http://localhost:%s/", port)
+		return root + "/"
 	case base == "":
-		return fmt.Sprintf("http://localhost:%s/%s", port, endpoint)
+		return fmt.Sprintf("%s/%s", root, endpoint)
 	case endpoint == "":
-		return fmt.Sprintf("http://localhost:%s/%s/", port, base)
+		return fmt.Sprintf("%s/%s/", root, base)
 	default:
-		return fmt.Sprintf("http://localhost:%s/%s/%s", port, base, endpoint)
+		return fmt.Sprintf("%s/%s/%s", root, base, endpoint)
 	}
 }
 

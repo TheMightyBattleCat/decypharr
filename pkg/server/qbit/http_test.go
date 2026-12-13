@@ -20,7 +20,10 @@ func TestHandleLoginAlwaysReturnsSID(t *testing.T) {
 	t.Cleanup(config.Reset)
 	config.Get().UseAuth = false
 
-	mgr := manager.New()
+	mgr, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		if err := mgr.Stop(); err != nil {
 			t.Error(err)

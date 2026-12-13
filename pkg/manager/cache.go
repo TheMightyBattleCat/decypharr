@@ -2,7 +2,9 @@ package manager
 
 import (
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
 	"golang.org/x/sync/singleflight"
@@ -10,10 +12,73 @@ import (
 
 const (
 	torrentEntryCachePrefix = "torrent::"
+
+	// mountRefreshDelay is how long a store change waits before the mount is
+	// refreshed, so a burst of writes costs one refresh.
+	mountRefreshDelay = 2 * time.Second
 )
 
 func (m *Manager) initEntryCache() {
-	m.entry = NewEntryCache(m)
+	cache := NewEntryCache(m)
+	m.entry = cache
+	if m.storage == nil {
+		return
+	}
+	refresh := &mountRefresher{refresh: func() {
+		if m.mountManager == nil {
+			return
+		}
+		if err := m.RefreshMount(); err != nil {
+			m.logger.Warn().Err(err).Msg("Mount refresh after a library change failed")
+		}
+	}}
+	m.mountRefresh = refresh
+	m.storage.OnEntryChange(func() {
+		cache.InvalidateAll()
+		refresh.schedule()
+	})
+}
+
+// mountRefresher runs refresh once, mountRefreshDelay after the first of a
+// burst of schedule calls. Later calls do not push it back, so a long run of
+// writes cannot postpone it for ever.
+type mountRefresher struct {
+	refresh func()
+
+	mu      sync.Mutex
+	timer   *time.Timer
+	stopped bool
+}
+
+func (r *mountRefresher) schedule() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped || r.timer != nil {
+		return
+	}
+	r.timer = time.AfterFunc(mountRefreshDelay, func() {
+		r.mu.Lock()
+		r.timer = nil
+		stopped := r.stopped
+		r.mu.Unlock()
+		if !stopped {
+			r.refresh()
+		}
+	})
+}
+
+// stop cancels a pending refresh and ignores later schedule calls.
+func (r *mountRefresher) stop() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopped = true
+	if r.timer != nil {
+		r.timer.Stop()
+		r.timer = nil
+	}
 }
 
 type EntryCacheItem struct {
@@ -65,9 +130,7 @@ func (e *EntryCache) _refreshEntry(name string) EntryCacheItem {
 			current:  current,
 			children: children,
 		}
-		if e.generation.Load() == generation {
-			e.entries.Store(name, item)
-		}
+		e.store(name, item, generation)
 		return item
 	}
 
@@ -77,10 +140,22 @@ func (e *EntryCache) _refreshEntry(name string) EntryCacheItem {
 		current:  current,
 		children: children,
 	}
-	if e.generation.Load() == generation {
-		e.entries.Store(name, item)
-	}
+	e.store(name, item, generation)
 	return item
+}
+
+// store keeps item unless the cache was invalidated since generation was read.
+// The check is repeated after the write: an invalidation can land between the
+// first check and the write. refreshEntry's singleflight keeps a second refresh
+// of the same name from storing meanwhile.
+func (e *EntryCache) store(name string, item EntryCacheItem, generation uint64) {
+	if e.generation.Load() != generation {
+		return
+	}
+	e.entries.Store(name, item)
+	if e.generation.Load() != generation {
+		e.entries.Delete(name)
+	}
 }
 
 // InvalidateAll clears cached entries. Reads rebuild them on demand.

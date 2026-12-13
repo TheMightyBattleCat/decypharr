@@ -2,14 +2,17 @@ package qbit
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/arr"
+	"github.com/sirrobot01/decypharr/pkg/manager"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
@@ -31,9 +34,15 @@ func (q *QBit) handleLogin(w http.ResponseWriter, r *http.Request) {
 	cookie := &http.Cookie{
 		Name:     "SID",
 		Value:    sid,
-		Path:     "/",
+		Path:     utils.CookiePath(config.Get().URLBase),
 		HttpOnly: true,
+		Secure:   utils.RequestIsHTTPS(r),
 		SameSite: http.SameSiteStrictMode,
+	}
+	// Under a URL base, expire the SID an earlier version set on "/". It goes
+	// first: a client that keeps one value per name must end with the new one.
+	if _, err := r.Cookie("SID"); err == nil && cookie.Path != "/" {
+		http.SetCookie(w, &http.Cookie{Name: "SID", Path: "/", MaxAge: -1})
 	}
 	http.SetCookie(w, cookie)
 	_, _ = w.Write([]byte("Ok."))
@@ -81,6 +90,8 @@ func (q *QBit) handleTorrentsInfo(w http.ResponseWriter, r *http.Request) {
 
 	// Convert hashes to filter function
 	torrents := q.manager.Queue().ListFilter(category, config.ProtocolTorrent, storage.TorrentState(state), hashes, "added_on", false)
+	// The Arr knows only a multi-season pack's own torrent, not its seasons'.
+	torrents = slices.DeleteFunc(torrents, manager.IsSplitSeason)
 	qbitTorrents := make([]Torrent, len(torrents))
 	for i, t := range torrents {
 		qbitTorrents[i] = convertToQBitTorrentTorrent(t)
@@ -129,6 +140,14 @@ func (q *QBit) handleTorrentsAdd(w http.ResponseWriter, r *http.Request) {
 	if _arr == nil {
 		// Arr is not in context
 		_arr = arr.New(category, "", "", false, nil, "", "")
+	}
+	// The category is joined onto download_folder: "", ".", ".." or a name
+	// with a separator would put the torrent in download_folder itself or
+	// outside it.
+	if !utils.IsPathElement(_arr.Name) {
+		q.logger.Warn().Str("category", _arr.Name).Msg("Refusing an add whose category is not one folder name")
+		http.Error(w, fmt.Sprintf("invalid category %q: it must be one folder name", _arr.Name), http.StatusBadRequest)
+		return
 	}
 	atleastOne := false
 
@@ -259,7 +278,7 @@ func (q *QBit) handleTorrentRecheck(w http.ResponseWriter, r *http.Request) {
 
 func (q *QBit) handleCategories(w http.ResponseWriter, r *http.Request) {
 	var categories = map[string]TorrentCategory{}
-	for _, cat := range q.categories {
+	for _, cat := range q.categoryList() {
 		path := filepath.Join(q.downloadFolder, cat)
 		categories[cat] = TorrentCategory{
 			Name:     cat,
@@ -282,7 +301,9 @@ func (q *QBit) handleCreateCategory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	q.mu.Lock()
 	q.categories = append(q.categories, name)
+	q.mu.Unlock()
 
 	utils.JSONResponse(w, nil, http.StatusOK)
 }
@@ -312,15 +333,20 @@ func (q *QBit) handleTorrentFiles(w http.ResponseWriter, r *http.Request) {
 func (q *QBit) handleSetCategory(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	category := getCategory(ctx)
-	hashes := getHashes(ctx)
-	var filterFunc func(t *storage.Entry) bool
-
+	// The queue is shared by every Arr and both protocols, so only the named
+	// torrents may change.
 	hashSet := make(map[string]bool)
-	if len(hashes) > 0 {
-		for _, h := range hashes {
-			hashSet[h] = true
+	for _, h := range getHashes(ctx) {
+		if h != "" {
+			hashSet[strings.ToLower(h)] = true
 		}
-
+	}
+	if len(hashSet) == 0 {
+		http.Error(w, "No hashes provided", http.StatusBadRequest)
+		return
+	}
+	filterFunc := func(t *storage.Entry) bool {
+		return t.Protocol == config.ProtocolTorrent && hashSet[strings.ToLower(t.InfoHash)]
 	}
 
 	updateFunc := func(t *storage.Entry) bool {
@@ -379,7 +405,7 @@ func (q *QBit) handleRemoveTorrentTags(w http.ResponseWriter, r *http.Request) {
 }
 
 func (q *QBit) handleGetTags(w http.ResponseWriter, r *http.Request) {
-	utils.JSONResponse(w, q.Tags, http.StatusOK)
+	utils.JSONResponse(w, q.tagList(), http.StatusOK)
 }
 
 func (q *QBit) handleCreateTags(w http.ResponseWriter, r *http.Request) {

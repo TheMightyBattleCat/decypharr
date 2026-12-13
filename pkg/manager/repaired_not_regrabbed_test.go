@@ -27,6 +27,11 @@ func TestHandleAutoDamageDoesNotRegrabFullyPatchedFailedFile(t *testing.T) {
 	off := false
 	cfg.Repair.Par2Repair = &off // the quadrant par2Usable=false lands in
 	t.Cleanup(func() { cfg.Repair.Par2Repair = prevPar2 })
+	// Automatic repair runs only with repair and Auto-repair on.
+	repairEnabled(t)
+	prevAuto := cfg.Repair.AutoRepair
+	cfg.Repair.AutoRepair = true
+	t.Cleanup(func() { cfg.Repair.AutoRepair = prevAuto })
 
 	store, err := overlay.NewStore(t.TempDir(), zerolog.Nop())
 	if err != nil {

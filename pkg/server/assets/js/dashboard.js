@@ -289,13 +289,13 @@ class TorrentDashboard {
                     <td>
                         <label class="cursor-pointer">
                             <input type="checkbox" class="checkbox checkbox-sm checkbox-primary torrent-select"
-                                   data-hash="${torrent.info_hash}" ${isSelected ? 'checked' : ''}>
+                                   data-hash="${this.escapeAttr(torrent.info_hash)}" ${isSelected ? 'checked' : ''}>
                         </label>
                     </td>
                     <td>
                         <div class="flex flex-col">
                             <span class="font-medium">${this.escapeHtml(torrent.name)}</span>
-                            <span class="text-xs text-base-content/60 font-mono">${torrent.info_hash.substring(0, 8)}...</span>
+                            <span class="text-xs text-base-content/60 font-mono">${this.escapeHtml(torrent.info_hash.substring(0, 8))}...</span>
                         </div>
                     </td>
                     <td>
@@ -489,9 +489,19 @@ class TorrentDashboard {
             const url = `/api/torrents?hashes=${hashes}&removeFromDebrid=${removeFromDebrid}`;
             const response = await window.decypharrUtils.fetcher(url, {method: 'DELETE'});
 
-            if (!response.ok) throw new Error('Failed to delete items');
+            // The answer lists the ids deleted and those that failed; the
+            // 500 (every id failed) carries the same lists.
+            let result = null;
+            try { result = await response.json(); } catch (e) { /* no lists */ }
+            const failed = result && Array.isArray(result.failed) ? result.failed.length : 0;
+            const deleted = result && Array.isArray(result.deleted) ? result.deleted.length : 0;
+            if (!response.ok && !result) throw new Error('Failed to delete items');
 
-            window.decypharrUtils.createToast(`Deleted ${this.state.selectedEntries.size} items successfully`);
+            if (failed > 0) {
+                window.decypharrUtils.createToast(`Deleted ${deleted} items, ${failed} failed (see the log)`, 'error');
+            } else {
+                window.decypharrUtils.createToast(`Deleted ${deleted} items successfully`);
+            }
             this.state.selectedEntries.clear();
             this.loadTorrents();
         } catch (error) {

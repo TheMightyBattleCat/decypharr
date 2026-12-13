@@ -5,12 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/logger"
+	"github.com/sirrobot01/decypharr/internal/nntp"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/hearsay"
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -28,6 +29,10 @@ func (m *Manager) AddNewNZB(ctx context.Context, req *ImportRequest) (string, er
 	}
 	if req.Arr == nil {
 		return "", fmt.Errorf("arr is required")
+	}
+	savePath, err := entrySavePath(req.DownloadFolder, req.Arr.Name)
+	if err != nil {
+		return "", err
 	}
 
 	m.logger.Info().
@@ -50,7 +55,7 @@ func (m *Manager) AddNewNZB(ctx context.Context, req *ImportRequest) (string, er
 		Protocol:         config.ProtocolNZB,
 		Magnet:           stagedPath,
 		Category:         req.Arr.Name,
-		SavePath:         filepath.Join(req.DownloadFolder, req.Arr.Name),
+		SavePath:         savePath,
 		Status:           debridTypes.TorrentStatusQueued,
 		State:            storage.EntryStateDownloading,
 		Progress:         0,
@@ -77,8 +82,7 @@ func (m *Manager) AddNewNZB(ctx context.Context, req *ImportRequest) (string, er
 	job.Entry = entry
 	if err := m.SubmitJob(job); err != nil {
 		m.usenet.RemoveStagedNZB(stagedPath)
-		entry.MarkAsError(err)
-		_ = m.queue.Update(entry)
+		_ = m.failEntry(entry, err)
 		return "", fmt.Errorf("failed to queue NZB: %w", err)
 	}
 	return req.Id, nil
@@ -96,6 +100,11 @@ const (
 	// nzbProviderWaitCap bounds the wait of a queued NZB whose parse no
 	// provider can take (see nzbProviderWaitDelay).
 	nzbProviderWaitCap = 15 * time.Minute
+	// nzbPartialWaitBound bounds how long a queued NZB keeps waiting while
+	// its parse ends in a partial not-found (a 430 or a corrupt copy while
+	// some provider gave no answer). Past it the download fails, naming the
+	// provider that never answered.
+	nzbPartialWaitBound = 6 * time.Hour
 )
 
 // nzbProviderWaitDelay is the first wait of a queued NZB whose parse no
@@ -128,8 +137,8 @@ var errJobSettled = errors.New("job outcome already recorded")
 // grab forever (observed: FLUX/ETHEL/Kitsune/RAWR cycling every ~60s).
 func (m *Manager) rejectDamagedNZB(job *Job, cause error) {
 	entry := job.Entry
-	entry.MarkAsError(cause)
-	if err := m.queue.Update(entry); err != nil {
+	cause = customerror.WithClass(cause, customerror.ClassRelease)
+	if err := m.failEntry(entry, cause); err != nil {
 		m.logger.Error().Err(err).Str("name", entry.Name).Msg("Failed to record a rejected NZB")
 	}
 	m.logger.Warn().
@@ -188,6 +197,9 @@ func (m *Manager) retryNZBParse(ctx context.Context, job *Job, err error) bool {
 	if m.waitForNZBProvider(ctx, job) {
 		return true
 	}
+	if nntp.IsPartialNotFound(err) {
+		return m.waitForPartialNotFound(job, err)
+	}
 	if job.ParseAttempts+1 >= nzbParseMaxAttempts {
 		return false
 	}
@@ -199,6 +211,36 @@ func (m *Manager) retryNZBParse(ctx context.Context, job *Job, err error) bool {
 		Int("attempt", job.ParseAttempts).
 		Dur("retry_in", delay).
 		Msg("NZB parse failed; parsing it again before failing the download")
+	m.jobQueue.Retry(job, delay)
+	return true
+}
+
+// waitForPartialNotFound puts a queued NZB's parse off after a partial
+// not-found: the provider that gave no answer may hold the article, so the
+// error says nothing about the release, and a failed download would have
+// the Arr blocklist it. The waits double like waitForNZBProvider's and do
+// not count as parse attempts; once the first of them is
+// nzbPartialWaitBound old, it reports false and the download fails.
+func (m *Manager) waitForPartialNotFound(job *Job, err error) bool {
+	now := time.Now()
+	first := job.PartialSince.IsZero()
+	if first {
+		job.PartialSince = now
+	} else if now.Sub(job.PartialSince) >= nzbPartialWaitBound {
+		return false
+	}
+	delay := nzbProviderWait(job.ProviderWaits)
+	job.ProviderWaits++
+	ev := m.logger.Debug()
+	if first {
+		ev = m.logger.Warn()
+	}
+	ev.Err(err).
+		Str("name", job.Entry.Name).
+		Strs("unanswered", nntp.UnaskedProviders(err)).
+		Int("wait", job.ProviderWaits).
+		Dur("retry_in", delay).
+		Msg("A provider gave no answer for an article the others lack; the NZB stays queued and is parsed again")
 	m.jobQueue.Retry(job, delay)
 	return true
 }
@@ -236,8 +278,18 @@ func (m *Manager) processNZBJob(ctx context.Context, job *Job) error {
 				m.rejectDamagedNZB(job, err)
 				return errJobSettled
 			}
+			if nntp.IsPartialNotFound(err) {
+				// A provider gave no answer: a fault on our side, which
+				// waitForPartialNotFound retries until its bound.
+				err = customerror.WithClass(err, customerror.ClassLocal)
+			}
 			if m.retryNZBParse(ctx, job, err) {
 				return errJobSettled
+			}
+			if nntp.IsPartialNotFound(err) {
+				// The bound is reached: the download fails as any other.
+				return customerror.WithClass(fmt.Errorf("usenet parse failed: no answer from %s for %s: %w",
+					strings.Join(nntp.UnaskedProviders(err), ", "), nzbPartialWaitBound, err), customerror.ClassUnknown)
 			}
 			return fmt.Errorf("usenet parse failed: %w", err)
 		}

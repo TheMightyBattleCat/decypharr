@@ -78,8 +78,8 @@ func serveYencArticle(t *testing.T, n, part int) int {
 
 // An article FetchArticleChecked's check refuses (here: yEnc part 5 where
 // part 2 was asked for) is counted in the body_foreign stat of the provider
-// that sent it, not of the one that sent the right part, and the right part is
-// returned.
+// that sent it, not of the one that sent the right part, the refusal's log
+// line names that provider, and the right part is returned.
 func TestFetchArticleCheckedCountsForeignBodyPerProvider(t *testing.T) {
 	config.SetConfigPath(t.TempDir())
 
@@ -106,7 +106,8 @@ func TestFetchArticleCheckedCountsForeignBodyPerProvider(t *testing.T) {
 		t.Fatalf("NewClient: %v", err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
-	u := &Usenet{nntp: client, logger: zerolog.Nop()}
+	var logs bytes.Buffer // the fetch below logs from this goroutine only
+	u := &Usenet{nntp: client, logger: zerolog.New(&logs).Level(zerolog.DebugLevel)}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -121,6 +122,10 @@ func TestFetchArticleCheckedCountsForeignBodyPerProvider(t *testing.T) {
 	}
 	if !bytes.Equal(data, bytes.Repeat([]byte{'a' - 42}, 500)) {
 		t.Fatalf("got %d bytes, not the right provider's part", len(data))
+	}
+
+	if !strings.Contains(logs.String(), `"provider":"127.0.0.1"`) {
+		t.Fatalf("refusal log line does not name the provider that served it: %q", logs.String())
 	}
 
 	provs, _ := client.Stats()["providers"].([]map[string]any)

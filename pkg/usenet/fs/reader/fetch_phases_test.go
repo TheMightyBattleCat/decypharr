@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"github.com/sirrobot01/decypharr/internal/nntp"
 )
 
 // A fetch's time is reported in four parts that add up to its total, so a
@@ -98,5 +99,52 @@ func TestNoteSlowFetchLogsOnlyPastTheThreshold(t *testing.T) {
 		if !strings.Contains(line, want) {
 			t.Fatalf("line lacks %s: %s", want, line)
 		}
+	}
+}
+
+// The slow-fetch line names each provider asked, how long it held the
+// connection and what it answered, so time in "server" can be pinned on a
+// provider or on a failover after a quick miss.
+func TestNoteSlowFetchNamesEachProviderTry(t *testing.T) {
+	var buf bytes.Buffer
+	sf := &SegmentFetcher{logger: zerolog.New(&buf)}
+
+	var p fetchPhases
+	p.noteTry("news.primary.example", 40*time.Millisecond, &nntp.Error{Type: nntp.ErrorTypeArticleNotFound})
+	p.noteTry("news.fill.example", 10410*time.Millisecond, nil)
+	p.exec, p.onConn = 10500*time.Millisecond, 10450*time.Millisecond
+	sf.noteSlowFetch(context.Background(), 3, p, nil)
+
+	want := `"tries":"news.primary.example 0.04s article_not_found, news.fill.example 10.41s ok"`
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("line lacks %s: %s", want, buf.String())
+	}
+}
+
+func TestTryOutcomeNamesTheAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{nil, "ok"},
+		{context.DeadlineExceeded, "timeout"},
+		{context.Canceled, "cancelled"},
+		{&nntp.Error{Type: nntp.ErrorTypeServerBusy}, "server_busy"},
+		{errors.New("boom"), "error"},
+	} {
+		if got := tryOutcome(tc.err); got != tc.want {
+			t.Errorf("tryOutcome(%v) = %q, want %q", tc.err, got, tc.want)
+		}
+	}
+}
+
+// A fetch records at most maxFetchTries provider turns.
+func TestNoteTryCapsTheTurns(t *testing.T) {
+	var p fetchPhases
+	for range maxFetchTries + 3 {
+		p.noteTry("h", time.Millisecond, nil)
+	}
+	if len(p.tries) != maxFetchTries {
+		t.Fatalf("recorded %d turns, want %d", len(p.tries), maxFetchTries)
 	}
 }

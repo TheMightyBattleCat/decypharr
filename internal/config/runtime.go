@@ -74,12 +74,19 @@ func Update(edit func(*Config) error) (*Config, error) {
 		return nil, fmt.Errorf("copy configuration: %w", err)
 	}
 	// A callback may replace the whole value (*c = decoded); keep the record
-	// of environment overrides, which no callback sets.
+	// of environment overrides, unless the callback made a new one with
+	// CarryEnvOverrides.
 	env := next.env
+	// SaveAuth in the callback holds auth.json back for Save below.
+	heldAuth.Store(next, []byte(nil))
+	defer heldAuth.Delete(next)
 	if err := edit(next); err != nil {
 		return nil, err
 	}
-	next.env = env
+	if !next.env.carried {
+		next.env = env
+	}
+	next.env.carried = false
 	if err := next.Save(); err != nil {
 		return nil, err
 	}

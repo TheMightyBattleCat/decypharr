@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -29,6 +30,9 @@ type FS struct {
 
 	// Handle management
 	handles *HandleManager
+
+	// Names readdir has already reported leaving out
+	unlisted sync.Map
 }
 
 // NewFS creates a new cgofuse filesystem
@@ -121,7 +125,7 @@ func (f *FS) Readdir(path string, fill func(name string, stat *fuse.Stat_t, ofst
 		// Root directory - list all torrents/entries
 		entries := f.vfs.GetManager().GetEntries()
 		for _, entry := range entries {
-			fill(entry.Name(), f.entryStat(&entry), 0)
+			f.fillChild(fill, path, &entry)
 		}
 		return 0
 	}
@@ -142,7 +146,7 @@ func (f *FS) Readdir(path string, fill func(name string, stat *fuse.Stat_t, ofst
 			_, children = f.vfs.GetManager().GetTorrentChildren(groupOrTorrent)
 		}
 		for _, child := range children {
-			fill(child.Name(), f.entryStat(&child), 0)
+			f.fillChild(fill, path, &child)
 		}
 		return 0
 	}
@@ -154,10 +158,24 @@ func (f *FS) Readdir(path string, fill func(name string, stat *fuse.Stat_t, ofst
 	// get the torrent's children (files)
 	_, children := f.vfs.GetManager().GetTorrentChildren(torrentName)
 	for _, child := range children {
-		fill(child.Name(), f.entryStat(&child), 0)
+		f.fillChild(fill, path, &child)
 	}
 
 	return 0
+}
+
+// fillChild hands one child of dir to readdir, unless its name is one FUSE
+// cannot list: empty, ".", "..", holding "/" or over 255 bytes.
+func (f *FS) fillChild(fill func(name string, stat *fuse.Stat_t, ofst int64) bool, dir string, info *manager.FileInfo) {
+	name := info.Name()
+	if name == "" || name == "." || name == ".." || len(name) > 255 || strings.Contains(name, "/") {
+		if _, logged := f.unlisted.LoadOrStore(dir+"\x00"+name, struct{}{}); !logged {
+			f.logger.Error().Str("dir", dir).Str("name", name).
+				Msg("Name left out of directory listing: FUSE cannot list it")
+		}
+		return
+	}
+	fill(name, f.entryStat(info), 0)
 }
 
 // entryStat creates a fuse.Stat_t for a FileInfo entry
@@ -279,23 +297,28 @@ func (f *FS) Read(path string, buff []byte, off int64, fh uint64) int {
 	defer cancel()
 
 	n, err := handle.reader.ReadAtContext(readCtx, buff[:size], off)
-	if err != nil && n == 0 {
-		switch {
-		case errors.Is(err, syscall.EBADF):
-			return -fuse.EBADF
-		case errors.Is(err, io.EOF):
-			// EOF is not an error for FUSE Read
-			return 0
-		case errors.Is(err, context.DeadlineExceeded):
-			return -fuse.ETIMEDOUT
-		case errors.Is(err, context.Canceled):
-			return -fuse.EINTR
-		default:
-			return -fuse.EIO
-		}
-	}
+	return readResult(n, size, err)
+}
 
-	return n
+// readResult is Read's return value for a read of want bytes, already clipped
+// to the end of the file, that got n of them and err. Fewer than want is never
+// returned as a success: the caller would take it for end of file.
+func readResult(n, want int, err error) int {
+	switch {
+	case err == nil || errors.Is(err, io.EOF):
+		if n == want {
+			return n
+		}
+		return -fuse.EIO
+	case errors.Is(err, syscall.EBADF):
+		return -fuse.EBADF
+	case errors.Is(err, context.DeadlineExceeded):
+		return -fuse.ETIMEDOUT
+	case errors.Is(err, context.Canceled):
+		return -fuse.EINTR
+	default:
+		return -fuse.EIO
+	}
 }
 
 // Release closes a file handle

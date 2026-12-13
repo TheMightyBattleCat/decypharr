@@ -35,25 +35,83 @@ const (
 	SourceManual Source = "manual"
 )
 
-var (
-	sharedOnce   sync.Once
-	sharedClient *request.Client
-)
+// clientPair holds one client that verifies certificates and one that
+// does not; an Arr's tls_skip_verify picks between them.
+type clientPair struct {
+	once    [2]sync.Once
+	clients [2]*request.Client
+}
 
-func getSharedClient() *request.Client {
-	sharedOnce.Do(func() {
-		sharedClient = request.New(
-			request.WithTimeout(0),
-			request.WithMaxRetries(5),
-		)
-	})
-	return sharedClient
+func (p *clientPair) get(skipTLSVerify bool, build func(skipTLSVerify bool) *request.Client) *request.Client {
+	i := 0
+	if skipTLSVerify {
+		i = 1
+	}
+	p.once[i].Do(func() { p.clients[i] = build(skipTLSVerify) })
+	return p.clients[i]
 }
 
 var (
-	importOnce   sync.Once
-	importClient *request.Client
+	sharedClients clientPair // PUT and DELETE: idempotent, keep 5 retries
+	readClients   clientPair // GET: one retry
+	postClients   clientPair // POST: never retried
 )
+
+// Per-call deadlines for RequestCtx. A GET can be a whole-library list (a
+// large Radarr's movie list), so it gets longer than a single write. The
+// deadline covers every attempt and the body read; the transport's 30 s
+// wait for response headers still applies to each attempt. Variables so
+// tests can shorten them.
+var (
+	arrReadTimeout  = 3 * time.Minute
+	arrWriteTimeout = 60 * time.Second
+)
+
+func newArrClient(skip bool, retries int) *request.Client {
+	return request.New(
+		request.WithTimeout(0),
+		request.WithMaxRetries(retries),
+		request.WithSkipTLSVerify(skip),
+	)
+}
+
+func getSharedClient(skipTLSVerify bool) *request.Client {
+	return sharedClients.get(skipTLSVerify, func(skip bool) *request.Client {
+		return newArrClient(skip, 5)
+	})
+}
+
+// clientFor picks the client for a method: a GET is retried once, a POST
+// (an Arr command, not safe to send twice) never, PUT and DELETE as before.
+func clientFor(method string, skipTLSVerify bool) *request.Client {
+	switch method {
+	case http.MethodGet, http.MethodHead:
+		return readClients.get(skipTLSVerify, func(skip bool) *request.Client {
+			return newArrClient(skip, 1)
+		})
+	case http.MethodPost, http.MethodPatch:
+		return postClients.get(skipTLSVerify, func(skip bool) *request.Client {
+			return newArrClient(skip, 0)
+		})
+	default:
+		return getSharedClient(skipTLSVerify)
+	}
+}
+
+// cancelOnClose ends a call's deadline context when the caller closes the
+// body it was handed.
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnClose) Close() error {
+	err := c.ReadCloser.Close()
+	c.cancel()
+	return err
+}
+
+var importClients clientPair
 
 // manualImportScanTimeout bounds a manualimport scan. Sonarr ffprobes every
 // file in the download before it answers, so a season pack on a busy box can
@@ -63,23 +121,84 @@ const manualImportScanTimeout = 10 * time.Minute
 // getImportClient returns the client used for manualimport scans. It never
 // retries: a retry does not cancel the scan Sonarr is already running, it
 // starts another one beside it.
-func getImportClient() *request.Client {
-	importOnce.Do(func() {
+func getImportClient(skipTLSVerify bool) *request.Client {
+	return importClients.get(skipTLSVerify, func(skip bool) *request.Client {
 		transport := &http.Transport{
-			TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
+			TLSClientConfig:       &tls.Config{InsecureSkipVerify: skip},
 			DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 15 * time.Second}).DialContext,
 			MaxIdleConnsPerHost:   4,
 			IdleConnTimeout:       30 * time.Second,
 			ResponseHeaderTimeout: manualImportScanTimeout,
 			ForceAttemptHTTP2:     true,
 		}
-		importClient = request.New(
+		return request.New(
 			request.WithTimeout(manualImportScanTimeout),
 			request.WithMaxRetries(0),
 			request.WithTransport(transport),
 		)
 	})
-	return importClient
+}
+
+const (
+	// validateTimeout bounds the health check in Validate: a SABnzbd or
+	// qBittorrent request is waiting on it.
+	validateTimeout = 5 * time.Second
+	// validateResultTTL is how long Validate answers from its last result for
+	// a host and API key instead of asking the Arr again.
+	validateResultTTL = time.Minute
+)
+
+var (
+	validateClients clientPair
+
+	validateFlight  singleflight.Group
+	validateMu      sync.Mutex
+	validateResults = map[validateKey]validateResult{}
+)
+
+type validateKey struct {
+	host, token   string
+	skipTLSVerify bool
+}
+
+type validateResult struct {
+	err     error
+	expires time.Time
+}
+
+// getValidateClient returns the client used by Validate. It never retries, so
+// one validation costs at most validateTimeout.
+func getValidateClient(skipTLSVerify bool) *request.Client {
+	return validateClients.get(skipTLSVerify, func(skip bool) *request.Client {
+		return request.New(
+			request.WithTimeout(validateTimeout),
+			request.WithMaxRetries(0),
+			request.WithSkipTLSVerify(skip),
+		)
+	})
+}
+
+func cachedValidation(key validateKey) (error, bool) {
+	validateMu.Lock()
+	defer validateMu.Unlock()
+	res, ok := validateResults[key]
+	if !ok || time.Now().After(res.expires) {
+		return nil, false
+	}
+	return res.err, true
+}
+
+func cacheValidation(key validateKey, err error) {
+	validateMu.Lock()
+	defer validateMu.Unlock()
+	now := time.Now()
+	// Callers choose the host and key, so expired results are dropped here.
+	for k, res := range validateResults {
+		if now.After(res.expires) {
+			delete(validateResults, k)
+		}
+	}
+	validateResults[key] = validateResult{err: err, expires: now.Add(validateResultTTL)}
 }
 
 const (
@@ -100,6 +219,9 @@ type Arr struct {
 	DownloadUncached *bool  `json:"download_uncached"`
 	SelectedDebrid   string `json:"selected_debrid,omitempty"` // The debrid service selected for this arr
 	Source           Source `json:"source,omitempty"`          // The source of the arr, e.g. "auto", "manual". Auto means it was automatically detected from the arr
+	// TLSSkipVerify accepts any certificate from this Arr (config.Arr's
+	// tls_skip_verify). Set after New by whoever builds the Arr from config.
+	TLSSkipVerify bool `json:"tls_skip_verify,omitempty"`
 }
 
 func New(name, host, token string, skipRepair bool, downloadUncached *bool, selectedDebrid, source string) *Arr {
@@ -118,8 +240,27 @@ func New(name, host, token string, skipRepair bool, downloadUncached *bool, sele
 // RequestCtx issues an HTTP request bound to ctx. Cancellation of ctx
 // cancels the in-flight HTTP call — this is what lets the repair pipeline
 // abort long Sonarr enumerations when a user presses Stop.
+//
+// The call is bounded by arrReadTimeout (GET) or arrWriteTimeout: an Arr
+// that accepts and never answers fails the call instead of holding it.
 func (a *Arr) RequestCtx(ctx context.Context, method, endpoint string, payload any, res any) (*http.Response, error) {
-	return a.requestWith(ctx, getSharedClient(), method, endpoint, payload, res)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := arrWriteTimeout
+	if method == http.MethodGet || method == http.MethodHead {
+		timeout = arrReadTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	resp, err := a.requestWith(ctx, clientFor(method, a.TLSSkipVerify), method, endpoint, payload, res)
+	if err != nil || resp == nil || res != nil || resp.Body == nil {
+		// Failed, or the body was already decoded or drained.
+		cancel()
+		return resp, err
+	}
+	// The caller reads the body: the deadline ends when it closes it.
+	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+	return resp, nil
 }
 
 func (a *Arr) requestWith(ctx context.Context, client *request.Client, method, endpoint string, payload any, res any) (*http.Response, error) {
@@ -164,9 +305,82 @@ func (a *Arr) requestWith(ctx context.Context, client *request.Client, method, e
 		if err := request.DecodeJSON(resp, res); err != nil && !errors.Is(err, io.EOF) {
 			return resp, fmt.Errorf("failed to decode response: %w", err)
 		}
+	} else if res != nil {
+		// Not decoded: callers that asked for a result only read the
+		// status, so the body is drained and closed here.
+		request.DrainAndClose(resp.Body)
 	}
 
 	return resp, nil
+}
+
+// StatusError is an Arr answer outside 2xx, for callers that must not read
+// a refusal as an empty result or a done action.
+type StatusError struct {
+	Code   int
+	Status string
+	Body   string // the start of the answer, at most statusErrorBodyLimit bytes
+}
+
+const statusErrorBodyLimit = 512
+
+func (e *StatusError) Error() string {
+	status := e.Status
+	if status == "" {
+		status = fmt.Sprintf("%d", e.Code)
+	}
+	if e.Body == "" {
+		return "arr answered " + status
+	}
+	return fmt.Sprintf("arr answered %s: %s", status, e.Body)
+}
+
+// statusErrorFrom returns a *StatusError for a non-2xx answer, or nil. It
+// reads only the start of the body and leaves closing it to the caller.
+func statusErrorFrom(resp *http.Response) error {
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
+	}
+	e := &StatusError{Code: resp.StatusCode, Status: resp.Status}
+	if resp.Body != nil {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, statusErrorBodyLimit))
+		e.Body = strings.TrimSpace(string(b))
+	}
+	return e
+}
+
+// requestOK is requestWith for callers that need the status: a non-2xx
+// answer is a *StatusError, a 2xx is decoded into res when res is not nil,
+// and the body is always closed.
+func (a *Arr) requestOK(ctx context.Context, client *request.Client, method, endpoint string, payload any, res any) error {
+	resp, err := a.requestWith(ctx, client, method, endpoint, payload, nil)
+	if err != nil {
+		return err
+	}
+	defer request.DrainAndClose(resp.Body)
+	if err := statusErrorFrom(resp); err != nil {
+		return err
+	}
+	if res != nil {
+		if err := request.DecodeJSON(resp, res); err != nil && !errors.Is(err, io.EOF) {
+			return fmt.Errorf("failed to decode response: %w", err)
+		}
+	}
+	return nil
+}
+
+// requestCtxOK is requestOK with RequestCtx's client and deadline.
+func (a *Arr) requestCtxOK(ctx context.Context, method, endpoint string, payload any, res any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := arrWriteTimeout
+	if method == http.MethodGet || method == http.MethodHead {
+		timeout = arrReadTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return a.requestOK(ctx, clientFor(method, a.TLSSkipVerify), method, endpoint, payload, res)
 }
 
 // Request is the no-context shim for legacy callers. Prefer RequestCtx for
@@ -175,6 +389,11 @@ func (a *Arr) Request(method, endpoint string, payload any, res any) (*http.Resp
 	return a.RequestCtx(context.Background(), method, endpoint, payload, res)
 }
 
+// Validate checks that the Arr answers its health endpoint with this API key.
+// Its callers pass a URL taken from a download client's login, so a URL that
+// checkClientURL refuses is not contacted. The result is reused for
+// validateResultTTL, and concurrent calls for the same host and key share one
+// request.
 func (a *Arr) Validate() error {
 	if a.Token == "" || a.Host == "" {
 		return fmt.Errorf("arr not configured")
@@ -183,12 +402,28 @@ func (a *Arr) Validate() error {
 	if utils.ValidateURL(a.Host) != nil {
 		return fmt.Errorf("invalid arr host URL")
 	}
-	resp, err := a.Request("GET", "/api/v3/health", nil, nil)
+	if err := checkClientURL(a.Host); err != nil {
+		return err
+	}
+	key := validateKey{host: a.Host, token: a.Token, skipTLSVerify: a.TLSSkipVerify}
+	_, err, _ := validateFlight.Do(fmt.Sprintf("%s\x00%s\x00%t", key.host, key.token, key.skipTLSVerify), func() (any, error) {
+		if err, ok := cachedValidation(key); ok {
+			return nil, err
+		}
+		err := a.checkHealth()
+		cacheValidation(key, err)
+		return nil, err
+	})
+	return err
+}
+
+func (a *Arr) checkHealth() error {
+	resp, err := a.requestWith(context.Background(), getValidateClient(a.TLSSkipVerify), "GET", "/api/v3/health", nil, nil)
 	if err != nil {
 		return err
 	}
 	if resp.Body != nil {
-		defer resp.Body.Close()
+		defer request.DrainAndClose(resp.Body)
 	}
 	// If response is not 200 or 404(this is the case for Lidarr, etc), return an error
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
@@ -218,8 +453,12 @@ func NewStorage() *Storage {
 		}
 		name := a.Name
 		as := New(name, a.Host, a.Token, a.SkipRepair, a.DownloadUncached, a.SelectedDebrid, a.Source)
+		as.TLSSkipVerify = a.TLSSkipVerify
 		if utils.ValidateURL(as.Host) != nil {
 			continue
+		}
+		if as.TLSSkipVerify {
+			s.logger.Warn().Str("arr", name).Msg("tls_skip_verify is on: certificates from this Arr are not checked")
 		}
 		s.arrs.Store(name, as)
 	}
@@ -307,6 +546,7 @@ func (s *Storage) SyncToConfig() []config.Arr {
 				DownloadUncached: arr.DownloadUncached,
 				SelectedDebrid:   arr.SelectedDebrid,
 				Source:           string(arr.Source),
+				TLSSkipVerify:    arr.TLSSkipVerify,
 			}
 		}
 		return true
@@ -328,7 +568,9 @@ func (s *Storage) SyncToConfig() []config.Arr {
 func (s *Storage) SyncFromConfig(arrs, previous []config.Arr) {
 	newMaps := xsync.NewMap[string, *Arr]()
 	for _, a := range arrs {
-		newMaps.Store(a.Name, New(a.Name, a.Host, a.Token, a.SkipRepair, a.DownloadUncached, a.SelectedDebrid, a.Source))
+		na := New(a.Name, a.Host, a.Token, a.SkipRepair, a.DownloadUncached, a.SelectedDebrid, a.Source)
+		na.TLSSkipVerify = a.TLSSkipVerify
+		newMaps.Store(a.Name, na)
 	}
 	wasSaved := make(map[string]bool, len(previous))
 	for _, a := range previous {
@@ -353,7 +595,10 @@ func (s *Storage) SyncFromConfig(arrs, previous []config.Arr) {
 	s.arrs = newMaps
 }
 
-func (s *Storage) Monitor() {
+// Monitor runs the queue clean-up for every Arr. owned answers whether a
+// queue item's downloadId is one of decypharr's own downloads; see
+// CleanupQueue.
+func (s *Storage) Monitor(owned func(downloadID string) bool) {
 	wg := sync.WaitGroup{}
 	wg.Add(s.arrs.Size())
 	s.arrs.Range(func(name string, arr *Arr) bool {
@@ -362,7 +607,7 @@ func (s *Storage) Monitor() {
 		go func() {
 			defer wg.Done()
 			_, _, _ = s.sg.Do(fmt.Sprintf("cleanup_%s", arr.Name), func() (any, error) {
-				if err := arr.CleanupQueue(); err != nil {
+				if err := arr.CleanupQueue(owned); err != nil {
 					s.logger.Error().Err(err).Msgf("Failed to cleanup arr %s", arr.Name)
 				}
 				return nil, nil

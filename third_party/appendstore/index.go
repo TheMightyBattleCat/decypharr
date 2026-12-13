@@ -1,6 +1,9 @@
 package appendstore
 
-import "sort"
+import (
+	"sort"
+	"sync"
+)
 
 // Metadata is the application-defined metadata associated with a value.
 // Its Attributes map is always a defensive copy owned by the caller.
@@ -22,12 +25,15 @@ type indexEntry struct {
 }
 
 // index is the in-memory primary and secondary index. Store provides
-// synchronization for every access.
+// synchronization for every access, except for the sorted-key cache:
+// KeysSortedByOffset runs under the Store's read lock, so several listings
+// can rebuild the cache at once. sortMu serialises every access to it.
 type index struct {
 	entries       map[string]*indexEntry
 	indexedFields map[string]struct{}
 	byAttribute   map[string]map[string]map[string]struct{} // field -> value -> keys
 
+	sortMu      sync.Mutex
 	sortedKeys  []string
 	sortedDirty bool
 }
@@ -56,7 +62,7 @@ func (idx *index) Put(key string, entry *indexEntry) {
 	entry.Attributes = cloneAttributes(entry.Attributes)
 	idx.entries[key] = entry
 	idx.addToSecondary(key, entry)
-	idx.sortedDirty = true
+	idx.markSortedDirty()
 }
 
 // Get returns the stored entry itself, not a copy. Callers must treat the
@@ -69,7 +75,7 @@ func (idx *index) Get(key string) *indexEntry {
 func (idx *index) Delete(key string) {
 	if entry, ok := idx.entries[key]; ok {
 		idx.removeFromSecondary(key, entry)
-		idx.sortedDirty = true
+		idx.markSortedDirty()
 		delete(idx.entries, key)
 	}
 }
@@ -86,7 +92,18 @@ func (idx *index) Keys() []string {
 	return keys
 }
 
+func (idx *index) markSortedDirty() {
+	idx.sortMu.Lock()
+	idx.sortedDirty = true
+	idx.sortMu.Unlock()
+}
+
+// KeysSortedByOffset returns a new slice of every key in log order. It is
+// safe to call concurrently under the Store's read lock: the cache it
+// rebuilds is guarded by sortMu for the whole rebuild and copy.
 func (idx *index) KeysSortedByOffset() []string {
+	idx.sortMu.Lock()
+	defer idx.sortMu.Unlock()
 	if !idx.sortedDirty && len(idx.sortedKeys) == len(idx.entries) {
 		return append([]string(nil), idx.sortedKeys...)
 	}

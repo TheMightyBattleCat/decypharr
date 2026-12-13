@@ -21,8 +21,9 @@ const sweepBrakeLimit = 5
 // fails, every provider refuses or is over its quota), every file the sweep
 // reads comes back short, and nothing in a single verdict tells that apart
 // from a damaged file. Five such files in a row stops every delete,
-// blocklist and re-search for the rest of the sweep; probing goes on, so the
-// health records still show what was seen.
+// blocklist and re-search for the rest of the sweep. Probing goes on with the
+// STAT check only: a verification read could change nothing, and with BODYs
+// refused each one costs about 15 s. Files checked that way are left dirty.
 //
 // A STAT check no news server answered at all (Usenet.checkAvailability's
 // ErrAvailabilityUnchecked, "No eligible providers" included) leaves the file
@@ -159,14 +160,14 @@ func (r *Repair) sweepBrakeTripped(run *storage.RepairRun, reason string) {
 		runID = run.ID
 	}
 	r.logger.Warn().Str("run_id", runID).Str("reason", reason).
-		Msg("Sweep: healing stopped for the rest of this sweep; files are still checked, nothing more is deleted or re-searched")
+		Msg("Sweep: healing stopped for the rest of this sweep; files get the STAT check only, nothing more is deleted or re-searched")
 	if r.manager == nil || r.manager.Notifications == nil {
 		return
 	}
 	r.manager.Notifications.Notify(notifications.Event{
 		Type:   config.EventRepairFailed,
 		Status: "warning",
-		Message: fmt.Sprintf("\n**Run**: %s\n**Healing stopped**: %s\nThe sweep goes on checking files but deletes and re-searches nothing more. Check the news servers, then run Fix broken.",
+		Message: fmt.Sprintf("\n**Run**: %s\n**Healing stopped**: %s\nThe sweep goes on with the STAT check only and deletes and re-searches nothing more. Check the news servers, then run Fix broken.",
 			runID, reason),
 	})
 }

@@ -42,6 +42,7 @@ import (
 	"os"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -303,6 +304,12 @@ type Par2Repair struct {
 	// -> when it was last logged.
 	refusalLogged sync.Map
 
+	// precacheOnly holds the nzbIDs whose URGENT request came from a
+	// next-episode pre-cache burst alone (see enqueueUrgentFrom): their terminal
+	// re-grab does not wait on repair_on_playback_failure. Any other urgent
+	// request for the entry, and the end of its pass, clears the mark.
+	precacheOnly sync.Map
+
 	// BATCH lane: unchanged from the original single-lane worker.
 	mu     sync.Mutex
 	queued map[string]struct{}
@@ -335,6 +342,9 @@ type Par2Repair struct {
 	// nzbID is ever active regardless of lane.
 	runningMu sync.Mutex
 	running   map[string]*runningJob
+	// joinedSweep holds the releases whose last sweep wait joined a pass
+	// already running (see runNowAndWait), for the sweep's log label.
+	joinedSweep sync.Map
 
 	// pendingDamage overrides pendingDeadSegments' overlay lookup. Nil in
 	// production; tests that build a Par2Repair without a Usenet client set
@@ -604,6 +614,7 @@ func (p *Par2Repair) CancelEntry(nzbID string) {
 		delete(p.urgentSet, nzbID)
 	}
 	p.urgentMu.Unlock()
+	p.precacheOnly.Delete(nzbID)
 	// A running pass releases its own claim as it ends; a queued request's
 	// claim has no pass to release it.
 	if (queued || batchDropped) && !running && p.repair != nil && p.repair.handlers != nil {
@@ -807,14 +818,21 @@ func par2DeferredSetsSuccess(err error, tally *par2PassTally) int {
 //     original (non-configurable) behavior.
 //
 // The threshold does not apply while someone is streaming the release (see
-// autoEnqueueAllowed).
+// autoEnqueueAllowed). A release with no usable PAR2 data (par2Usable) is
+// never queued, in any mode.
 func (p *Par2Repair) AutoEnqueue(nzbID string, deadSegments int) {
+	p.autoEnqueue(nzbID, deadSegments)
+}
+
+// autoEnqueue is AutoEnqueue, reporting whether a pass is now queued or
+// running for nzbID (false when a gate held it back).
+func (p *Par2Repair) autoEnqueue(nzbID string, deadSegments int) bool {
 	if p == nil || nzbID == "" {
-		return
+		return false
 	}
 	cfg := config.Get().Repair
 	if !cfg.Par2RepairEnabled() {
-		return
+		return false
 	}
 	watched := p.manager.Streaming(nzbID, "")
 	if !autoEnqueueAllowed(cfg.Par2RepairMode, cfg.Par2RepairMinSegments, deadSegments, watched) {
@@ -829,7 +847,7 @@ func (p *Par2Repair) AutoEnqueue(nzbID string, deadSegments int) {
 					Msg("par2 repair not queued: damage below the automatic repair threshold; left padded")
 			}
 		}
-		return
+		return false
 	}
 	// This entry is currently under an ffprobe sweep probe, which is already
 	// pulling its articles over NNTP. An urgent PAR2 pass kicked off by the
@@ -841,13 +859,32 @@ func (p *Par2Repair) AutoEnqueue(nzbID string, deadSegments int) {
 	// this: they don't route through AutoEnqueue.
 	if p.manager.usenet != nil && p.manager.usenet.OverlayIsEntrySweepActive(nzbID) {
 		p.logger.Debug().Str("entry", nzbID).Msg("par2 auto-enqueue deferred: sweep active")
-		return
+		return false
+	}
+
+	// A release with no usable PAR2 data (posted without PAR2 files, say)
+	// gets no pass: it would end "no PAR2 data available", a terminal
+	// verdict, and on this lane an immediate re-grab of a file the pad
+	// already covers. Its pads stay; the sweep, or the playback-failure
+	// setting when it is on, decides about a re-grab.
+	if usable, reason := p.par2Usable(nzbID); !usable {
+		key, now := nzbID+":no-par2", time.Now()
+		if last, ok := p.refusalLogged.Load(key); !ok || now.Sub(last.(time.Time)) >= par2RefusalLogInterval {
+			p.refusalLogged.Store(key, now)
+			p.logger.Info().Str("entry", nzbID).Int("dead_segments", deadSegments).Str("reason", reason).
+				Msg("par2 repair not queued: no usable PAR2 data for this release; left padded")
+		}
+		return false
 	}
 
 	// proximity=0: damage was just found by warming/scanning right now, the
 	// same "playhead is already here" urgency as repair_sweep.go's playback
 	// caller passes.
-	p.EnqueueUrgent(nzbID, 0)
+	switch p.enqueueUrgent(nzbID, 0) {
+	case urgentQueued, urgentMerged:
+		return true
+	}
+	return false
 }
 
 // autoEnqueueAllowed is AutoEnqueue's mode gate. Manual never queues;
@@ -1305,22 +1342,36 @@ func (p *Par2Repair) par2RecoveryCapacity(nzbID string) int {
 }
 
 // par2RecoveryEstimateUnknown reports whether par2PostedRecoverySlices'
-// count says nothing: two or more recovery volumes whose slice counts come
+// count says nothing about the recovery volumes whose slice counts come
 // from their sizes (an obfuscated posting's, unnamedVolumeSlices > 0, under
-// par2UnnamedVolumeFloor too; or numbered ones, see censusNumberedVolumes)
-// share one size. The estimate counts in steps of the smallest size
-// difference, so equal-size volumes (par2cmdline -u/-n, most posters) are
-// one step and one slice each - a 4.6 MB volume of 16 KiB slices holds 280 -
-// and the checks before a pass refused, or re-grabbed, a posting with plenty
-// of recovery. Only a parsed index (its slice size) can count them; see
-// recountSizedVolumes. Named volumes ("+count", "-end") are exact and never
-// make it unknown; equal-size index files (a season pack's, under twice the
-// smallest) are not volumes.
+// par2UnnamedVolumeFloor too; or numbered ones, see censusNumberedVolumes):
+//   - two or more of them share one size (see sizesRepeat). The estimate
+//     counts in steps of the smallest size difference, so equal-size
+//     volumes (par2cmdline -u/-n, most posters) are one step and one slice
+//     each - a 4.6 MB volume of 16 KiB slices holds 280;
+//   - there is only one of them: its own size is the step, one slice;
+//   - an obfuscated posting of two or more files has no file twice the
+//     smallest, as when the record lacks the index file: no step, 0 slices.
+//
+// In each case the checks before a pass refused, or re-grabbed, a posting
+// with plenty of recovery. Only a parsed index (its slice size) can count
+// them; see recountSizedVolumes. Named volumes ("+count", "-end") are exact
+// and never make it unknown; equal-size index files (a season pack's, under
+// twice the smallest) are not volumes.
 func par2RecoveryEstimateUnknown(files []storage.Par2FileRef) bool {
 	vols, _ := censusNamedPar2Volumes(files)
 	var sizes []int64
 	if len(vols) == 0 {
 		base, step := unnamedRecoveryGeometry(files)
+		if step == 0 {
+			n := 0
+			for _, f := range files {
+				if f.Size > 0 {
+					n++
+				}
+			}
+			return n >= 2
+		}
 		for _, f := range files {
 			if unnamedVolumeSlices(f.Size, base, step) > 0 {
 				sizes = append(sizes, f.Size)
@@ -1333,17 +1384,27 @@ func par2RecoveryEstimateUnknown(files []storage.Par2FileRef) bool {
 			}
 		}
 	}
-	return sizesRepeat(sizes)
+	return len(sizes) == 1 || sizesRepeat(sizes)
 }
 
-// sizesRepeat reports whether any two of sizes are equal.
+// par2EstimatedSizeSlack is how far apart, in percent of the larger, two
+// PAR2 file sizes may be and still count as one size. A record rarely holds
+// a PAR2 file's real size: the parser estimates it from the article size
+// and the last article's wire bytes (par2SegmentRefsFromPostingSize), which
+// depend on how many bytes yEnc escaped, so equal-size volumes are stored
+// tens of bytes apart. The steps of a doubling set are 30-100%.
+const par2EstimatedSizeSlack = 1
+
+// sizesRepeat reports whether any two of sizes are one size: under
+// par2EstimatedSizeSlack percent of the larger apart.
 func sizesRepeat(sizes []int64) bool {
-	seen := make(map[int64]bool, len(sizes))
-	for _, n := range sizes {
-		if seen[n] {
+	sorted := slices.Clone(sizes)
+	slices.Sort(sorted)
+	for i := 1; i < len(sorted); i++ {
+		lo, hi := sorted[i-1], sorted[i]
+		if (hi-lo)*100 < hi*par2EstimatedSizeSlack {
 			return true
 		}
-		seen[n] = true
 	}
 	return false
 }
@@ -1592,10 +1653,21 @@ const (
 )
 
 // enqueueUrgent is EnqueueUrgent, reporting what happened to the request.
+// The request counts as playback's: see enqueueUrgentFrom.
 func (p *Par2Repair) enqueueUrgent(nzbID string, proximity time.Duration) urgentEnqueueResult {
+	return p.enqueueUrgentFrom(nzbID, proximity, RepairSourcePlayback)
+}
+
+// enqueueUrgentFrom is enqueueUrgent for a request from source. A pass that
+// only a pre-cache burst asked for is marked precacheOnly, so its terminal
+// re-grab follows the pre-cache policy; any other request for the entry
+// (a viewer's pad, the read-ahead, a follow-up) clears the mark, and with it
+// the pass waits on repair_on_playback_failure (see regrabOnTerminal).
+func (p *Par2Repair) enqueueUrgentFrom(nzbID string, proximity time.Duration, source RepairSource) urgentEnqueueResult {
 	if p == nil || nzbID == "" {
 		return urgentRefusedGate
 	}
+	precache := source == RepairSourcePrecache
 	if proximity < 0 {
 		proximity = 0
 	}
@@ -1614,6 +1686,9 @@ func (p *Par2Repair) enqueueUrgent(nzbID string, proximity time.Duration) urgent
 	// told instead, and re-checks the recorded damage when it ends. One
 	// line per pass says so.
 	if merged, first, name := p.mergeIntoRunningUrgent(nzbID, proximity); merged {
+		if !precache {
+			p.precacheOnly.Delete(nzbID)
+		}
 		if first {
 			p.logger.Info().Str("entry", name).Str("nzb_id", nzbID).
 				Msg("par2 repair: more damage reported while a pass is running; it will be re-checked when the pass ends")
@@ -1642,8 +1717,16 @@ func (p *Par2Repair) enqueueUrgent(nzbID string, proximity time.Duration) urgent
 			item.proximity = proximity
 			heap.Fix(&p.urgentHeap, item.index)
 		}
+		if !precache {
+			p.precacheOnly.Delete(nzbID)
+		}
 		p.urgentMu.Unlock()
 		return urgentQueued
+	}
+	if precache {
+		p.precacheOnly.Store(nzbID, struct{}{})
+	} else {
+		p.precacheOnly.Delete(nzbID)
 	}
 	p.urgentSeq++
 	item := &urgentJob{nzbID: nzbID, proximity: proximity, seq: p.urgentSeq}
@@ -1881,6 +1964,11 @@ func (p *Par2Repair) runPass(nzbID string, lane repairLane, fromSweep bool) {
 	// take.
 	defer func() {
 		merged, proximity, name := p.releaseRunNamed(nzbID, job)
+		if lane == laneUrgent {
+			// The pass that read the mark has ended; a follow-up queued
+			// below counts as playback's.
+			p.precacheOnly.Delete(nzbID)
+		}
 		if job.deleted.Load() {
 			// The entry is gone: nothing is left to follow up.
 			return
@@ -2110,14 +2198,18 @@ func (p *Par2Repair) runPass(nzbID string, lane repairLane, fromSweep bool) {
 		// estimate) needs this file usable soon, so a release the sweep
 		// won't reconsider until its next off-peak pass would otherwise sit
 		// broken in the Arr for hours. This is purely additive - it never
-		// replaces the sweep backstop above, only races ahead of it.
+		// replaces the sweep backstop above, only races ahead of it. It
+		// follows the repair settings: for a pass playback asked for, only
+		// with repair_on_playback_failure on (see regrabOnTerminal).
 		if class.terminal {
 			terminal = true
 			// Articles confirmed missing on every provider: the posting is
 			// dead, and another indexer's NZB for it must not be imported
 			// again right after the re-grab (Under Reef S11E06 was, 4 s
 			// after its blocklist). Marked before the re-grab goes out.
-			if nntp.IsArticleNotFoundError(err) && p.manager.usenet != nil {
+			// A not-found some provider never answered for (a partial
+			// not-found) proves nothing against the posting.
+			if nntp.IsArticleNotFoundError(err) && !nntp.IsPartialNotFound(err) && p.manager.usenet != nil {
 				if marked, merr := p.manager.usenet.MarkPostingDeadByNZBID(nzbID); merr != nil || !marked {
 					p.logger.Debug().Err(merr).Str("entry", entryName).Msg("par2 repair: posting not marked dead (no persisted identity)")
 				}
@@ -2333,8 +2425,16 @@ func (p *Par2Repair) pendingAfterPass(nzbID, entryName string, prePass map[strin
 // blocklist + re-search, instead of leaving the file broken until the
 // sweep's own cadence-driven routeAutoRepair gets to it (see runJob's
 // terminal-handling comment above). Purely best-effort - any skip or
-// failure here just means the sweep backstop still applies, so nothing is
-// escalated above Debug.
+// failure here just means the sweep backstop still applies, so a failed
+// re-grab is logged at Debug; a skip the settings ask for is logged once at
+// Info.
+//
+// It obeys the settings every automatic re-grab does: nothing unless the
+// repair service and auto_repair are on. A pass a viewer's playback asked
+// for also needs repair_on_playback_failure, the opt-in for a delete and
+// re-search from playback: with it off, nothing found while playing deletes
+// or re-grabs a file, PAR2 release or not, and the sweep decides. Only a pass
+// a pre-cache burst alone asked for (precacheOnly) skips that setting.
 //
 // Goes through repairPlaybackFileNow, not RegrabImportGrab: on this path the
 // file is already imported into the Arr, so a bare blocklist + re-search
@@ -2342,13 +2442,25 @@ func (p *Par2Repair) pendingAfterPass(nzbID, entryName string, prePass map[strin
 // episode/movie as satisfied - it re-searches but grabs nothing.
 // repairPlaybackFileNow self-resolves the ArrFileID (attachArrContext),
 // deletes the file record so the media reverts to "wanted", then blocklists
-// + re-searches. It runs its own single regrabGuard.checkAndRecord
-// (auto=true), so this caller must never pre-check the guard itself, since
+// + re-searches. It asks the destructive gate (auto=true): the
+// post-restore hold, then one regrabGuard.checkAndRecord. So this caller
+// must never pre-check the guard itself, since
 // checkAndRecord both checks AND records an attempt and double-calling it
 // for one logical event would burn two of the guard's 2-per-24h strikes for
 // what is really one.
 func (p *Par2Repair) regrabOnTerminal(entry *storage.Entry, entryName string, pending map[string][]overlay.DeadSegment) {
 	if p.repair == nil || entry == nil {
+		return
+	}
+	cfg := config.Get().Repair
+	if !cfg.Enabled || !cfg.AutoRepair {
+		p.logger.Info().Str("entry", entryName).Bool("repair_enabled", cfg.Enabled).Bool("auto_repair", cfg.AutoRepair).
+			Msg("par2 repair: terminal verdict on urgent lane; no immediate re-grab, automatic repair is off")
+		return
+	}
+	if _, precache := p.precacheOnly.Load(entry.InfoHash); !precache && !cfg.RepairOnPlaybackFailure {
+		p.logger.Info().Str("entry", entryName).
+			Msg("par2 repair: terminal verdict on urgent lane; no immediate re-grab, repair on playback failure is off (the sweep decides)")
 		return
 	}
 
@@ -2629,13 +2741,15 @@ func (p *Par2Repair) runRepair(ctx context.Context, nzbID, entryName string, pen
 			n := int64(len(data))
 			atomic.AddInt64(readBytes, n)
 			progress.AddUsenetBytes(n)
+			progress.AddPostedFetchBytes(n)
 		}
 		return data, nil
 	}
 	// transportFails counts PAR2 article fetches that failed without a 430
-	// (a timeout, a reset): each can drop a whole recovery volume for this
-	// pass, so a recovery shortfall that follows one says nothing about
-	// whether the recovery data exists - see recoveryShortfall.
+	// (a timeout, a reset) or with one some provider gave no answer for:
+	// each can drop a whole recovery volume for this pass, so a recovery
+	// shortfall that follows one says nothing about whether the recovery
+	// data exists - see recoveryShortfall.
 	var transportFails atomic.Int32
 	prov := newPar2Provenance()
 	fetch := countPar2TransportFails(ctx, func(fctx context.Context, messageID string) ([]byte, error) {
@@ -2716,7 +2830,7 @@ func (p *Par2Repair) runRepair(ctx context.Context, nzbID, entryName string, pen
 	}
 	// recoveryShortfall is the "not enough recovery slices" failure for idx,
 	// the index the count came from, parsed from srcs: its skipped packets
-	// make it transient, except those a 430'd PAR2 article explains.
+	// make it suspect, except those a 430'd PAR2 article explains.
 	recoveryShortfall := func(damaged, got int, idx *par2.Index, srcs []par2.Source) error {
 		skipped := par2UnexplainedSkips(idx, srcs, par2Refs, prov)
 		if idx != nil && skipped < len(idx.SkippedPackets) {
@@ -3105,6 +3219,7 @@ func (p *Par2Repair) runRepair(ctx context.Context, nzbID, entryName string, pen
 			n := int64(len(data))
 			atomic.AddInt64(readBytes, n)
 			progress.AddUsenetBytes(n)
+			progress.AddPostedFetchBytes(n)
 		}
 		return data, host, err
 	})
@@ -3581,10 +3696,10 @@ func (p *Par2Repair) runRepair(ctx context.Context, nzbID, entryName string, pen
 		// as "confirmed missing across every provider" - a false statement for
 		// the short-read case, and one that made a geometry bug on intact data
 		// indistinguishable from genuine provider damage.
-		confirmedMissing, shortRead, corrupt := sliceSource.DeadCauseCounts()
+		confirmedMissing, shortRead, corrupt, unconfirmed := sliceSource.DeadCauseCounts()
 		kindRound, cut := failedRounds.end(repairErr)
 		if stopErr := par2RoundStopError(len(newlyDamaged), kindRound, cut, k, min(int(available), par2.MaxRepairSlicesFor(idx.SliceSize)),
-			confirmedMissing, corrupt, shortRead, len(checksumBad), repairErr, ctx.Err()); stopErr != nil {
+			confirmedMissing, corrupt, shortRead, len(checksumBad), unconfirmed, repairErr, ctx.Err()); stopErr != nil {
 			return stopErr
 		}
 		p.logger.Info().
@@ -3593,6 +3708,7 @@ func (p *Par2Repair) runRepair(ctx context.Context, nzbID, entryName string, pen
 			Int("confirmed_missing", confirmedMissing).
 			Int("short_read", shortRead).
 			Int("corrupt", corrupt).
+			Int("unconfirmed", unconfirmed).
 			Int("checksum_bad", len(checksumBad)).
 			Str("providers", nntp.DescribeOutcomes(nntp.FailoverOutcomes(repairErr))).
 			Int("round", round+1).
@@ -3960,7 +4076,8 @@ func par2RoundCutShort(repairErr error) bool {
 // wraps context.DeadlineExceeded, which classifyPar2Failure checks before
 // the class, so confirmed-missing damage beyond the budget read as
 // transient. The job's own deadline or cancel still leaves it transient.
-func par2RoundStopError(newlyDamaged, round int, cut bool, k, budget, confirmedMissing, corrupt, shortRead, checksumBad int, repairErr, jobErr error) error {
+// unconfirmed is par2RoundCapError's.
+func par2RoundStopError(newlyDamaged, round int, cut bool, k, budget, confirmedMissing, corrupt, shortRead, checksumBad, unconfirmed int, repairErr, jobErr error) error {
 	stop, why := par2RoundShouldStop(newlyDamaged, round, cut, k, budget)
 	if !stop {
 		return nil
@@ -3968,7 +4085,7 @@ func par2RoundStopError(newlyDamaged, round int, cut bool, k, budget, confirmedM
 	if why == par2RoundStopOverBudget && jobErr == nil && errors.Is(repairErr, context.DeadlineExceeded) {
 		repairErr = par2ArticleDeadline{repairErr}
 	}
-	capErr := par2RoundCapError(confirmedMissing, corrupt, shortRead, checksumBad, repairErr)
+	capErr := par2RoundCapError(confirmedMissing, corrupt, shortRead, checksumBad, unconfirmed, repairErr)
 	switch why {
 	case par2RoundStopCap:
 		return par2Failf(par2Transient, "%v (transient: stopped after %d reads with the damage still inside the recovery budget, %d of %d slices)",
@@ -3996,15 +4113,19 @@ func (e par2ArticleDeadline) As(target any) bool { return errors.As(e.err, targe
 // every-provider-corrupt slice makes it terminal, a short read or bad
 // checksum alone suspect. A repairErr classed transient (the stream stopped
 // on a retryable error, such as a posted file that failed to match this
-// pass) keeps the stop transient. With no cause counted the stop has no
-// class of its own, and repairErr decides.
-func par2RoundCapError(confirmedMissing, corrupt, shortRead, checksumBad int, repairErr error) error {
+// pass) keeps the stop transient. So does any unconfirmed slice: one not
+// found, or corrupt, on the providers that answered while another gave no
+// answer. The damage over budget may then be on articles that provider
+// holds, so the pass backs off and asks again rather than calling the
+// posting unrepairable. With no cause counted the stop has no class of its
+// own, and repairErr decides.
+func par2RoundCapError(confirmedMissing, corrupt, shortRead, checksumBad, unconfirmed int, repairErr error) error {
 	class := par2Suspect
 	if confirmedMissing > 0 || corrupt > 0 {
 		class = par2Terminal
 	}
 	var classed par2Classed
-	if errors.As(repairErr, &classed) && classed.par2Class() == par2Transient {
+	if unconfirmed > 0 || errors.As(repairErr, &classed) && classed.par2Class() == par2Transient {
 		class = par2Transient
 	}
 	type cause struct {
@@ -4017,6 +4138,7 @@ func par2RoundCapError(confirmedMissing, corrupt, shortRead, checksumBad int, re
 		{corrupt, "corrupt on every provider"},
 		{shortRead, "decoded shorter than their recorded size"},
 		{checksumBad, "failed their PAR2 checksum"},
+		{unconfirmed, "not found while a provider gave no answer"},
 	} {
 		if c.n > 0 {
 			causes = append(causes, c)
@@ -4570,8 +4692,24 @@ func (p *Par2Repair) invalidateCachedRanges(nzb *storage.NZB, nzbID, entryName s
 	}
 	var forget func(file string, off, length int64)
 	if fw := p.dfsCacheForgetter(); fw != nil {
-		folder := p.dfsCacheFolder(nzbID, entryName)
-		forget = func(file string, off, length int64) { fw.ForgetCachedRange(folder, file, off, length) }
+		// Every folder serving the file holds its own copy (a split
+		// season's folder as well as the pack's). forget is called with the
+		// output file's name, resolved once per name; the delayed second
+		// forget runs on another goroutine.
+		var mu sync.Mutex
+		folders := make(map[string][]string)
+		forget = func(file string, off, length int64) {
+			mu.Lock()
+			fs, ok := folders[file]
+			if !ok {
+				fs = p.manager.dfsCacheFolders(nzbID, file, entryName)
+				folders[file] = fs
+			}
+			mu.Unlock()
+			for _, folder := range fs {
+				fw.ForgetCachedRange(folder, file, off, length)
+			}
+		}
 	}
 	invalidateRepaired(nzb, pending, refresh, forget, func(d time.Duration, f func()) { time.AfterFunc(d, f) })
 }
@@ -4744,7 +4882,8 @@ func censusUnnamedVolumes(indexFiles []storage.Par2FileRef) ([]par2Volume, []sto
 // repeats the index's metadata at least once, so the new count is at least
 // the real one, as the census's is meant to be; a count is only ever
 // raised. vols is copied before a change. Named volumes are untouched;
-// numbered ones only when censusNumberedVolumes marked them sized.
+// numbered ones only when censusNumberedVolumes marked them sized (equal
+// sizes, or a lone volume).
 func recountSizedVolumes(vols []par2Volume, files []storage.Par2FileRef, sliceSize int64) []par2Volume {
 	if sliceSize <= 0 {
 		return vols
@@ -4832,12 +4971,14 @@ func censusNamedPar2Volumes(files []storage.Par2FileRef) (vols []par2Volume, ind
 // and the solve gates on the slices actually parsed (topUpParsedRecovery). A
 // numbered file no larger than the smallest stays an index file.
 //
-// When two of the volumes share a size (par2cmdline -u/-n), the smallest
-// step is a whole volume, not a slice, and every count is one per step:
-// all of the set's volumes are marked sized, so recountSizedVolumes counts
-// them from the parsed slice size, and the checks before a pass take the
-// estimate as unknown (par2RecoveryEstimateUnknown). A doubling set (North
-// Glen's) keeps its counts.
+// When two of the volumes share a size (par2cmdline -u/-n; see sizesRepeat
+// for the slack an estimated size needs), the smallest step is a whole
+// volume, not a slice, and every count is one per step; a lone volume is
+// its own step, one slice. Then all of the set's volumes are marked sized,
+// so recountSizedVolumes counts them from the parsed slice size, and the
+// checks before a pass take the estimate as unknown
+// (par2RecoveryEstimateUnknown). A doubling set (North Glen's) keeps its
+// counts.
 func censusNumberedVolumes(vols []par2Volume, indexFiles []storage.Par2FileRef) ([]par2Volume, []storage.Par2FileRef) {
 	base := int64(-1)
 	var numbered []storage.Par2FileRef
@@ -4876,7 +5017,7 @@ func censusNumberedVolumes(vols []par2Volume, indexFiles []storage.Par2FileRef) 
 		volSizes = append(volSizes, f.Size)
 		vols = append(vols, par2Volume{ref: f, count: uint32(n)})
 	}
-	if sizesRepeat(volSizes) {
+	if len(volSizes) == 1 || sizesRepeat(volSizes) {
 		for i := first; i < len(vols); i++ {
 			vols[i].sized = true
 		}
@@ -4897,9 +5038,10 @@ func censusNumberedVolumes(vols []par2Volume, indexFiles []storage.Par2FileRef) 
 // A volume with only some articles gone is kept, behind the whole ones.
 //
 // Only the volumes that could actually be reached before the MaxRepairSlices
-// cap (smallest-first, plus one slack volume) are probed - fetchMoreVolumes
-// walks the same order and stops at the cap, so STAT-ing the long tail would
-// be wasted round trips. Volumes past that prefix keep their paper count, so
+// cap (smallest-first) are probed, plus one more so a gone volume inside the
+// cap still leaves a known one behind it - fetchMoreVolumes walks the same
+// order and stops at the cap, so STAT-ing the long tail would be wasted
+// round trips. Volumes past that prefix keep their paper count, so
 // the returned total stays a valid upper bound overall while being accurate
 // for the part a repair would actually use.
 //
@@ -5414,6 +5556,8 @@ func confirmStatMisses(
 			switch {
 			case err == nil:
 				verdicts[i] = verdictAlive
+			case nntp.IsPartialNotFound(err):
+				// Some provider gave no answer: it may hold the body.
 			case nntp.IsArticleNotFoundError(err) || nntp.IsCorruptArticleError(err):
 				f.badArticles.Store(pos.index, struct{}{})
 				verdicts[i] = verdictDead
@@ -5470,13 +5614,15 @@ type volumeFetchResult struct {
 // fires with fetchable volumes still on the list.
 //
 // Each call to fetchMoreVolumes resumes at nextVolIdx, so no source is
-// re-fetched. The loop stops when a pass adds no new source - the volume list
-// is exhausted, or fetchMoreVolumes' own consecutive-not-found abort tripped.
-// nextVolIdx advances by at least one whenever a source is added, so the loop
-// is bounded by len(vols). A still-short recovery set on return is not an
-// error here; the caller turns it into the verdict. parse re-parses (nil:
-// plainPar2Parse); runRepair's also asks another provider for the articles
-// behind bad-checksum packets.
+// re-fetched. The loop stops when a call adds no new source: one batch that
+// adds nothing does not, as fetchMoreVolumes goes on to the next batch
+// itself, so a call adds nothing only once the volume list is exhausted or
+// par2RecoveryMaxConsecutiveNotFound volumes in a row were gone. nextVolIdx
+// advances by at least one whenever a source is added, so the loop is
+// bounded by len(vols). A still-short recovery set on
+// return is not an error here; the caller turns it into the verdict.
+// parse re-parses (nil: plainPar2Parse); runRepair's also asks another
+// provider for the articles behind bad-checksum packets.
 func topUpParsedRecovery(
 	ctx context.Context,
 	logger zerolog.Logger,
@@ -5551,7 +5697,7 @@ func topUpSliceChecksums(
 			Msg("par2: fetched PAR2 files hold no slice checksums for some files, fetching another volume")
 		var added int
 		var err error
-		// A shortfall of one slice: the next volume, plus one slack volume.
+		// A shortfall of one slice: the next volume.
 		nextVolIdx, _, sources, added, err = fetchMoreVolumes(
 			ctx, logger, fetch, vols, nextVolIdx, 1, 0, sources, entryName, maxConc)
 		if err != nil {
@@ -5573,8 +5719,11 @@ func topUpSliceChecksums(
 }
 
 // computeRecoveryBatch selects the smallest prefix of vols whose cumulative
-// slice count >= shortfall, plus one slack volume when available.
-func computeRecoveryBatch(vols []par2Volume, shortfall uint32) []par2Volume {
+// slice count >= shortfall, plus up to spare more volumes. fetchVolumeBatch
+// asks for spares only once a volume has come back gone: a pass whose
+// volumes all answer pays for no volume it does not need (a whole volume
+// can be hundreds of MB on a remux).
+func computeRecoveryBatch(vols []par2Volume, shortfall uint32, spare int) []par2Volume {
 	if len(vols) == 0 || shortfall == 0 {
 		return nil
 	}
@@ -5584,23 +5733,42 @@ func computeRecoveryBatch(vols []par2Volume, shortfall uint32) []par2Volume {
 		cum += v.count
 		end = i + 1
 		if cum >= shortfall {
-			if i+1 < len(vols) {
-				end = i + 2
-			}
 			break
 		}
+	}
+	if spare > 0 {
+		end = min(end+spare, len(vols))
 	}
 	return vols[:end]
 }
 
+// recoverySpares is how many spare volumes the next batch takes when the
+// run of gone volumes so far is streak: none while the last volume answered,
+// otherwise enough that the wave which would bring the run to
+// par2RecoveryMaxConsecutiveNotFound also holds one volume past it, so three
+// gone volumes in a row do not end the search before a live one was asked.
+// That holds while the connection limit fits the whole batch in one wave.
+func recoverySpares(streak int) int {
+	if streak <= 0 {
+		return 0
+	}
+	return max(par2RecoveryMaxConsecutiveNotFound-streak, 0)
+}
+
 // fetchMoreVolumes fetches recovery volumes in waves of up to maxConc
 // parallel goroutines. Pre-computes the smallest target batch whose
-// cumulative slice count satisfies the shortfall plus one slack volume,
-// then processes it in maxConc-sized waves. Between waves, results are
-// walked in volume order to maintain a consecutive-not-found streak:
+// cumulative slice count satisfies the shortfall, then processes it in
+// maxConc-sized waves. Between waves, results are walked in volume order
+// to maintain a consecutive-not-found streak:
 // every volume a wave fetched is kept, and when the streak left at the end
 // of a wave reaches par2RecoveryMaxConsecutiveNotFound the remaining waves
 // are skipped. Successes and transport/transient errors reset the streak.
+// A batch that leaves the shortfall open is followed by the next batch,
+// sized on what is still short, with the streak carried over and spare
+// volumes added for it (recoverySpares): gone volumes at the start of the
+// list do not end the search with live volumes after them. The call
+// returns once the shortfall is met, no volume is left, or the streak
+// reached par2RecoveryMaxConsecutiveNotFound.
 //
 // Returns the updated position/count/sources so a later call - after
 // discovering MORE damage than originally estimated (see runRepair's retry
@@ -5624,8 +5792,10 @@ func fetchMoreVolumes(
 	return next, slices, out, added, err
 }
 
-// fetchVolumeBatch is fetchMoreVolumes, also returning how many of the
-// volumes tried were gone (430).
+// fetchVolumeBatch is fetchMoreVolumes, also returning the run of gone
+// (430) volumes the call ended on: par2RecoveryMaxConsecutiveNotFound or
+// more means the search gave up, 0 that the last volume tried fetched or
+// failed without a 430.
 func fetchVolumeBatch(
 	ctx context.Context,
 	logger zerolog.Logger,
@@ -5643,7 +5813,7 @@ func fetchVolumeBatch(
 	if needed > fetchedSlices {
 		shortfall = needed - fetchedSlices
 	}
-	batch := computeRecoveryBatch(remaining, shortfall)
+	batch := computeRecoveryBatch(remaining, shortfall, 0)
 	if len(batch) == 0 {
 		return nextVolIdx, fetchedSlices, sources, 0, 0, nil
 	}
@@ -5720,6 +5890,12 @@ func fetchVolumeBatch(
 		if consecutiveNotFound >= par2RecoveryMaxConsecutiveNotFound || fetchedSlices >= needed {
 			break
 		}
+		// The batch is done and still short: size the next one on the
+		// volumes left. Each batch moves nextVolIdx past at least one
+		// volume, so this is bounded by len(vols).
+		if waveStart == len(batch) && ctx.Err() == nil {
+			batch, waveStart = computeRecoveryBatch(vols[nextVolIdx:], needed-fetchedSlices, recoverySpares(consecutiveNotFound)), 0
+		}
 	}
 
 	logger.Info().
@@ -5737,9 +5913,9 @@ func fetchVolumeBatch(
 	// short for a reason that says nothing about the recovery data. Say so,
 	// or the caller's "only M recovery slices" shortfall reads as terminal.
 	if err := ctx.Err(); err != nil && fetchedSlices < needed {
-		return nextVolIdx, fetchedSlices, sources, added, volsNotFound, err
+		return nextVolIdx, fetchedSlices, sources, added, consecutiveNotFound, err
 	}
-	return nextVolIdx, fetchedSlices, sources, added, volsNotFound, nil
+	return nextVolIdx, fetchedSlices, sources, added, consecutiveNotFound, nil
 }
 
 // countPar2TransportFails wraps a PAR2 article fetch so that every failure
@@ -5749,11 +5925,13 @@ func fetchVolumeBatch(
 // timeout returns: testing it instead of jobCtx skipped every timeout as if
 // the job had been cancelled, and one slow recovery article made the
 // shortfall terminal. Siblings cancelled after a real failure are counted
-// too; that is harmless, as the count only needs to be non-zero.
+// too; that is harmless, as the count only needs to be non-zero. A 430 some
+// provider gave no answer for (a partial not-found) counts as well: the
+// article may be on the provider that was not asked.
 func countPar2TransportFails(jobCtx context.Context, fetch articleFetchFunc, fails *atomic.Int32) articleFetchFunc {
 	return func(fctx context.Context, messageID string) ([]byte, error) {
 		data, err := fetch(fctx, messageID)
-		if err != nil && !nntp.IsArticleNotFoundError(err) && jobCtx.Err() == nil {
+		if err != nil && (!nntp.IsArticleNotFoundError(err) || nntp.IsPartialNotFound(err)) && jobCtx.Err() == nil {
 			fails.Add(1)
 		}
 		return data, err
@@ -6636,7 +6814,7 @@ func par2SkippedPacketRange(data []byte, offset int64) (int, int) {
 // slice handed in is not modified) and how many articles changed; the
 // caller re-parses when that is non-zero. With no other provider, or an
 // unmapped source, nothing changes and the shortfall that follows is
-// transient (see par2RecoveryShortfall).
+// suspect (see par2RecoveryShortfall).
 func refetchMisservedPar2Articles(ctx context.Context, logger zerolog.Logger, idx *par2.Index, sources []par2.Source,
 	files map[string]storage.Par2FileRef, pv *par2Provenance, refetch par2RefetchFunc, entryName string) ([]par2.Source, int) {
 	if idx == nil || len(idx.SkippedPackets) == 0 || pv == nil || refetch == nil {

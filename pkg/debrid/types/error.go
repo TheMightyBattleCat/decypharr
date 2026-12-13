@@ -1,5 +1,10 @@
 package types
 
+import (
+	"errors"
+	"fmt"
+)
+
 type Error struct {
 	Message string `json:"message"`
 	Code    string `json:"code"`
@@ -38,3 +43,14 @@ var ErrAvailabilityUnsupported = &Error{
 	Message: "Availability checks are not supported",
 	Code:    "availability_unsupported",
 }
+
+// ErrTorrentListIncomplete marks a torrent list that may miss torrents the
+// provider still holds (a page came back empty before the reported total,
+// or a listed torrent could not be read). GetTorrents returns it, wrapped,
+// together with the torrents it did read: they are good to add or update,
+// but a torrent missing from the list must not be taken as gone.
+var ErrTorrentListIncomplete = errors.New("torrent list incomplete")
+
+// ErrTorrentListLimited is the incomplete list a debrid's "limit" setting
+// asks for: expected, so it is not reported as a failure.
+var ErrTorrentListLimited = fmt.Errorf("torrent list stopped at the debrid's limit: %w", ErrTorrentListIncomplete)

@@ -29,10 +29,9 @@ import (
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
-// plexSessionFetchTimeout bounds one /status/sessions request so an
-// unreachable/hanging Plex server can't stall the calling stream request
-// (Observe runs inline in the ranged-read path - see stream.go) beyond a
-// bounded worst case.
+// plexSessionFetchTimeout bounds one /status/sessions request (and each
+// transcode-session metadata call) so a hanging Plex server can't hold the
+// background refresh, and with it the session list's next update, for long.
 const plexSessionFetchTimeout = 5 * time.Second
 
 // plexWarnInterval throttles the "Plex unreachable" log line - refresh may
@@ -46,9 +45,8 @@ const plexWarnInterval = 5 * time.Minute
 // enough to move the gate toward fail-closed.
 const plexSessionFetchRetries = 3
 
-// plexSessionRetryDelay separates retry attempts within one refresh call.
-// Kept short since plexSessionFetchTimeout already bounds each attempt and
-// Observe runs inline in the ranged-read path.
+// plexSessionRetryDelay separates retry attempts within one refresh.
+// Kept short since plexSessionFetchTimeout already bounds each attempt.
 const plexSessionRetryDelay = 250 * time.Millisecond
 
 // plexSessionGraceMinimum floors the grace window (see refresh) so a very
@@ -147,6 +145,7 @@ type plexSessionChecker struct {
 
 	mu          sync.Mutex
 	fetched     time.Time
+	refreshing  bool                       // a fetch is running (see refresh); at most one at a time
 	lastSuccess time.Time                  // last time a poll succeeded; zero if it never has
 	degraded    bool                       // true once a failed poll has exceeded the grace window; isPlexWatching denies everything while degraded
 	resolved    map[string]sessionProgress // resolved absolute file path -> playback progress of files in active sessions, from the last successful poll
@@ -170,12 +169,16 @@ func newPlexSessionChecker(m *Manager) *plexSessionChecker {
 // (PlexConfig.URL unset). Once enabled, false whenever degraded - Plex has
 // stayed unreachable past the grace window in refresh - so an unreachable
 // Plex server denies precache rather than firing on background activity.
+//
+// It answers from the session list as it stands and never waits on Plex:
+// Observe calls it inside a playback read. A stale list starts a refresh in
+// the background, and until a fetch has succeeded the answer is false.
 func (c *plexSessionChecker) isPlexWatching(entry *storage.Entry, filename string) bool {
 	cfg := config.Get().Plex
 	if !cfg.Enabled() {
 		return true
 	}
-	c.refresh(cfg)
+	c.refresh(cfg, false)
 
 	expected := filepath.Join(c.manager.GetTorrentMountPath(entry), filename)
 
@@ -194,16 +197,17 @@ func (c *plexSessionChecker) isPlexWatching(entry *storage.Entry, filename strin
 // isPlexWatching it counts a paused or buffering session, so pausing does
 // not stop a read-ahead.
 //
-// refresh false answers from the session list as it stands, without asking
-// Plex - for a caller that must not wait on Plex. A list too old to trust
-// (plexWatchStaleAfter refreshes) is then "don't know".
+// It always answers from the session list as it stands; refresh true also
+// starts a background refresh of a stale list, refresh false leaves the list
+// alone. A list too old to trust (plexWatchStaleAfter refreshes) is "don't
+// know".
 func (c *plexSessionChecker) watchState(entry *storage.Entry, filename string, refresh bool) plexWatch {
 	cfg := config.Get().Plex
 	if !cfg.Enabled() {
 		return plexWatchUnknown
 	}
 	if refresh {
-		c.refresh(cfg)
+		c.refresh(cfg, false)
 	}
 
 	expected := filepath.Join(c.manager.GetTorrentMountPath(entry), filename)
@@ -238,20 +242,35 @@ func (c *plexSessionChecker) sessionProgress() map[string]sessionProgress {
 }
 
 // refresh re-fetches and re-resolves Plex's session list if the cached one
-// is older than cfg.SessionTTL(). A failing poll is retried up to
-// plexSessionFetchRetries times before being treated as a failure; if every
-// attempt fails, the checker keeps serving the last resolved session list
-// as though healthy until time.Since(lastSuccess) exceeds the grace window
-// (max(2*cfg.SessionTTL(), plexSessionGraceMinimum)), at which point it
-// flips degraded so isPlexWatching starts denying precache.
-func (c *plexSessionChecker) refresh(cfg config.PlexConfig) {
+// is older than cfg.SessionTTL() and no fetch is running already: one fetch
+// at a time, whose result every caller then reads. wait false runs the
+// fetch in a background goroutine and returns at once (the read path);
+// wait true runs it in the caller (the progress poll, off the read path).
+func (c *plexSessionChecker) refresh(cfg config.PlexConfig, wait bool) {
 	c.mu.Lock()
-	stale := time.Since(c.fetched) >= cfg.SessionTTL()
+	start := !c.refreshing && time.Since(c.fetched) >= cfg.SessionTTL()
+	if start {
+		c.refreshing = true
+	}
 	c.mu.Unlock()
-	if !stale {
+	if !start {
 		return
 	}
+	if wait {
+		c.fetchAndStore(cfg)
+		return
+	}
+	go c.fetchAndStore(cfg)
+}
 
+// fetchAndStore is refresh's fetch; the caller has set c.refreshing. A
+// failing poll is retried up to plexSessionFetchRetries times before being
+// treated as a failure; if every attempt fails, the checker keeps serving
+// the last resolved session list as though healthy until
+// time.Since(lastSuccess) exceeds the grace window
+// (max(2*cfg.SessionTTL(), plexSessionGraceMinimum)), at which point it
+// flips degraded so isPlexWatching starts denying precache.
+func (c *plexSessionChecker) fetchAndStore(cfg config.PlexConfig) {
 	var files []plexSessionFile
 	var err error
 	for attempt := 0; attempt < plexSessionFetchRetries; attempt++ {
@@ -272,6 +291,7 @@ func (c *plexSessionChecker) refresh(cfg config.PlexConfig) {
 		}
 		c.mu.Lock()
 		c.fetched = now
+		c.refreshing = false
 		c.degraded = c.lastSuccess.IsZero() || time.Since(c.lastSuccess) >= grace
 		c.mu.Unlock()
 		c.warnDebounced(err)
@@ -285,6 +305,7 @@ func (c *plexSessionChecker) refresh(cfg config.PlexConfig) {
 	}
 	c.mu.Lock()
 	c.fetched = now
+	c.refreshing = false
 	c.lastSuccess = now
 	c.degraded = false
 	c.resolved = resolved
@@ -411,7 +432,7 @@ func resolvePlexSessionPaths(files []plexSessionFile) map[string]sessionProgress
 
 // resolvePlexSessionPath is one path's resolution for resolvePlexSessionPaths.
 func resolvePlexSessionPath(path string) string {
-	if target := readSymlinkTarget(path); target != "" {
+	if target, _ := readSymlinkTarget(path); target != "" {
 		return target
 	}
 	return filepath.Clean(path)

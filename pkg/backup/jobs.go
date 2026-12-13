@@ -220,7 +220,9 @@ func (s *BackupService) capture(ctx context.Context, bs BlobStore, c Component, 
 			return ComponentEntry{}, err
 		}
 		s.recordCheck(m)
-		return ComponentEntry{Manifest: ref.SHA256, Rows: len(m.Rows), Roots: m.Roots}, nil
+		entry := ComponentEntry{Manifest: ref.SHA256, Rows: len(m.Rows), Roots: m.Roots}
+		entry.Undecodable, entry.UndecodableRecords = undecodableSummary(m.Undecodable)
+		return entry, nil
 	}
 	return ComponentEntry{}, fmt.Errorf("%w: unknown component %q", ErrInvalid, c)
 }

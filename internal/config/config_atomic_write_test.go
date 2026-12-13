@@ -28,11 +28,25 @@ func runAtomicWriteChild(t *testing.T, name, dir string) string {
 	return string(out)
 }
 
+// atomicWriteLimitFileSize lowers the soft limit until the test ends. It is
+// restored before the binary exits, or writing the coverage data under -cover
+// fails too. The hard limit is left alone: it cannot be raised again.
 func atomicWriteLimitFileSize(t *testing.T, limit uint64) {
 	t.Helper()
-	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: limit, Max: limit}); err != nil {
+	var old syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &old); err != nil {
+		t.Fatalf("getrlimit: %v", err)
+	}
+	cut := old
+	cut.Cur = limit
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &cut); err != nil {
 		t.Fatalf("setrlimit: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &old); err != nil {
+			t.Errorf("restore rlimit: %v", err)
+		}
+	})
 }
 
 func lastLines(s string, n int) string {

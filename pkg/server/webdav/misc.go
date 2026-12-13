@@ -39,6 +39,16 @@ func fastEscapePath(p string) string {
 	return b.String()
 }
 
+// escapePathElement percent-encodes name as a single path element: as
+// fastEscapePath, but a '/' becomes %2F, and a name that is only "." or ".."
+// is encoded whole so a client resolving the href keeps it as a name.
+func escapePathElement(name string) string {
+	if name == "." || name == ".." {
+		return strings.Repeat("%2E", len(name))
+	}
+	return strings.ReplaceAll(fastEscapePath(name), "/", "%2F")
+}
+
 type entryItem struct {
 	escHref string // already XML-safe + percent-escaped
 	escName string
@@ -49,31 +59,39 @@ type entryItem struct {
 
 type httpRange struct{ start, end int64 }
 
-func parseRange(s string, size int64) ([]httpRange, error) {
+// parseRange reads a Range header for a file of size bytes. It returns the
+// satisfiable ranges and the number of well-formed range specs: a spec past
+// the end counts in specs but is not in ranges. The unit is compared without
+// case and may have spaces round it. Any spec that is not digits-dash-digits
+// (a sign, a reversed range, garbage) makes the whole header invalid.
+func parseRange(s string, size int64) (ranges []httpRange, specs int, err error) {
 	if s == "" {
-		return nil, nil
+		return nil, 0, nil
 	}
-	const b = "bytes="
-	if !strings.HasPrefix(s, b) {
-		return nil, fmt.Errorf("invalid range")
+	unit, set, ok := strings.Cut(s, "=")
+	if !ok || !strings.EqualFold(strings.TrimSpace(unit), "bytes") {
+		return nil, 0, fmt.Errorf("invalid range")
 	}
 
-	var ranges []httpRange
-	for ra := range strings.SplitSeq(s[len(b):], ",") {
+	for ra := range strings.SplitSeq(set, ",") {
 		ra = strings.TrimSpace(ra)
 		if ra == "" {
 			continue
 		}
 		before, after, ok := strings.Cut(ra, "-")
 		if !ok {
-			return nil, fmt.Errorf("invalid range")
+			return nil, 0, fmt.Errorf("invalid range")
 		}
 		start, end := strings.TrimSpace(before), strings.TrimSpace(after)
 		var r httpRange
 		if start == "" {
-			i, err := strconv.ParseInt(end, 10, 64)
-			if err != nil {
-				return nil, fmt.Errorf("invalid range")
+			i, ok := parseRangeInt(end)
+			if !ok {
+				return nil, 0, fmt.Errorf("invalid range")
+			}
+			specs++
+			if i == 0 {
+				continue // a zero-length suffix: unsatisfiable
 			}
 			if i > size {
 				i = size
@@ -81,37 +99,53 @@ func parseRange(s string, size int64) ([]httpRange, error) {
 			r.start = size - i
 			r.end = size - 1
 		} else {
-			i, err := strconv.ParseInt(start, 10, 64)
-			if err != nil || i < 0 {
-				return nil, fmt.Errorf("invalid range")
+			i, ok := parseRangeInt(start)
+			if !ok {
+				return nil, 0, fmt.Errorf("invalid range")
 			}
 			r.start = i
 			if end == "" {
 				r.end = size - 1
 			} else {
-				i, err := strconv.ParseInt(end, 10, 64)
-				if err != nil || r.start > i {
-					return nil, fmt.Errorf("invalid range")
+				i, ok := parseRangeInt(end)
+				if !ok || r.start > i {
+					return nil, 0, fmt.Errorf("invalid range")
 				}
 				if i >= size {
 					i = size - 1
 				}
 				r.end = i
 			}
+			specs++
 		}
 		if r.start > size-1 {
 			continue
 		}
 		ranges = append(ranges, r)
 	}
-	return ranges, nil
+	return ranges, specs, nil
 }
 
-// Basic XML escaping function
+// parseRangeInt reads a range position: digits only, no sign.
+func parseRangeInt(s string) (int64, bool) {
+	if s == "" || strings.TrimLeft(s, "0123456789") != "" {
+		return 0, false
+	}
+	i, err := strconv.ParseInt(s, 10, 64)
+	return i, err == nil
+}
+
+// xmlEscape escapes the XML specials and drops the runes XML 1.0 does not
+// allow at all (control characters other than tab, LF and CR, U+FFFE and
+// U+FFFF; a byte that is not UTF-8 becomes U+FFFD), so a name stored with
+// one still lists instead of making the whole PROPFIND answer unparseable.
 func xmlEscape(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0xFFFE || r == 0xFFFF {
+			continue
+		}
 		switch r {
 		case '&':
 			b.WriteString("&amp;")
@@ -143,17 +177,23 @@ func convertToXML(cleanPath string, currentInfo *manager.FileInfo, children []ma
 		})
 	}
 
+	// Each child's href is the escaped parent plus its name escaped as one
+	// path element: joining the raw name would clean it ("..", "a//b") or
+	// split it at a '/' it holds, so the href would name another path.
+	parent := fastEscapePath(path.Join("/", cleanPath))
+	if !strings.HasSuffix(parent, "/") {
+		parent += "/"
+	}
 	for _, info := range children {
 
 		nm := info.Name()
-		// build raw href
-		href := path.Join("/", cleanPath, nm)
+		href := parent + escapePathElement(nm)
 		if info.IsDir() {
 			href += "/"
 		}
 
 		entries = append(entries, entryItem{
-			escHref: xmlEscape(fastEscapePath(href)),
+			escHref: xmlEscape(href),
 			escName: xmlEscape(nm),
 			isDir:   info.IsDir(),
 			size:    info.Size(),

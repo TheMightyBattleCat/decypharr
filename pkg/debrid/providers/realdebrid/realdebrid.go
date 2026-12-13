@@ -46,12 +46,25 @@ type RealDebrid struct {
 	autoExpiresLinksAfter time.Duration
 	logger                zerolog.Logger
 
-	rarSemaphore       chan struct{}
-	Profile            *types.Profile
+	rarSemaphore chan struct{}
+	// profileMu guards profile and profileLastFetched: New's goroutine
+	// and the stats collector both call GetProfile.
+	profileMu          sync.Mutex
+	profile            *types.Profile
 	profileLastFetched time.Time
 	config             config.Debrid
 	retries            int
+	// statusPollInterval is CheckStatus's wait before each status read
+	// (0: defaultStatusPollInterval). Tests shorten it.
+	statusPollInterval time.Duration
 }
+
+const (
+	defaultStatusPollInterval = 2 * time.Second
+	// maxFileSelectionRounds bounds how often CheckStatus selects files
+	// for a torrent the provider keeps in waiting_files_selection.
+	maxFileSelectionRounds = 5
+)
 
 func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*RealDebrid, error) {
 	headers := map[string]string{
@@ -75,6 +88,7 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*RealDebrid
 		request.WithRateLimiter(ratelimits["main"]),
 		request.WithRetryableStatus(retryStatuses...),
 		request.WithProxy(dc.Proxy),
+		request.WithSkipTLSVerify(dc.TLSSkipVerify),
 	}
 
 	repairOpts := []request.ClientOption{
@@ -84,6 +98,7 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*RealDebrid
 		request.WithRetryableStatus(retryStatuses...),
 		request.WithRateLimiter(ratelimits["repair"]),
 		request.WithProxy(dc.Proxy),
+		request.WithSkipTLSVerify(dc.TLSSkipVerify),
 	}
 
 	r := &RealDebrid{
@@ -177,6 +192,10 @@ func (r *RealDebrid) doPut(endpoint string, body []byte, contentType string, res
 
 // doGetWithClient performs a GET using a specific client
 func (r *RealDebrid) doGetWithClient(client *request.Client, fullURL string, queryParams map[string]string, result any) (*http.Response, error) {
+	return r.doGetWithClientCtx(context.Background(), client, fullURL, queryParams, result)
+}
+
+func (r *RealDebrid) doGetWithClientCtx(ctx context.Context, client *request.Client, fullURL string, queryParams map[string]string, result any) (*http.Response, error) {
 	u, err := url.Parse(fullURL)
 	if err != nil {
 		return nil, err
@@ -190,7 +209,7 @@ func (r *RealDebrid) doGetWithClient(client *request.Client, fullURL string, que
 		u.RawQuery = q.Encode()
 	}
 
-	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -273,7 +292,7 @@ func (r *RealDebrid) getSelectedFiles(t *types.Torrent, data torrentInfo) (map[s
 
 	// Standard case - map files to links
 	if len(selectedFiles) > len(data.Links) {
-		return files, nil
+		return files, fmt.Errorf("realdebrid torrent %s: %d selected files but %d links", t.Name, len(selectedFiles), len(data.Links))
 	}
 
 	for i, f := range selectedFiles {
@@ -286,13 +305,25 @@ func (r *RealDebrid) getSelectedFiles(t *types.Torrent, data torrentInfo) (map[s
 	return files, nil
 }
 
-func (r *RealDebrid) handleRarFallback(t *types.Torrent, data torrentInfo) map[string]types.File {
+// handleRarFallback lists the archive itself as one file. data.Bytes is the
+// selected members' total, not the archive's length, so the size comes from the
+// archive's unrestricted link; it is used only when there is no link.
+func (r *RealDebrid) handleRarFallback(t *types.Torrent, data torrentInfo, link types.DownloadLink) map[string]types.File {
+	size := link.Size
+	if size <= 0 && !link.Empty() {
+		if archive, err := rar.NewHttpFile(link.DownloadLink); err == nil {
+			size = archive.FileSize
+		}
+	}
+	if size <= 0 {
+		size = data.Bytes
+	}
 	files := make(map[string]types.File)
 	file := types.File{
 		TorrentId: t.Id,
 		Id:        "0",
 		Name:      t.Name + ".rar",
-		Size:      data.Bytes,
+		Size:      size,
 		IsRar:     true,
 		ByteRange: nil,
 		Path:      t.Name + ".rar",
@@ -313,33 +344,33 @@ func (r *RealDebrid) handleRarArchive(t *types.Torrent, data torrentInfo, select
 
 	files := make(map[string]types.File)
 
-	if !r.config.UnpackRar {
-		r.logger.Debug().Msgf("RAR file detected, but unpacking is disabled: %s. Falling back to single file representation.", t.Name)
-		return r.handleRarFallback(t, data), nil
-	}
-
-	r.logger.Info().Msgf("RAR file detected, unpacking: %s", t.Name)
 	linkFile := &types.File{TorrentId: t.Id, Link: data.Links[0]}
 	downloadLinkObj, err := r.GetDownloadLink(context.Background(), t.Id, linkFile)
 
 	if err != nil {
 		r.logger.Debug().Err(err).Msgf("Error getting download link for RAR file: %s. Falling back to single file representation.", t.Name)
-		return r.handleRarFallback(t, data), nil
+		return r.handleRarFallback(t, data, downloadLinkObj), nil
 	}
 
+	if !r.config.UnpackRar {
+		r.logger.Debug().Msgf("RAR file detected, but unpacking is disabled: %s. Falling back to single file representation.", t.Name)
+		return r.handleRarFallback(t, data, downloadLinkObj), nil
+	}
+
+	r.logger.Info().Msgf("RAR file detected, unpacking: %s", t.Name)
 	dlLink := downloadLinkObj.DownloadLink
 	reader, err := rar.NewReader(dlLink)
 
 	if err != nil {
 		r.logger.Debug().Err(err).Msgf("Error creating RAR reader for %s. Falling back to single file representation.", t.Name)
-		return r.handleRarFallback(t, data), nil
+		return r.handleRarFallback(t, data, downloadLinkObj), nil
 	}
 
 	rarFiles, err := reader.GetFiles()
 
 	if err != nil {
 		r.logger.Debug().Err(err).Msgf("Error reading RAR files for %s. Falling back to single file representation.", t.Name)
-		return r.handleRarFallback(t, data), nil
+		return r.handleRarFallback(t, data, downloadLinkObj), nil
 	}
 
 	// Create lookup map for faster matching
@@ -354,6 +385,11 @@ func (r *RealDebrid) handleRarArchive(t *types.Torrent, data torrentInfo, select
 
 	for _, rarFile := range rarFiles {
 		if file, exists := fileMap[rarFile.Name()]; exists {
+			// A byte range serves the file only if it holds all of it as is.
+			if !rarFile.Whole() || rarFile.Size != file.Size {
+				r.logger.Warn().Msgf("RAR file %s is not stored whole in the archive of torrent: %s", rarFile.Name(), t.Name)
+				continue
+			}
 			file.IsRar = true
 			file.ByteRange = rarFile.ByteRange()
 			file.Link = data.Links[0]
@@ -365,10 +401,33 @@ func (r *RealDebrid) handleRarArchive(t *types.Torrent, data torrentInfo, select
 	}
 	if len(files) == 0 {
 		r.logger.Warn().Msgf("No valid files found in RAR archive for torrent: %s", t.Name)
-		return r.handleRarFallback(t, data), nil
+		return r.handleRarFallback(t, data, downloadLinkObj), nil
+	}
+	// Side files or a sample alone would complete the torrent without the movie.
+	if missingLargerMedia(selectedFiles, files) {
+		r.logger.Warn().Msgf("The largest media file in the RAR archive of torrent %s cannot be served from its byte range", t.Name)
+		return r.handleRarFallback(t, data, downloadLinkObj), nil
 	}
 	r.logger.Info().Msgf("Unpacked RAR archive for torrent: %s with %d files", t.Name, len(files))
 	return files, nil
+}
+
+// missingLargerMedia reports whether a selected media file left out of mapped
+// is larger than every mapped media file (or no media file was mapped): the
+// movie is missing and a sample or side file cannot stand in for it.
+func missingLargerMedia(selected []types.File, mapped map[string]types.File) bool {
+	largest := int64(-1)
+	for name, f := range mapped {
+		if utils.IsMediaFile(name) && f.Size > largest {
+			largest = f.Size
+		}
+	}
+	for _, f := range selected {
+		if _, ok := mapped[f.Name]; !ok && utils.IsMediaFile(f.Name) && f.Size > largest {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *RealDebrid) getTorrentFiles(t *types.Torrent, data torrentInfo) map[string]types.File {
@@ -576,20 +635,47 @@ func (r *RealDebrid) UpdateTorrent(t *types.Torrent) error {
 	}
 }
 
-func (r *RealDebrid) CheckStatus(t *types.Torrent) (*types.Torrent, error) {
+// CheckStatus reads the torrent's status, selecting its files while the
+// provider waits for that. Errors are typed: TorrentNotFoundError when the
+// provider answers 404, a ProviderTransientError when the answer says
+// nothing about the torrent (transport error, other non-2xx, a body that
+// cannot be decoded), and a plain error for a status the provider
+// reports as failed. The file selection is tried at most
+// maxFileSelectionRounds times, and ctx ends the wait.
+func (r *RealDebrid) CheckStatus(ctx context.Context, t *types.Torrent) (*types.Torrent, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	interval := r.statusPollInterval
+	if interval <= 0 {
+		interval = defaultStatusPollInterval
+	}
+	selections := 0
 	for {
-		time.Sleep(2 * time.Second)
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return t, ctx.Err()
+		case <-timer.C:
+		}
 
 		var data torrentInfo
 
-		resp, err := r.doGet(fmt.Sprintf("/torrents/info/%s", t.Id), &data)
+		resp, err := r.doGetWithClientCtx(ctx, r.client, r.Host+fmt.Sprintf("/torrents/info/%s", t.Id), nil, &data)
 		if err != nil {
+			if ctx.Err() != nil {
+				return t, ctx.Err()
+			}
 			r.logger.Info().Msgf("ERROR Checking file: %v", err)
-			return t, err
+			return t, customerror.NewProviderTransientError(err)
 		}
 
+		if resp.StatusCode == http.StatusNotFound {
+			return t, customerror.TorrentNotFoundError
+		}
 		if resp.StatusCode != http.StatusOK {
-			return t, fmt.Errorf("realdebrid API error: Status: %d", resp.StatusCode)
+			return t, customerror.NewProviderTransientError(fmt.Errorf("realdebrid API error: Status: %d", resp.StatusCode))
 		}
 
 		debridStatus := data.Status
@@ -614,22 +700,29 @@ func (r *RealDebrid) CheckStatus(t *types.Torrent) (*types.Torrent, error) {
 			if len(t.Files) == 0 {
 				return t, fmt.Errorf("no valid files found")
 			}
+			if selections >= maxFileSelectionRounds {
+				return t, customerror.NewError(fmt.Errorf("torrent %s: file selection did not take after %d tries", t.Name, selections), http.StatusBadGateway, "file_selection_stuck", false, false)
+			}
+			selections++
 			filesId := make([]string, 0)
 			for _, f := range t.Files {
 				filesId = append(filesId, f.Id)
 			}
 
 			selectURL := fmt.Sprintf("/torrents/selectFiles/%s", t.Id)
-			selectResp, err := r.doPostForm(selectURL, map[string]string{"files": strings.Join(filesId, ",")}, nil)
+			selectResp, err := r.doPostFormWithClient(ctx, r.client, r.Host+selectURL, map[string]string{"files": strings.Join(filesId, ",")}, nil, nil)
 			if err != nil {
-				return t, err
+				if ctx.Err() != nil {
+					return t, ctx.Err()
+				}
+				return t, customerror.NewProviderTransientError(err)
 			}
 
 			if selectResp.StatusCode != http.StatusNoContent {
 				if selectResp.StatusCode == 509 {
 					return nil, customerror.TooManyActiveDownloadsError
 				}
-				return t, fmt.Errorf("realdebrid API error: Status: %d", selectResp.StatusCode)
+				return t, customerror.NewProviderTransientError(fmt.Errorf("realdebrid API error: Status: %d", selectResp.StatusCode))
 			}
 			continue
 		} else if debridStatus == "downloaded" {
@@ -751,6 +844,10 @@ func (r *RealDebrid) CheckFile(ctx context.Context, infohash, link string) error
 	return nil
 }
 
+// errRateLimited reads as traffic exceeded to callers but does not set the
+// download key aside.
+var errRateLimited = fmt.Errorf("%w: %w", account.ErrRateLimited, customerror.TrafficExceededError)
+
 func (r *RealDebrid) fetchDownloadLink(ctx context.Context, account *account.Account, id string, file *types.File) (types.DownloadLink, error) {
 	emptyLink := types.DownloadLink{}
 	link := file.Link
@@ -770,8 +867,10 @@ func (r *RealDebrid) fetchDownloadLink(ctx context.Context, account *account.Acc
 		switch errResp.ErrorCode {
 		case 19, 24, 35:
 			return emptyLink, customerror.HosterUnavailableError
-		case 23, 34, 36:
+		case 23, 36:
 			return emptyLink, customerror.TrafficExceededError
+		case 34: // too many requests, not a used-up allowance
+			return emptyLink, errRateLimited
 		default:
 			return emptyLink, fmt.Errorf("realdebrid API error: Status: %d || Code: %d", resp.StatusCode, errResp.ErrorCode)
 		}
@@ -797,8 +896,12 @@ func (r *RealDebrid) GetDownloadLink(ctx context.Context, id string, file *types
 	return r.accountsManager.GetDownloadLink(ctx, id, file, r.fetchDownloadLink)
 }
 
-func (r *RealDebrid) getTorrents(offset int, limit int) (int, []*types.Torrent, error) {
-	torrents := make([]*types.Torrent, 0)
+// getTorrents reads one page of the torrent list. raw is the number of
+// items the page held, before the downloaded-only filter; total is the
+// list's X-Total-Count, or -1 when the answer has none.
+func (r *RealDebrid) getTorrents(offset int, limit int) (raw int, total int, torrents []*types.Torrent, err error) {
+	torrents = make([]*types.Torrent, 0)
+	total = -1
 
 	queryParams := make(map[string]string)
 	if offset > 0 {
@@ -811,7 +914,7 @@ func (r *RealDebrid) getTorrents(offset int, limit int) (int, []*types.Torrent, 
 	// Need to get headers, so we create request manually
 	u, err := url.Parse(r.Host + "/torrents")
 	if err != nil {
-		return 0, torrents, err
+		return 0, total, torrents, err
 	}
 	q := u.Query()
 	for k, v := range queryParams {
@@ -821,29 +924,31 @@ func (r *RealDebrid) getTorrents(offset int, limit int) (int, []*types.Torrent, 
 
 	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
 	if err != nil {
-		return 0, torrents, err
+		return 0, total, torrents, err
 	}
 
 	resp, err := r.client.Do(req)
 	if err != nil {
-		return 0, torrents, err
+		return 0, total, torrents, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNoContent {
-		return 0, torrents, nil
+		return 0, total, torrents, nil
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return 0, torrents, fmt.Errorf("realdebrid API error: %d", resp.StatusCode)
+		return 0, total, torrents, fmt.Errorf("realdebrid API error: %d", resp.StatusCode)
 	}
 
 	var data []TorrentsResponse
 	if err := request.DecodeJSON(resp, &data); err != nil {
-		return 0, torrents, err
+		return 0, total, torrents, err
 	}
 
-	totalItems, _ := strconv.Atoi(resp.Header.Get("X-Total-Count"))
+	if n, err := strconv.Atoi(resp.Header.Get("X-Total-Count")); err == nil && n >= 0 {
+		total = n
+	}
 	for _, t := range data {
 		if t.Status != "downloaded" {
 			continue
@@ -867,9 +972,16 @@ func (r *RealDebrid) getTorrents(offset int, limit int) (int, []*types.Torrent, 
 		}
 		torrents = append(torrents, t)
 	}
-	return totalItems, torrents, nil
+	return len(data), total, torrents, nil
 }
 
+// GetTorrents reads the whole downloaded-torrent list. Pages are counted by
+// the items they hold (not by the downloaded ones kept), and the list ends
+// once those reach the highest X-Total-Count seen. A page that comes back
+// empty (204 or []) before the total returns the torrents read so far with
+// an error wrapping types.ErrTorrentListIncomplete; the debrid's limit
+// setting returns them with types.ErrTorrentListLimited when the provider
+// holds more.
 func (r *RealDebrid) GetTorrents() ([]*types.Torrent, error) {
 	limit := 1000
 	if r.config.Limit != 0 {
@@ -878,27 +990,36 @@ func (r *RealDebrid) GetTorrents() ([]*types.Torrent, error) {
 	hardLimit := r.config.Limit
 
 	allTorrents := make([]*types.Torrent, 0)
-	var fetchError error
+	total := -1
 	offset := 0
 	for {
-		_, torrents, err := r.getTorrents(offset, limit)
+		raw, pageTotal, torrents, err := r.getTorrents(offset, limit)
 		if err != nil {
-			fetchError = err
-			break
+			return nil, err
 		}
-		totalTorrents := len(torrents)
-		if totalTorrents == 0 {
-			break
+		// The total never goes down: a later page reporting fewer items
+		// (an empty account for a moment, or a torrent removed between
+		// two reads) leaves the list short, so it reads as incomplete.
+		if pageTotal > total {
+			total = pageTotal
 		}
 		allTorrents = append(allTorrents, torrents...)
-		offset += totalTorrents
-		if hardLimit != 0 && len(allTorrents) >= hardLimit {
+		offset += raw
+		if raw == 0 {
+			if offset < total {
+				return allTorrents, fmt.Errorf("realdebrid: short torrent list: %d of %d: %w", offset, total, types.ErrTorrentListIncomplete)
+			}
 			break
 		}
-	}
-
-	if fetchError != nil {
-		return nil, fetchError
+		if total >= 0 && offset >= total {
+			break
+		}
+		if hardLimit != 0 && len(allTorrents) >= hardLimit {
+			if total < 0 || offset < total {
+				return allTorrents, types.ErrTorrentListLimited
+			}
+			break
+		}
 	}
 
 	return allTorrents, nil
@@ -989,17 +1110,26 @@ func (r *RealDebrid) getClientProfile(client *request.Client) (*types.Profile, e
 	return profile, nil
 }
 
+// GetProfile returns the account profile, cached for
+// profileCacheDuration. Each caller gets its own copy.
 func (r *RealDebrid) GetProfile() (*types.Profile, error) {
-	if r.Profile != nil && time.Since(r.profileLastFetched) < profileCacheDuration {
-		return r.Profile, nil
+	r.profileMu.Lock()
+	if r.profile != nil && time.Since(r.profileLastFetched) < profileCacheDuration {
+		cp := *r.profile
+		r.profileMu.Unlock()
+		return &cp, nil
 	}
+	r.profileMu.Unlock()
 	profile, err := r.getClientProfile(r.client)
 	if err != nil {
 		return nil, err
 	}
-	r.Profile = profile
+	r.profileMu.Lock()
+	r.profile = profile
 	r.profileLastFetched = time.Now()
-	return profile, nil
+	r.profileMu.Unlock()
+	cp := *profile
+	return &cp, nil
 }
 
 func (r *RealDebrid) GetAvailableSlots() (int, error) {

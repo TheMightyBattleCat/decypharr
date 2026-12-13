@@ -81,6 +81,22 @@ const (
 // connection.
 var errBodyNotConsumed = fmt.Errorf("yEnc decoder did not read the reply to its end: %w", nntpyenc.ErrDataCorruption)
 
+// errStreamIdle marks a reply that stopped arriving for a whole idle
+// deadline, before its status line or partway through its body.
+var errStreamIdle = errors.New("no bytes arrived")
+
+// errBodyBrokenOff marks a BODY reply the provider stopped sending part-way:
+// part of it arrived, then the provider hung up or reset the connection
+// before the end. Not a stall (errStreamIdle), nor a close from our side.
+var errBodyBrokenOff = errors.New("the provider closed the connection part-way through the body")
+
+// IsBodyBrokenOff reports whether err is a BODY reply the provider began
+// and then broke off by closing the connection. Asking the same provider
+// again at once usually gets the same broken body.
+func IsBodyBrokenOff(err error) bool {
+	return errors.Is(err, errBodyBrokenOff)
+}
+
 func (b *bodyReader) Read(p []byte) (int, error) {
 	if b.c.bodyTail&respTerminatorMask == respTerminator {
 		// The reply's terminator has been handed over and the decoder
@@ -169,7 +185,7 @@ func (c *Connection) nextBodyWithIdleDeadline(idle time.Duration) (nntpyenc.Body
 		// the race-free signal is "did we make progress within the
 		// deadline?". If not, format as a stall error.
 		if nanotimeNow()-c.lastProgressNS.Load() > int64(idle) {
-			err = fmt.Errorf("stream idle for %s: %w", idle, err)
+			err = fmt.Errorf("stream idle for %s: %w: %w", idle, errStreamIdle, err)
 		}
 	}
 	return res, err
@@ -323,6 +339,10 @@ type Connection struct {
 	// long it took from sending BODY to the end of the body, for the owning
 	// client's body routing (body_routing.go). Nil outside a client pool.
 	onBody func(n int64, d time.Duration)
+
+	// explore is the body-routing explorer turn this checkout was handed
+	// with (body_routing.go), nil otherwise. Ended on put or release.
+	explore *bodyExploreTurn
 }
 
 func (c *Connection) Close() error {
@@ -334,6 +354,11 @@ func (c *Connection) Close() error {
 
 func (c *Connection) IsClosed() bool {
 	return c.closed.Load()
+}
+
+// Host is the provider host this connection was dialed for.
+func (c *Connection) Host() string {
+	return c.address
 }
 
 func (c *Connection) authenticate() error {
@@ -440,19 +465,57 @@ func (c *Connection) sendCommandArg(command, arg string) error {
 	return c.writer.Flush()
 }
 
-// errBadCommandArg refuses a command argument that would end the command
-// line early. A message ID holding CR LF sends a second command; the server
+// errBadCommandArg refuses a command argument that cannot go out as one
+// argument. A message ID holding CR LF sends a second command; the server
 // answers both, and the connection is left one reply behind for its next
-// user. Nothing is written, so the connection stays in step and can be
-// pooled. It is not an *Error: never read as a missing article or a dead
-// connection, and failover returns it at once.
-var errBadCommandArg = errors.New("command argument holds CR, LF or NUL; not sent")
+// user. A message ID holding a space or a tab goes out as two arguments: a
+// server answers 501, which reads as the provider refusing commands, or
+// echoes part of it, which reads as a reply out of step. A message ID is
+// printable US-ASCII, so one holding any other byte is refused too. Nothing
+// is written, so the connection stays in step and can be pooled. It is not
+// an *Error: never read as a missing article, a dead connection or a refusal
+// by the provider, and failover returns it at once.
+var errBadCommandArg = errors.New("command argument holds white space, a control character or a non-ASCII byte; not sent")
+
+// IsBadMessageIDError reports whether err is a message ID refused before it
+// was sent (see errBadCommandArg). No provider was asked about the article.
+func IsBadMessageIDError(err error) bool {
+	return errors.Is(err, errBadCommandArg)
+}
+
+// BadMessageIDAsNotFound returns a message ID refused before it was sent
+// (IsBadMessageIDError) as a not-found that every provider gave: no
+// provider can be asked for that article, so it is missing, and not an
+// outage. Any other err, nil included, is returned as it is.
+func BadMessageIDAsNotFound(err error) error {
+	if !IsBadMessageIDError(err) {
+		return err
+	}
+	return &Error{Type: ErrorTypeArticleNotFound, Message: "message id cannot be sent: " + err.Error()}
+}
+
+// badCommandArg reports whether arg cannot be sent as command's argument.
+// A message ID (ARTICLE, BODY, HEAD, STAT) must be printable US-ASCII with
+// no space: any byte up to 0x20, or from 0x7f up, is refused. Other commands
+// refuse only CR, LF and NUL, so a password holding a space still logs in.
+func badCommandArg(command, arg string) bool {
+	switch command {
+	case "ARTICLE", "BODY", "HEAD", "STAT":
+		for i := 0; i < len(arg); i++ {
+			if arg[i] <= 0x20 || arg[i] >= 0x7f {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.ContainsAny(arg, "\r\n\x00")
+}
 
 // writeCommandArg buffers one command line without flushing it or touching
-// the connection's deadlines. An argument holding CR, LF or NUL is refused
+// the connection's deadlines. An argument badCommandArg refuses is refused
 // before anything is buffered.
 func (c *Connection) writeCommandArg(command, arg string) error {
-	if strings.ContainsAny(arg, "\r\n\x00") {
+	if badCommandArg(command, arg) {
 		return fmt.Errorf("%s %q: %w", command, arg, errBadCommandArg)
 	}
 	if _, err := c.writer.WriteString(command); err != nil {
@@ -617,6 +680,15 @@ func (c *Connection) requestBody(messageID string, idle time.Duration) (nntpyenc
 
 	res, err := c.nextBodyWithIdleDeadline(idle)
 	if err != nil {
+		// Part of the reply had arrived (the decoder drops a reply cut off
+		// mid-body, so its status line is not in res), then the provider
+		// hung up. Read before this function closes the connection
+		// itself: a close from our side (a cancelled caller, the idle
+		// janitor) is not the provider breaking off, nor is a pooled
+		// connection found closed before any byte arrived.
+		brokenOff := (res.StatusCode == 222 || res.StatusCode == 0) && c.firstReadNS != 0 && !c.closed.Load() &&
+			!errors.Is(err, errStreamIdle) && !errors.Is(err, errBodyNotConsumed) &&
+			!nntpyenc.IsCorruptArticle(err) && !isTimeoutLike(err) && isConnectionLike(err)
 		putBodyBuf(res.Data)
 		res.Data = nil
 		if errors.Is(err, errBodyNotConsumed) {
@@ -629,6 +701,9 @@ func (c *Connection) requestBody(messageID string, idle time.Duration) (nntpyenc
 			// Not one of the checks run at the terminator: the response
 			// may be half read.
 			_ = c.Close()
+		}
+		if brokenOff {
+			err = fmt.Errorf("%w: %w", errBodyBrokenOff, err)
 		}
 		if res.StatusCode == 0 {
 			return res, NewConnectionError(fmt.Errorf("failed to read body response: %w", err))
@@ -793,9 +868,33 @@ func (c *Connection) StreamBody(messageID string, w io.Writer) (int64, error) {
 // pwrite plus an exclusive buffer-lock acquisition; segment readers only see
 // bytes after Finalize, so one Write per article adds no visible latency.
 func (c *Connection) StreamBodyMeta(messageID string, w io.Writer) (int64, *YencMetadata, error) {
+	return c.streamBodyMeta(messageID, w, timeouts.StreamBodyTimeout, false)
+}
+
+// StreamBodyMetaIdle is StreamBodyMeta with its own idle deadline, for a
+// caller whose whole fetch has a deadline of its own: a server that stops
+// sending (before the status line or partway through the body) for idle
+// fails with a timeout, which failover answers by asking the next
+// provider. With the default deadline the caller's own ran out first, so
+// the stalled provider was asked again on every try.
+func (c *Connection) StreamBodyMetaIdle(messageID string, w io.Writer, idle time.Duration) (int64, *YencMetadata, error) {
+	return c.streamBodyMeta(messageID, w, idle, true)
+}
+
+func (c *Connection) streamBodyMeta(messageID string, w io.Writer, idle time.Duration, stallIsTimeout bool) (int64, *YencMetadata, error) {
 	start := time.Now()
-	res, err := c.requestBody(messageID, timeouts.StreamBodyTimeout)
+	res, err := c.requestBody(messageID, idle)
 	if err != nil {
+		if stallIsTimeout && errors.Is(err, errStreamIdle) {
+			// The janitor's close reads as a connection error; the
+			// provider gave no answer in time, and the reader counts
+			// timeouts towards a pad.
+			var ne *Error
+			if errors.As(err, &ne) && ne.Err != nil {
+				err = ne.Err
+			}
+			return 0, nil, NewTimeoutError(err)
+		}
 		return 0, nil, err
 	}
 	// Body routing times the download, not the caller: the write to w (a
@@ -993,6 +1092,21 @@ func parseStatResponse(resp Response) (articleNumber int, echoedID string, err e
 // commands. Every result in that window is untrusted.
 var errStatDesync = errors.New("STAT pipeline replies out of step with commands")
 
+// statRefusal is a provider's refusal (480, 481, 482, 502, 400, 503 and
+// the like) read in a STAT slot of a pipelined window: the provider is
+// turning the session away, not answering out of step. Reply is the
+// refusal as classifyNNTPError made it, for noteRefusal.
+type statRefusal struct {
+	Reply  *Error
+	At, Of int // the slot that held it (1-based) and the window's size
+}
+
+func (r *statRefusal) Error() string {
+	return fmt.Sprintf("provider refused: %d %s (STAT reply %d/%d)", r.Reply.Code, r.Reply.Message, r.At, r.Of)
+}
+
+func (r *statRefusal) Unwrap() error { return r.Reply }
+
 // StatBatch sends every STAT in one write, followed by a DATE, and reads the
 // replies in order. It returns the time charged to found articles: each hit
 // is charged the time since the previous reply (the first since the write),
@@ -1005,9 +1119,12 @@ var errStatDesync = errors.New("STAT pipeline replies out of step with commands"
 // last one, bytes left over after it, a reply that is neither 223 nor
 // not-found, a 223 echoing a message ID other than asked, or a transport
 // error fails the whole window as a connection error. The connection is
-// then unusable and the caller must release it. A message ID holding CR, LF
-// or NUL fails the window with errBadCommandArg before anything is written;
-// the connection is still usable.
+// then unusable and the caller must release it. A 4xx/5xx refusal in a
+// STAT slot (any but 430/423 and 500) fails it the same way, wrapping a
+// *statRefusal instead of errStatDesync: the provider turned the session
+// away, the replies did not slip. A message ID badCommandArg
+// refuses fails the window with errBadCommandArg before anything is
+// written; the connection is still usable.
 func (c *Connection) StatBatch(messageIDs []string) ([]StatResult, time.Duration, error) {
 	results := make([]StatResult, len(messageIDs))
 	for i, id := range messageIDs {
@@ -1031,7 +1148,7 @@ func (c *Connection) StatBatch(messageIDs []string) ([]StatResult, time.Duration
 	asked := make([]string, len(messageIDs))
 	for i, id := range messageIDs {
 		asked[i] = FormatMessageID(id)
-		if strings.ContainsAny(asked[i], "\r\n\x00") {
+		if badCommandArg("STAT", asked[i]) {
 			err := fmt.Errorf("STAT %q: %w", asked[i], errBadCommandArg)
 			for j := range results {
 				results[j].Error = err
@@ -1078,6 +1195,12 @@ func (c *Connection) StatBatch(messageIDs []string) ([]StatResult, time.Duration
 			hitTime += now.Sub(prev)
 		case IsArticleNotFoundError(statErr):
 			results[i].Error = statErr
+		case resp.Code >= 400 && resp.Code <= 599 && resp.Code != 500:
+			// 500 (unknown command) to a STAT means the line was not
+			// read as sent: out of step, as for a single STAT.
+			var refused *Error
+			errors.As(statErr, &refused)
+			return fail(&statRefusal{Reply: refused, At: i + 1, Of: len(results)})
 		default:
 			return fail(fmt.Errorf("%w: reply %d/%d was %d %q", errStatDesync, i+1, len(results), resp.Code, resp.Message))
 		}

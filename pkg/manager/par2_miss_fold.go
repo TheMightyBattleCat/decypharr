@@ -17,7 +17,7 @@ import (
 // by the index but never retained) is STRUCTURAL and terminal. A FileDesc
 // whose posted file IS in par2Source but was skipped for a transient
 // fetch/hash failure, or is present but unmatched for a length/tie reason, is
-// retryable.
+// retryable. A skip on a 430 is terminal only when every provider answered.
 func classifyPar2Miss(idx *par2.Index, fileID [16]byte, par2Source []storage.PostedFileRef, transientUnmatch map[string]error) (reason string, terminal bool) {
 	fd := idx.Files[fileID]
 	if fd == nil {
@@ -37,7 +37,9 @@ func classifyPar2Miss(idx *par2.Index, fileID [16]byte, par2Source []storage.Pos
 			}
 		}
 		if skipErr, ok := transientUnmatch[ps.Name]; ok {
-			if nntp.IsArticleNotFoundError(skipErr) {
+			// A partial not-found (a provider gave no answer) unwraps to
+			// the 430 too, but the unasked provider may hold the article.
+			if nntp.IsArticleNotFoundError(skipErr) && !nntp.IsPartialNotFound(skipErr) {
 				return fmt.Sprintf("posted file %q: backing article confirmed missing across all providers", ps.Name), true
 			}
 			return fmt.Sprintf("posted file %q failed to fetch/hash during matching", ps.Name), false

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -62,7 +64,7 @@ func (s *SABnzbd) handleQueue(w http.ResponseWriter, r *http.Request) {
 	name = strings.ToLower(strings.TrimSpace(name))
 	switch name {
 	case "delete":
-		s.handleDelete(w, r, false)
+		s.handleDelete(w, r)
 	case "pause":
 		s.handleQueuePause(w, r)
 	case "resume":
@@ -76,12 +78,13 @@ func (s *SABnzbd) handleQueueResume(w http.ResponseWriter, r *http.Request) {
 	utils.JSONResponse(w, response, http.StatusOK)
 }
 
-// handleDelete handles delete operations. With goneIsDeleted an entry that no
-// longer exists counts as deleted, as SABnzbd's history delete does: the Arr
-// retries a failed removal on every refresh, so answering 500 for an entry
-// that is already gone loops forever.
-func (s *SABnzbd) handleDelete(w http.ResponseWriter, r *http.Request, goneIsDeleted bool) {
+// handleDelete handles the queue and history delete operations. As in
+// SABnzbd, files are removed only with del_files=1. An entry that no longer
+// exists counts as deleted: the Arr retries a failed removal on every
+// refresh, so answering 500 for an entry that is already gone loops forever.
+func (s *SABnzbd) handleDelete(w http.ResponseWriter, r *http.Request) {
 	nzoIDs := r.FormValue("value")
+	deleteFiles := r.FormValue("del_files") == "1"
 	cat := getCategory(r.Context())
 	if nzoIDs == "" {
 		s.writeError(w, "No NZB IDs provided", http.StatusBadRequest)
@@ -92,8 +95,12 @@ func (s *SABnzbd) handleDelete(w http.ResponseWriter, r *http.Request, goneIsDel
 	var errors []string
 
 	if nzoIDs == "failed" {
-		// Delete all failed entries
-		if err := s.manager.Queue().DeleteWhere(cat, config.ProtocolNZB, storage.EntryStateError, nil, nil); err != nil {
+		// An empty category would match every category's failed rows.
+		if cat == "" {
+			s.writeError(w, "A category is required to delete failed NZBs", http.StatusBadRequest)
+			return
+		}
+		if err := s.deleteFailed(cat, deleteFiles); err != nil {
 			s.logger.Error().
 				Err(err).
 				Msg("Failed to delete all failed NZBs")
@@ -114,11 +121,8 @@ func (s *SABnzbd) handleDelete(w http.ResponseWriter, r *http.Request, goneIsDel
 		}
 
 		// Use atomic delete operation
-		err := s.manager.Queue().Delete(nzoID, true, nil)
-		if err != nil && goneIsDeleted && stderrors.Is(err, appendstore.ErrKeyNotFound) {
-			err = nil
-		}
-		if err != nil {
+		err := s.manager.Queue().Delete(nzoID, deleteFiles, nil)
+		if err != nil && !stderrors.Is(err, appendstore.ErrKeyNotFound) {
 			errors = append(errors, fmt.Sprintf("Failed to delete %s: %v", nzoID, err))
 		} else {
 			successCount++
@@ -148,6 +152,32 @@ func (s *SABnzbd) handleDelete(w http.ResponseWriter, r *http.Request, goneIsDel
 	utils.JSONResponse(w, response, http.StatusOK)
 }
 
+// deleteFailed removes the failed NZB rows of one category. A multi-season
+// pack's seasons are hidden from the Arr, so a failed one is not deleted on its
+// own: it goes with its pack.
+func (s *SABnzbd) deleteFailed(category string, deleteFiles bool) error {
+	queue := s.manager.Queue()
+	failed := slices.DeleteFunc(queue.ListFilter(category, config.ProtocolNZB, storage.EntryStateError, nil, "", false), manager.IsSplitSeason)
+	if deleteFiles {
+		// DeleteWhere reads no hashes as every row.
+		if len(failed) == 0 {
+			return nil
+		}
+		hashes := make([]string, 0, len(failed))
+		for _, e := range failed {
+			hashes = append(hashes, e.InfoHash)
+		}
+		return queue.DeleteWhere(category, config.ProtocolNZB, storage.EntryStateError, hashes, nil)
+	}
+	// DeleteWhere always removes files, so rows that keep theirs go one by one.
+	for _, e := range failed {
+		if err := queue.Delete(e.InfoHash, false, nil); err != nil && !stderrors.Is(err, appendstore.ErrKeyNotFound) {
+			return err
+		}
+	}
+	return nil
+}
+
 // handlePause handles pause operations
 func (s *SABnzbd) handleQueuePause(w http.ResponseWriter, r *http.Request) {
 	response := StatusResponse{Status: true}
@@ -164,6 +194,8 @@ func (s *SABnzbd) handleListQueue(w http.ResponseWriter, r *http.Request) {
 	}
 
 	entries := s.manager.Queue().ListFilter(category, config.ProtocolNZB, storage.EntryStateDownloading, nzoIDs, "added_on", false)
+	// The Arr knows only a multi-season pack's own row, not its seasons'.
+	entries = slices.DeleteFunc(entries, manager.IsSplitSeason)
 
 	queue := Queue{
 		Version: Version,
@@ -232,7 +264,7 @@ func (s *SABnzbd) handleHistory(w http.ResponseWriter, r *http.Request) {
 	name = strings.ToLower(strings.TrimSpace(name))
 	switch name {
 	case "delete":
-		s.handleDelete(w, r, true)
+		s.handleDelete(w, r)
 	default:
 		s.writeError(w, "Unknown history action", http.StatusBadRequest)
 	}
@@ -295,9 +327,13 @@ func (s *SABnzbd) handleAddURL(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.checkCategory(w, _arr) {
+		return
+	}
 
 	urls := r.FormValue("name")
 	password := addPassword(r)
+	jobName := addJobName(r)
 
 	cfg := config.Get()
 	action := cfg.DefaultDownloadAction
@@ -311,7 +347,11 @@ func (s *SABnzbd) handleAddURL(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Split URLs by newline to support multiple URLs
-	urlList := strings.Split(urls, "\n")
+	urlList := slices.DeleteFunc(strings.Split(urls, "\n"), func(u string) bool { return strings.TrimSpace(u) == "" })
+	if len(urlList) > 1 {
+		// One name for several jobs would give them one folder.
+		jobName = ""
+	}
 	var nzoIDs []string
 	var errors []string
 
@@ -321,7 +361,7 @@ func (s *SABnzbd) handleAddURL(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		nzoID, err := s.addNZBURL(ctx, url, _arr, action, password)
+		nzoID, err := s.addNZBURL(ctx, url, jobName, _arr, action, password)
 		if err != nil {
 			s.logger.Error().Err(err).Str("url", utils.RedactURL(url)).Msg("Failed to add NZB from URL")
 			errors = append(errors, fmt.Sprintf("Failed to add %s: %v", utils.RedactURL(url), err))
@@ -369,6 +409,9 @@ func (s *SABnzbd) handleAddFile(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.checkCategory(w, _arr) {
+		return
+	}
 
 	// Parse multipart form with larger limit for multiple files
 	err := r.ParseMultipartForm(100 << 20) // 100 MB limit for multiple files
@@ -386,6 +429,7 @@ func (s *SABnzbd) handleAddFile(w http.ResponseWriter, r *http.Request) {
 	var nzoIDs []string
 	var errors []string
 	password := addPassword(r)
+	jobName := addJobName(r)
 
 	// Try to get multiple files from "name" field
 	if r.MultipartForm != nil && r.MultipartForm.File != nil {
@@ -394,6 +438,10 @@ func (s *SABnzbd) handleAddFile(w http.ResponseWriter, r *http.Request) {
 		if len(files) == 0 {
 			s.writeError(w, "No files uploaded", http.StatusBadRequest)
 			return
+		}
+		if len(files) > 1 {
+			// One name for several jobs would give them one folder.
+			jobName = ""
 		}
 
 		for _, fileHeader := range files {
@@ -414,7 +462,7 @@ func (s *SABnzbd) handleAddFile(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// Parse NZB file
-			nzbID, err := s.addNZBFile(ctx, content, fileHeader.Filename, _arr, action, password)
+			nzbID, err := s.addNZBFile(ctx, content, fileHeader.Filename, jobName, _arr, action, password)
 			if err != nil {
 				shown, _ := parser.SplitNamePassword(fileHeader.Filename)
 				s.logger.Error().Err(err).Str("filename", shown).Msg("Failed to add NZB file")
@@ -442,7 +490,7 @@ func (s *SABnzbd) handleAddFile(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Parse NZB file
-		nzbID, err := s.addNZBFile(ctx, content, header.Filename, _arr, action, password)
+		nzbID, err := s.addNZBFile(ctx, content, header.Filename, jobName, _arr, action, password)
 		if err != nil {
 			s.writeError(w, fmt.Sprintf("Failed to add NZB file: %s", err.Error()), http.StatusInternalServerError)
 			return
@@ -482,10 +530,17 @@ func (s *SABnzbd) handleVersion(w http.ResponseWriter, r *http.Request) {
 	utils.JSONResponse(w, response, http.StatusOK)
 }
 
-// handleGetCategories returns available categories
+// handleGetCategories returns the category names, in SABnzbd's shape:
+// {"categories": ["*", ...]}, "*" being its default category.
 func (s *SABnzbd) handleGetCategories(w http.ResponseWriter, r *http.Request) {
-	categories := s.getCategories()
-	utils.JSONResponse(w, categories, http.StatusOK)
+	names := []string{"*"}
+	for _, c := range s.getCategories() {
+		// A category may itself be named "*".
+		if !slices.Contains(names, c.Name) {
+			names = append(names, c.Name)
+		}
+	}
+	utils.JSONResponse(w, map[string][]string{"categories": names}, http.StatusOK)
 }
 
 // handleGetScripts returns available scripts
@@ -519,12 +574,15 @@ func (s *SABnzbd) handleGetFiles(w http.ResponseWriter, r *http.Request) {
 
 func (s *SABnzbd) handleStatus(w http.ResponseWriter, r *http.Request) {
 	type status struct {
+		// SABnzbd's name, which Sonarr reads, and the one sent before it.
+		CompleteDir  string `json:"completedir"`
 		CompletedDir string `json:"completed_dir"`
 	}
 	response := struct {
 		Status status `json:"status"`
 	}{
 		Status: status{
+			CompleteDir:  s.config.Misc.DownloadDir,
 			CompletedDir: s.config.Misc.DownloadDir,
 		},
 	}
@@ -535,8 +593,10 @@ func (s *SABnzbd) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *SABnzbd) getHistory(ctx context.Context, limit int, nzoIDs []string) History {
 	cat := getCategory(ctx)
-	completed := s.manager.Queue().ListFilter(cat, config.ProtocolNZB, storage.EntryStatePausedUP, nzoIDs, "added_on", false)
-	failed := s.manager.Queue().ListFilter(cat, config.ProtocolNZB, storage.EntryStateError, nzoIDs, "added_on", false)
+	// A multi-season pack's seasons are left out: the Arr knows only the
+	// pack's row, whose folder holds every season's.
+	completed := slices.DeleteFunc(s.manager.Queue().ListFilter(cat, config.ProtocolNZB, storage.EntryStatePausedUP, nzoIDs, "added_on", false), manager.IsSplitSeason)
+	failed := slices.DeleteFunc(s.manager.Queue().ListFilter(cat, config.ProtocolNZB, storage.EntryStateError, nzoIDs, "added_on", false), manager.IsSplitSeason)
 	slots := make([]HistorySlot, 0, len(completed)+len(failed))
 	history := History{
 		Version: Version,
@@ -573,6 +633,22 @@ func (s *SABnzbd) getHistory(ctx context.Context, limit int, nzoIDs []string) Hi
 	return history
 }
 
+// checkCategory refuses (400) an add whose category is not one plain folder
+// name: it is joined onto download_folder, so "", ".", ".." or a name with a
+// separator would put the release in download_folder itself or outside it.
+func (s *SABnzbd) checkCategory(w http.ResponseWriter, a *arr.Arr) bool {
+	if a != nil && utils.IsPathElement(a.Name) {
+		return true
+	}
+	name := ""
+	if a != nil {
+		name = a.Name
+	}
+	s.logger.Warn().Str("category", name).Msg("Refusing an add whose category is not one folder name")
+	s.writeError(w, fmt.Sprintf("invalid category %q: it must be one folder name", name), http.StatusBadRequest)
+	return false
+}
+
 func (s *SABnzbd) writeError(w http.ResponseWriter, message string, status int) {
 	response := StatusResponse{
 		Status: false,
@@ -591,7 +667,27 @@ func addPassword(r *http.Request) string {
 	return password
 }
 
-func (s *SABnzbd) addNZBURL(ctx context.Context, url string, arr *arr.Arr, action config.DownloadAction, password string) (string, error) {
+// addJobName returns the job name an add call gives in SABnzbd's "nzbname"
+// field, as the NZB filename the release is named after: without any
+// "{{password}}", through the name rule every release name follows, and
+// with ".nzb" added so only that is cut off ("Show.S01E01" must not lose
+// ".S01E01"). It returns "" when the field is empty or nothing is left, and
+// the add then keeps the file's own name.
+func addJobName(r *http.Request) string {
+	name, _ := parser.SplitNamePassword(r.FormValue("nzbname"))
+	name = utils.PathElementName(name, "")
+	if name == "" {
+		return ""
+	}
+	if !strings.EqualFold(filepath.Ext(name), ".nzb") {
+		name += ".nzb"
+	}
+	return name
+}
+
+// addNZBURL fetches an NZB and queues it, named jobName when that is set,
+// else after the indexer's filename.
+func (s *SABnzbd) addNZBURL(ctx context.Context, url, jobName string, arr *arr.Arr, action config.DownloadAction, password string) (string, error) {
 	if url == "" {
 		return "", fmt.Errorf("URL is required")
 	}
@@ -606,14 +702,21 @@ func (s *SABnzbd) addNZBURL(ctx context.Context, url string, arr *arr.Arr, actio
 		s.logger.Warn().Str("url", utils.RedactURL(url)).Msg("Downloaded content is empty")
 		return "", fmt.Errorf("downloaded content is empty")
 	}
-	return s.addNZBFile(ctx, content, filename, arr, action, password)
+	return s.addNZBFile(ctx, content, filename, jobName, arr, action, password)
 }
 
-func (s *SABnzbd) addNZBFile(ctx context.Context, content []byte, filename string, arr *arr.Arr, action config.DownloadAction, password string) (string, error) {
+// addNZBFile queues an NZB, named jobName when that is set, else after
+// filename. A "{{password}}" in filename is kept either way.
+func (s *SABnzbd) addNZBFile(ctx context.Context, content []byte, filename, jobName string, arr *arr.Arr, action config.DownloadAction, password string) (string, error) {
 	if len(content) == 0 {
 		return "", fmt.Errorf("NZB content is empty")
 	}
 	content = parser.WithPasswordMeta(content, password)
+	if jobName != "" {
+		_, filePassword := parser.SplitNamePassword(filename)
+		content = parser.WithPasswordMeta(content, filePassword)
+		filename = jobName
+	}
 
 	cfg := config.Get()
 

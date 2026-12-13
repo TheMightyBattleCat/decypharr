@@ -43,6 +43,10 @@ type Backend struct {
 	unmountFunc func(ctx context.Context)
 	root        *Dir
 	vfs         *vfs.Manager
+
+	// Replaced by tests.
+	mountinfoPath string
+	runCommand    func(ctx context.Context, args ...string) error
 }
 
 // NewBackend creates a new hanwen backend
@@ -59,6 +63,9 @@ func NewBackend(vfs *vfs.Manager, config *config.FuseConfig) (backend.Backend, e
 		logger: log,
 		root:   root,
 		vfs:    vfs,
+
+		mountinfoPath: "/proc/self/mountinfo",
+		runCommand:    runCommand,
 	}, nil
 }
 
@@ -190,14 +197,9 @@ func (b *Backend) Mount(ctx context.Context) error {
 				}
 			}
 
-			_ = server.Unmount()
+			err := server.Unmount()
 			time.Sleep(1 * time.Second)
-
-			// Check if still mounted
-			if _, err := os.Stat(b.config.MountPath); err == nil {
-				b.logger.Warn().Msg("FUSE filesystem still mounted, attempting force unmount")
-				b.forceUnmount(ctx)
-			}
+			b.afterUnmount(ctx, err)
 
 			close(done)
 		}()
@@ -264,6 +266,20 @@ func (b *Backend) Refresh(dir string) {
 	}
 }
 
+// afterUnmount force-unmounts if the server's own unmount left the filesystem
+// mounted: it returned an error, or the mount table still lists the path. The
+// mount point directory exists either way, so it says nothing. Where there is
+// no mount table to read (macOS), a nil error is trusted.
+func (b *Backend) afterUnmount(ctx context.Context, unmountErr error) {
+	if unmountErr == nil {
+		if mounted, _ := isMountPoint(b.mountinfoPath, b.config.MountPath); !mounted {
+			return
+		}
+	}
+	b.logger.Warn().Err(unmountErr).Msg("FUSE filesystem still mounted, attempting force unmount")
+	b.forceUnmount(ctx)
+}
+
 // forceUnmount attempts to force unmount a path using system commands
 func (b *Backend) forceUnmount(ctx context.Context) {
 	methods := [][]string{
@@ -277,7 +293,7 @@ func (b *Backend) forceUnmount(ctx context.Context) {
 	defer cancel()
 
 	for _, method := range methods {
-		if err := b.tryUnmountCommand(ctx, method...); err == nil {
+		if err := b.runCommand(ctx, method...); err == nil {
 			return
 		}
 		if ctx.Err() != nil {
@@ -287,8 +303,8 @@ func (b *Backend) forceUnmount(ctx context.Context) {
 	}
 }
 
-// tryUnmountCommand tries to run an unmount command
-func (b *Backend) tryUnmountCommand(ctx context.Context, args ...string) error {
+// runCommand runs an unmount command
+func runCommand(ctx context.Context, args ...string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("no command provided")
 	}

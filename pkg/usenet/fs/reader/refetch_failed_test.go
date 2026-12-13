@@ -28,6 +28,7 @@ func refetchTestReader(t *testing.T, nzbID string, deadIdx int, deadID string) (
 	if err != nil {
 		t.Fatalf("overlay.NewStore: %v", err)
 	}
+	t.Cleanup(store.Close)
 	store.SetPolicy(overlay.Policy{MaxRunSegments: 10, MaxTotalSegments: 10, MaxByteRatio: 1.0})
 
 	cfg := DefaultConfig()

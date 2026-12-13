@@ -35,6 +35,7 @@ type Job struct {
 	ResumeExisting bool                         // Continue an already persisted provider placement
 	ParseAttempts  int                          // NZB parses already retried after an error (see retryNZBParse)
 	ProviderWaits  int                          // NZB parses put off because no provider could take them (see waitForNZBProvider)
+	PartialSince   time.Time                    // first NZB parse put off by a partial not-found (see retryNZBParse)
 	CreatedAt      time.Time
 }
 

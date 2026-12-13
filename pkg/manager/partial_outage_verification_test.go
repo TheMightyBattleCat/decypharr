@@ -19,8 +19,8 @@ import (
 // the article is gone, so the read must fail as a plain read failure (which
 // checkConfirmed ends inconclusive after two), not trip the dead-segment
 // signal that makes it a broken verdict the sweep heals. When both providers
-// answer 430 the signal still trips, and a playback read in the partial case
-// still pads as before.
+// answer 430 the signal still trips. A playback read in the partial case
+// pads in its own buffer only (see the test below).
 func TestPartialOutageVerificationReadIsNotADeadSegment(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -82,14 +82,12 @@ func TestPartialOutageVerificationReadIsNotADeadSegment(t *testing.T) {
 	}
 }
 
-// Control for the change above: a playback read in the same partial outage
-// still gets the 430 and offers the segment to the overlay's pad decision,
-// as before (only the verification read and the sweep latch treat a
-// partial 430 differently). This fixture's file is too small for the pad
-// caps (one of its segments is more than 10% of it), so the overlay
-// declines the pad and records the file failed; what matters is that the
-// playback path reached it.
-func TestPartialOutagePlaybackReadReachesThePadDecision(t *testing.T) {
+// A playback read in the same partial outage gets the file with zeros for
+// the article (padding, so the player keeps going) in its own buffer only:
+// the provider that gave no answer may hold it, so nothing is recorded in
+// the overlay and the verdict stays clean. Before, the pad was recorded as
+// a dead segment and queued a repair (and, past the caps, failed the file).
+func TestPartialOutagePlaybackReadPadsWithoutARecord(t *testing.T) {
 	servers, fx := newP2eEnv(t, 2)
 	h := newP2eHarness(t, servers[0], fx, "partial-outage-playback")
 	servers[1].reset()
@@ -105,13 +103,26 @@ func TestPartialOutagePlaybackReadReachesThePadDecision(t *testing.T) {
 	verdict := h.u.OverlayVerdict(h.nzbID, f.name)
 	t.Logf("playback read: err=%v (430=%v partial=%v) read=%d/%d verdict=%v pending=%d",
 		err, nntp.IsArticleNotFoundError(err), nntp.IsPartialNotFound(err), buf.Len(), len(f.data), verdict, pendingFor(t, h, f.name))
-	if !nntp.IsArticleNotFoundError(err) {
-		t.Errorf("playback read err = %v, want the 430 playback pads on", err)
+	if err != nil || buf.Len() != len(f.data) {
+		t.Fatalf("playback read err = %v, %d of %d bytes: want the whole file, padded", err, buf.Len(), len(f.data))
 	}
-	if verdict == overlay.VerdictClean {
-		t.Errorf("overlay verdict %v: the playback read never reached the pad decision", verdict)
+	zeros := 0
+	for i, b := range buf.Bytes() {
+		if b == f.data[i] {
+			continue
+		}
+		if b != 0 {
+			t.Fatalf("byte %d is %#x, file has %#x: neither the file's nor padding", i, b, f.data[i])
+		}
+		zeros++
 	}
-	if pending := pendingFor(t, h, f.name); pending != 1 {
-		t.Errorf("overlay holds %d dead segments after the playback read, want 1 (recorded as before)", pending)
+	if zeros == 0 {
+		t.Error("the read has no padding where the article is missing")
+	}
+	if verdict != overlay.VerdictClean {
+		t.Errorf("overlay verdict %v, want clean: a partial answer decides nothing", verdict)
+	}
+	if pending := pendingFor(t, h, f.name); pending != 0 {
+		t.Errorf("overlay holds %d dead segments after the playback read, want 0", pending)
 	}
 }

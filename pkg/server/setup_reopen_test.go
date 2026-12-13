@@ -100,13 +100,11 @@ func TestSetupRoutesNeedTheStoredLoginWhenTheConfigStopsValidating(t *testing.T)
 			attack := `{"auth":{"skip_auth":true},` +
 				`"usenet":{"host":"nntp.attacker.example","port":563,"username":"x","password":"y","ssl":true},` +
 				`"download":{"download_folder":"` + downloads + `"},"mount":{"mount_type":"none"}}`
-			for _, path := range []string{"/api/setup/complete", "/skip-auth", "/api/setup/restore/snapshots", "/api/setup/restore", "/api/setup/restore/upload"} {
+			for _, path := range []string{"/api/setup/complete", "/api/setup/restore/snapshots", "/api/setup/restore", "/api/setup/restore/upload"} {
 				rec := httptest.NewRecorder()
 				router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(attack)))
-				// /skip-auth is also sent to the wizard page by the setup
-				// redirect, before any guard; either way it must not run.
-				if rec.Code != http.StatusUnauthorized && rec.Header().Get("Location") != "/setup" {
-					t.Errorf("anonymous POST %s: status %d Location %q, want 401", path, rec.Code, rec.Header().Get("Location"))
+				if rec.Code != http.StatusUnauthorized {
+					t.Errorf("anonymous POST %s: status %d, want 401", path, rec.Code)
 				}
 			}
 			after := config.Get()
@@ -171,5 +169,68 @@ func TestFreshInstallCompletesTheWizardAnonymously(t *testing.T) {
 	}
 	if auth := config.Get().GetAuth(); auth == nil || auth.Username != "owner" {
 		t.Fatalf("wizard's login not stored: %+v", auth)
+	}
+}
+
+// There is no /skip-auth route. It was reachable only on a complete install
+// with no login stored, and the handler refused exactly then. The register
+// page, which that state shows, must not offer it.
+func TestSkipAuthRouteIsGone(t *testing.T) {
+	installWithLogin(t)
+	if _, err := config.Update(func(c *config.Config) error {
+		return c.SaveAuth(&config.Auth{})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !config.Get().NeedsAuth() || config.Get().SetupComplete() != nil {
+		t.Fatal("test setup: want a complete install with no login stored")
+	}
+	s := &Server{logger: zerolog.Nop(), manager: newTestManager(t), cookie: sessions.NewCookieStore([]byte("k")),
+		templates: template.Must(template.ParseFS(content, "templates/*.html"))}
+	router := s.WebRoutes()
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/skip-auth", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("POST /skip-auth: %d %q, want 404", rec.Code, strings.TrimSpace(rec.Body.String()))
+	}
+	if !config.Get().UseAuth {
+		t.Error("POST /skip-auth turned the login off")
+	}
+
+	page := httptest.NewRecorder()
+	router.ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/register", nil))
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `id="authForm"`) {
+		t.Fatalf("GET /register: %d, want the registration form", page.Code)
+	}
+	for _, gone := range []string{"skip-auth", "skipAuthBtn"} {
+		if strings.Contains(page.Body.String(), gone) {
+			t.Errorf("the register page still has %q", gone)
+		}
+	}
+}
+
+// Control: the wizard's own way to skip the login, skip_auth on
+// /api/setup/complete, still turns it off.
+func TestFreshInstallWizardCanSkipTheLogin(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	if !config.Get().UseAuth {
+		t.Fatal("test setup: a fresh install already has the login off")
+	}
+	downloads := t.TempDir()
+
+	s := &Server{logger: zerolog.Nop(), manager: newTestManager(t), cookie: sessions.NewCookieStore([]byte("k"))}
+	body := `{"auth":{"skip_auth":true},` +
+		`"usenet":{"host":"news.example","port":563,"username":"u","password":"p","ssl":true},` +
+		`"download":{"download_folder":"` + downloads + `"},"mount":{"mount_type":"none"}}`
+	rec := httptest.NewRecorder()
+	s.WebRoutes().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/setup/complete", strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("wizard with skip_auth: %d %q, want 200", rec.Code, strings.TrimSpace(rec.Body.String()))
+	}
+	if config.Get().UseAuth {
+		t.Fatal("the wizard's skip_auth left the login on")
 	}
 }

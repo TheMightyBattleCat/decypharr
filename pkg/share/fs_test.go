@@ -21,7 +21,10 @@ func testManager(t *testing.T) *manager.Manager {
 	config.Reset()
 	cfg := config.Get()
 	cfg.FolderNaming = config.WebDavUseFileName
-	mgr := manager.New()
+	mgr, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		if err := mgr.Stop(); err != nil {
 			t.Error(err)

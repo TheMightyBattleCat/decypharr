@@ -298,12 +298,15 @@ type restoringLookup struct {
 	files  map[string]bool
 }
 
-func (l restoringLookup) EntryExists(e string) bool {
-	return e == l.folder || l.base.EntryExists(e)
-}
-func (l restoringLookup) FileInEntry(e, f string) bool {
+func (l restoringLookup) EntryExists(e string) (bool, error) {
 	if e == l.folder {
-		return l.files[f]
+		return true, nil
+	}
+	return l.base.EntryExists(e)
+}
+func (l restoringLookup) FileInEntry(e, f string) (bool, error) {
+	if e == l.folder {
+		return l.files[f], nil
 	}
 	return l.base.FileInEntry(e, f)
 }

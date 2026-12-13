@@ -51,6 +51,11 @@ func (e *testEnv) events() []config.NotificationEvent {
 
 func newEnv(t *testing.T, sched gocron.Scheduler) *testEnv {
 	t.Helper()
+	// A run reads the global config; without a folder of its own a test run
+	// alone has nowhere to load it from.
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	config.Reset()
 	e := &testEnv{t: t, data: t.TempDir(), clock: time.Now().UTC().Truncate(time.Hour)}
 	repo, err := OpenRepo(filepath.Join(t.TempDir(), "repo"))
 	if err != nil {
@@ -539,10 +544,10 @@ func stringsReader(s string) *strings.Reader { return strings.NewReader(s) }
 
 type noEntries struct{}
 
-func (noEntries) EntryExists(string) bool         { return false }
-func (noEntries) FileInEntry(_, _ string) bool    { return false }
-func (noEntries) EntryByID(string) (string, bool) { return "", false }
-func (noEntries) EntryID(string) string           { return "" }
+func (noEntries) EntryExists(string) (bool, error)      { return false, nil }
+func (noEntries) FileInEntry(_, _ string) (bool, error) { return false, nil }
+func (noEntries) EntryByID(string) (string, bool)       { return "", false }
+func (noEntries) EntryID(string) string                 { return "" }
 
 func TestStopWaitsForARunToFinish(t *testing.T) {
 	config.SetConfigPath(t.TempDir())
@@ -679,6 +684,8 @@ func TestApplyLinksRestoreMarksAManualRestore(t *testing.T) {
 }
 
 func TestDirChangeAppliesWithoutRebuildingService(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
 	data := t.TempDir()
 	if err := os.WriteFile(filepath.Join(data, "config.json"), []byte(`{}`), 0o600); err != nil {
 		t.Fatal(err)

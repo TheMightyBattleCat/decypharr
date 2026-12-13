@@ -50,6 +50,9 @@ type Par2JobProgress struct {
 
 	CacheBytes  int64 `json:"cache_bytes"`
 	UsenetBytes int64 `json:"usenet_bytes"`
+	// PostedFetchBytes is the part of UsenetBytes that was the release's
+	// own (intact) articles: a pass that read them all from the cache has 0.
+	PostedFetchBytes int64 `json:"posted_fetch_bytes"`
 
 	LastError string `json:"last_error,omitempty"`
 }
@@ -75,6 +78,7 @@ type par2JobProgressState struct {
 	statTotal             atomic.Int64
 	cacheBytes            atomic.Int64
 	usenetBytes           atomic.Int64
+	postedFetchBytes      atomic.Int64
 
 	mu        sync.RWMutex
 	phase     Par2JobPhase
@@ -236,6 +240,15 @@ func (s *par2JobProgressState) AddUsenetBytes(n int64) {
 	s.touch()
 }
 
+// AddPostedFetchBytes counts bytes of the release's own articles fetched
+// from the news server (also counted in UsenetBytes by the caller).
+func (s *par2JobProgressState) AddPostedFetchBytes(n int64) {
+	if s == nil || n == 0 {
+		return
+	}
+	s.postedFetchBytes.Add(n)
+}
+
 // Snapshot returns a plain, immutable copy safe to hand to a JSON encoder
 // or read after the job has moved on. Nil-safe: a nil receiver returns the
 // zero value.
@@ -265,6 +278,8 @@ func (s *par2JobProgressState) Snapshot() Par2JobProgress {
 
 		CacheBytes:  s.cacheBytes.Load(),
 		UsenetBytes: s.usenetBytes.Load(),
+
+		PostedFetchBytes: s.postedFetchBytes.Load(),
 
 		LastError: lastErr,
 	}

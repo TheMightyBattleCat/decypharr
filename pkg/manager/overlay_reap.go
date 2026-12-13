@@ -50,8 +50,7 @@ func (m *Manager) ReapOverlay(nzbID, file string, execute bool) (OverlayReapResu
 		return result, nil
 	}
 
-	if m.PostRestoreHold() {
-		m.logger.Warn().Msg("Overlay reap paused: the post-restore hold is on")
+	if !m.destructiveGate(destructiveRequest{action: "overlay reap", target: nzbID, file: file}).allowed() {
 		result.Mode = ReapModeHeld
 		return result, nil
 	}

@@ -205,11 +205,8 @@ func (p *RARParser) Process(ctx context.Context, group *FileGroup, password stri
 	}
 	// Before the reorder below: volumes carry group.Files indices only until
 	// group.Files is replaced in true volume order.
-	if dropped := droppedVolumes(group, volumes); len(dropped) > 0 {
-		p.logger.Warn().
-			Str("group", group.BaseName).
-			Strs("files", dropped).
-			Msg("Archive files left out: their article lists have holes, duplicate numbers or blank message IDs")
+	if err := checkNoDroppedVolumes(group, volumes); err != nil {
+		return nil, err
 	}
 
 	filename := group.BaseName
@@ -317,10 +314,7 @@ func (p *RARParser) Process(ctx context.Context, group *FileGroup, password stri
 			continue
 		}
 
-		name := utils.RemoveInvalidChars(path.Base(rarFile.Name))
-		if name == "" {
-			name = filename
-		}
+		name := SafeFileName(path.Base(rarFile.Name), filename)
 		if rarFile.RAR4Encrypted {
 			return nil, fmt.Errorf("%s: RAR4 (RAR 2.9/3.x) encryption is not supported", rarFile.Name)
 		}
@@ -1659,6 +1653,7 @@ func (p *RARParser) buildSegmentsForVolumePart(
 			Bytes:            bytesToRead,
 			SegmentDataStart: segmentDataStart, // Where to start reading within this NNTP segment
 			Group:            seg.Group,
+			PostedFile:       seg.PostedFile,
 			// StartOffset/EndOffset left as 0 - will be set by caller
 		}
 
@@ -1738,6 +1733,7 @@ func sliceSegmentsForRangeSimple(
 			EndOffset:        outputPos + bytesToRead - 1, // End position in OUTPUT file
 			Group:            seg.Group,
 			SegmentDataStart: relStart, // Where to start reading within this NNTP segment
+			PostedFile:       seg.PostedFile,
 		}
 
 		result = append(result, slicedSeg)

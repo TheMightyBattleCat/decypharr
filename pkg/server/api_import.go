@@ -5,6 +5,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"path/filepath"
 	"strings"
 
 	"github.com/sirrobot01/decypharr/internal/config"
@@ -21,13 +22,14 @@ func (s *Server) handleAddContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	arrName := r.FormValue("arr")
+	arrName := strings.TrimSpace(r.FormValue("arr"))
 	action := r.FormValue("action")
 	debridName := r.FormValue("debrid")
 	callbackUrl := r.FormValue("callbackUrl")
-	downloadFolder := r.FormValue("downloadFolder")
-	if downloadFolder == "" {
-		downloadFolder = config.Get().DownloadFolder
+	downloadFolder, err := addDownloadFolder(r.FormValue("downloadFolder"), config.Get().DownloadFolder, authedBySession(r))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
 	skipMultiSeason := r.FormValue("skipMultiSeason") == "true"
 
@@ -49,6 +51,13 @@ func (s *Server) handleAddContent(w http.ResponseWriter, r *http.Request) {
 	instance := s.manager.Arr().Get(arrName)
 	if instance == nil {
 		instance = arr.New(arrName, "", "", false, downloadUncached, "", "")
+	}
+	// The category is joined onto the download folder: when given (the page
+	// marks it optional), it must be one folder name, not ".", ".." or a
+	// name with a separator.
+	if instance.Name != "" && !utils.IsPathElement(instance.Name) {
+		http.Error(w, fmt.Sprintf("invalid category %q: it must be one folder name", instance.Name), http.StatusBadRequest)
+		return
 	}
 
 	type addTask struct {
@@ -157,4 +166,28 @@ func getNZBContentFromFile(fileHeader *multipart.FileHeader) ([]byte, error) {
 		return nil, err
 	}
 	return nzbContent, nil
+}
+
+// addDownloadFolder returns the folder an /api/add download goes to. Empty
+// means the configured download folder. A signed-in session may pick a
+// folder inside it; a caller holding only the API token gets the configured
+// folder and nothing else, so the token cannot place files of its choosing
+// anywhere the service user can write.
+func addDownloadFolder(asked, configured string, bySession bool) (string, error) {
+	if asked == "" {
+		return configured, nil
+	}
+	root := filepath.Clean(configured)
+	folder := filepath.Clean(asked)
+	if folder == root {
+		return configured, nil
+	}
+	if !bySession {
+		return "", fmt.Errorf("download folder %q refused: the API token may only use the configured download folder %q", asked, configured)
+	}
+	rel, err := filepath.Rel(root, folder)
+	if configured == "" || !filepath.IsAbs(folder) || err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("download folder %q refused: it must be inside the configured download folder %q", asked, configured)
+	}
+	return folder, nil
 }

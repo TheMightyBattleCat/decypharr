@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -18,7 +20,9 @@ import (
 	grab "github.com/cavaliergopher/grab/v3"
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/logger"
+	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/notifications"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 	"github.com/sourcegraph/conc/pool"
@@ -129,12 +133,20 @@ func (d *Downloader) download(torrent *storage.Entry) error {
 	torrentMountPath := d.manager.GetTorrentMountPath(torrent)
 	if isMultiSeason {
 		seasonResults := convertToMultiSeason(torrent, seasons)
-		for _, result := range seasonResults {
+		passed := 0
+		var seasonErr error
+		for done, result := range seasonResults {
+			// The Arr reads the pack's row only: move it as seasons finish.
+			// A season that fails counts as finished.
+			torrent.Progress = float64(done) / float64(len(seasonResults))
+			_ = d.manager.queue.Update(torrent)
 			if saved, err := d.manager.queue.GetTorrent(result.InfoHash); err == nil && saved.IsComplete {
+				passed++
 				continue
 			}
 			if err := d.manager.queue.Add(result); err != nil {
 				d.logger.Error().Err(err).Msgf("Failed to save season torrent")
+				seasonErr = cmp.Or(seasonErr, fmt.Errorf("%s: %w", result.Name, err))
 				continue
 			}
 			if err := d.process(result, torrentMountPath); err != nil {
@@ -142,7 +154,19 @@ func (d *Downloader) download(torrent *storage.Entry) error {
 					return err
 				}
 				d.markAsError(result, err)
+				seasonErr = cmp.Or(seasonErr, fmt.Errorf("%s: %w", result.Name, err))
+				continue
 			}
+			passed++
+		}
+		torrent.Progress = 1
+		// The Arr sees only the pack's row. It fails only when every season
+		// failed (the Arr then blocklists it and searches again); with one
+		// season through, the pack completes so that season imports, and the
+		// failed season's episodes stay missing for a later search.
+		if passed == 0 {
+			d.markAsError(torrent, fmt.Errorf("every season of the pack failed: %w", seasonErr))
+			return nil
 		}
 		// Parent has been fanned out into season entries; mark it complete so
 		// it leaves the downloading queue instead of getting re-processed.
@@ -170,8 +194,14 @@ func (d *Downloader) process(entry *storage.Entry, mountPath string) error {
 		if err := d.completeEntry(entry); err != nil {
 			return err
 		}
-		// Remove entry from queue
-		_ = d.manager.queue.Delete(entry.InfoHash, true, nil)
+		// An Arr's grab keeps its row as Completed, as with the other
+		// actions: the Arr reads the end of the download from the client's
+		// history (built from queue rows) and removes the row itself. A
+		// download no Arr tracks (no category, such as a watched NZB) would
+		// keep its row for ever, so it leaves the queue here.
+		if entry.Category == "" {
+			_ = d.manager.queue.Delete(entry.InfoHash, true, nil)
+		}
 		return nil
 	default:
 		return d.processSymlink(entry, mountPath)
@@ -219,8 +249,9 @@ func (d *Downloader) completeEntry(entry *storage.Entry) error {
 // gates: the parent's files are its seasons' files, and each season's
 // completion has already checked them. A second pass would ask Usenet about
 // every segment again, and a rejection here would clean up and re-grab under
-// the NZB ID every season shares. So the parent completes even when every
-// season was rejected; the seasons carry their own error state.
+// the NZB ID every season shares. download completes the parent once at
+// least one season passed and fails it when none did; the seasons carry
+// their own error state.
 func (d *Downloader) completeSplitParent(entry *storage.Entry) error {
 	return d.finishEntry(entry)
 }
@@ -297,14 +328,7 @@ func (d *Downloader) finishEntry(entry *storage.Entry) error {
 // guard is deliberately skipped because the entry is confirmed broken and
 // being discarded here.
 func (d *Downloader) cleanupRejectedImport(entry *storage.Entry) {
-	symlinkPath := entry.DownloadPath()
-	if err := os.RemoveAll(symlinkPath); err != nil {
-		d.logger.Warn().Err(err).Str("entry", entry.Name).Str("path", symlinkPath).
-			Msg("Import: failed to remove files for rejected import")
-	} else {
-		d.logger.Info().Str("entry", entry.Name).Str("path", symlinkPath).
-			Msg("Import: removed files for rejected import")
-	}
+	d.removeImportFolder(entry)
 
 	nzbID := entryNZBID(entry)
 	if freed, ok := d.manager.Repair().RemoveEntryCache(entry); ok {
@@ -353,6 +377,28 @@ func (d *Downloader) cleanupRejectedImport(entry *storage.Entry) {
 	}
 }
 
+// removeImportFolder removes the release folder of an import that has failed
+// (the symlink tree or the downloaded files). A folder another download of
+// the same name also uses stays, and only this entry's links are taken out.
+func (d *Downloader) removeImportFolder(entry *storage.Entry) {
+	if symlinkPath, err := entryRemovablePath(entry); err != nil {
+		d.logger.Warn().Err(err).Str("entry", entry.Name).
+			Msg("Import: not removing files for failed import")
+	} else if sharers := d.manager.queue.downloadPathSharers(entry, symlinkPath, nil); len(sharers) > 0 {
+		// Another grab of this release name imports into the same folder:
+		// take only this grab's links out of it.
+		removed := removeOwnLinks(entry, symlinkPath, sharers)
+		d.logger.Info().Str("entry", entry.Name).Str("path", symlinkPath).Int("links_removed", removed).
+			Str("kept_for", sharers[0].Name).Msg("Import: folder is used by another download of this name; removed only this import's links")
+	} else if err := os.RemoveAll(symlinkPath); err != nil {
+		d.logger.Warn().Err(err).Str("entry", entry.Name).Str("path", symlinkPath).
+			Msg("Import: failed to remove files for failed import")
+	} else {
+		d.logger.Info().Str("entry", entry.Name).Str("path", symlinkPath).
+			Msg("Import: removed files for failed import")
+	}
+}
+
 // importFFProbeChecker returns the shared ffprobe checker for the import
 // gate, building it at most once (see ffprobeImportOnce). Repair.FFProbeOnImport
 // itself is still read fresh on every call so toggling it on later (without a
@@ -382,8 +428,9 @@ func (d *Downloader) importFFProbeChecker() *ffprobeChecker {
 // few times within a per-entry wall-clock budget (ffprobeImportEntryBudget,
 // shared across the entry's files) and, if it never resolves, the import
 // proceeds anyway with the entry flagged dirty so the next sweep re-probes it;
-// a missing ffprobe binary or disabled WebDAV lets it proceed (after one WARN,
-// see importFFProbeChecker); and any unexpected error from the gate itself is
+// a missing ffprobe binary, one that cannot run, or disabled WebDAV lets it
+// proceed (after one WARN, see importFFProbeChecker and
+// ffprobeChecker.runnable); and any unexpected error from the gate itself is
 // swallowed and logged rather than failing the import - this gate must never
 // be the reason a good download breaks.
 //
@@ -510,11 +557,16 @@ func (d *Downloader) verifyImportFile(ctx context.Context, checker *ffprobeCheck
 	registerVerifyBudget(infoHash, fileName, budget)
 	defer unregisterVerifyBudget(infoHash, fileName, budget)
 
+	cause := &unverifiedCause{}
+	ctx = contextWithUnverifiedCause(ctx, cause)
+
 	for attempt := 0; ; attempt++ {
 		if ctx.Err() != nil {
 			return true, false, ""
 		}
 
+		// Each pass says why it ended unverified, not the one before.
+		*cause = unverifiedCause{}
 		sig := NewDeadSegmentSignal()
 		registerDeadSignal(infoHash, fileName, sig)
 		// Coverage is not used here: the import gate never stamps
@@ -539,16 +591,47 @@ func (d *Downloader) verifyImportFile(ctx context.Context, checker *ffprobeCheck
 				Msg("Import: ffprobe verification hit its read budget; admitting and flagging dirty")
 			return true, false, ""
 		}
+		// A binary that cannot run gives the same answer on every pass
+		// until its next recheck, a minute away: admit now.
+		if checker.cannotRun.Load() {
+			return true, false, ""
+		}
+		// Our own WebDAV refused the probe: waiting changes nothing.
+		if cause.refused {
+			return true, false, ""
+		}
+		// A news server gave no answer for part of the file (down, busy,
+		// over its quota): the next minute is unlikely to change that.
+		if sig.PartialSeen() {
+			d.logger.Debug().Str("entry", entry.Name).Str("file", fileName).
+				Msg("Import: ffprobe verification read got no answer from a news server for part of the file; admitting unverified now")
+			return true, false, ""
+		}
 
 		backoff := ffprobeImportRetryBackoffs[min(attempt, len(ffprobeImportRetryBackoffs)-1)]
 		d.logger.Debug().Str("entry", entry.Name).Str("file", fileName).
-			Int("attempt", attempt+1).Dur("backoff", backoff).
-			Msg("Import: ffprobe verification inconclusive (cold-read timeout); retrying before admitting")
+			Int("attempt", attempt+1).Dur("backoff", backoff).Str("cause", cause.get()).
+			Msg("Import: ffprobe verification inconclusive (" + importInconclusiveLabel(cause.get()) + "); retrying before admitting")
 		select {
 		case <-ctx.Done():
 			return true, false, ""
 		case <-time.After(backoff):
 		}
+	}
+}
+
+// importInconclusiveLabel names, for the import gate's retry message, why a
+// pass ended without a verdict. A read that failed twice is noted as
+// unverifiedInconclusive (checkConfirmed); the binary that cannot run and
+// the refused probe, noted the same way, never reach the retry.
+func importInconclusiveLabel(reason string) string {
+	switch reason {
+	case unverifiedTimeout:
+		return "cold-read timeout"
+	case unverifiedInconclusive:
+		return "read failed"
+	default:
+		return reason
 	}
 }
 
@@ -659,28 +742,55 @@ func (d *Downloader) triggerArrRefresh(entry *storage.Entry) {
 
 func (d *Downloader) markAsError(entry *storage.Entry, err error) {
 	d.logger.Error().Err(err).Str("name", entry.Name).Msg("Failed to process action")
-	entry.MarkAsError(err)
-	_ = d.manager.queue.Update(entry)
+	_ = d.manager.failEntry(entry, err)
+}
 
-	// Send error notification
-	msg := fmt.Sprintf("Download failed: %s [%s] - %s", entry.Name, entry.Category, err.Error())
-	d.manager.Notifications.Notify(notifications.Event{
+// failEntry records entry as failed in the queue and sends download_failed.
+// Every path that fails a download goes through it. Two paths can fail the
+// same download (a queued-entry pass can read a failed NZB before its job
+// has returned), so nothing is sent when the queue row already says failed.
+// The error is the queue save's; the notification is sent either way.
+//
+// A local fault (customerror.ClassLocal) is no fault of the release, and a
+// Failed row is what the Arr blocklists: failEntry leaves the row as it is
+// and only logs. Only a caller whose own retry goes on sets that class.
+func (m *Manager) failEntry(entry *storage.Entry, err error) error {
+	if customerror.ClassOf(err) == customerror.ClassLocal {
+		m.logger.Error().Err(err).Str("name", entry.Name).
+			Msg("Download not marked failed: the fault is local, not the release's; it stays queued and is tried again")
+		return nil
+	}
+	m.failMu.Lock()
+	stored, getErr := m.queue.GetTorrent(entry.InfoHash)
+	notified := getErr == nil && stored.State == storage.EntryStateError
+	entry.MarkAsError(err)
+	saveErr := m.queue.Update(entry)
+	m.failMu.Unlock()
+
+	if notified || m.Notifications == nil {
+		return saveErr
+	}
+	m.Notifications.Notify(notifications.Event{
 		Type:    config.EventDownloadFailed,
 		Status:  "error",
 		Entry:   entry,
-		Message: msg,
+		Message: fmt.Sprintf("Download failed: %s [%s] - %s", entry.Name, entry.Category, err.Error()),
 		Error:   err,
 	})
+	return saveErr
 }
 
 // processSymlink creates symlinks for torrent files
 func (d *Downloader) processSymlink(entry *storage.Entry, mountPath string) error {
 	files := entry.GetActiveFiles()
-	torrentSymlinkPath := entry.DownloadPath()
+	torrentSymlinkPath, err := entryDownloadPath(entry)
+	if err != nil {
+		return err
+	}
 	d.logger.Debug().Str("mount_path", mountPath).Msgf("Creating symlinks for %d files in %s", len(files), torrentSymlinkPath)
 
 	// Create symlink directory
-	err := os.MkdirAll(torrentSymlinkPath, os.ModePerm)
+	err = os.MkdirAll(torrentSymlinkPath, os.ModePerm)
 	if err != nil {
 		return fmt.Errorf("failed to create directory: %s: %v", torrentSymlinkPath, err)
 	}
@@ -752,13 +862,16 @@ func (d *Downloader) createSymlinksWhenMountFilesAppear(entry *storage.Entry, fi
 			}
 
 			if file, exists := remainingFiles[entryName]; exists {
-				fileSymlinkPath := filepath.Join(symlinkDir, file.Name)
+				fileSymlinkPath, err := d.entryFilePath(entry, symlinkDir, file.Name)
+				if err != nil {
+					return err
+				}
 				if err := os.Symlink(fullPath, fileSymlinkPath); err != nil && !os.IsExist(err) {
 					return fmt.Errorf("failed to create symlink %s -> %s: %w", fileSymlinkPath, fullPath, err)
 				}
 				filePaths = append(filePaths, fileSymlinkPath)
 				delete(remainingFiles, entryName)
-				d.manager.arrLibraryMap.record(entry.Name, file.Name, fileSymlinkPath, fullPath)
+				d.manager.arrLibraryMap.record(arrLibraryMapEntry{EntryName: entry.Name, FileName: file.Name, InfoHash: entry.InfoHash}, fileSymlinkPath, fullPath)
 				d.logger.Info().Str("entry", entry.GetFolder()).Str(logger.FieldSubject, file.Name).
 					Str(logger.FieldStatus, logger.StatusOK).Msg("File is ready")
 				continue
@@ -973,9 +1086,9 @@ func (d *Downloader) processTorrentDownload(entry *storage.Entry) error {
 	for _, file := range files {
 		totalSize += file.Size
 	}
-	downloadedFolder := entry.DownloadPath()
-	if err := os.MkdirAll(downloadedFolder, os.ModePerm); err != nil {
-		return fmt.Errorf("failed to create download directory: %s: %v", downloadedFolder, err)
+	downloadedFolder, err := entryDownloadPath(entry)
+	if err != nil {
+		return err
 	}
 	entry.SizeDownloaded = 0
 	entry.IsDownloading = true
@@ -1001,18 +1114,35 @@ func (d *Downloader) processTorrentDownload(entry *storage.Entry) error {
 		link string
 	}
 	var tasks []downloadTask
+	var linkErrs []error
 	for _, file := range files {
+		if _, err := d.entryFilePath(entry, downloadedFolder, file.Name); err != nil {
+			return err
+		}
 		downloadLink, err := d.manager.linkService.GetLink(context.Background(), entry, file.Name)
 		if err != nil {
 			d.logger.Error().Msgf("Failed to get download link for %s: %v", file.Name, err)
+			linkErrs = append(linkErrs, fmt.Errorf("%s: %w", file.Name, err))
 			continue
 		}
 		tasks = append(tasks, downloadTask{file: file, link: downloadLink.DownloadLink})
 	}
 
-	// If no valid download links were obtained, return error instead of panic
+	// A release is never completed with a file missing: the Arr would import
+	// what is there and not learn of the rest.
+	if len(linkErrs) > 0 {
+		// An earlier run, cut by a shutdown, may have left files here.
+		if _, err := os.Stat(downloadedFolder); err == nil {
+			d.removeImportFolder(entry)
+		}
+		return fmt.Errorf("no download link for %d of %d files of %s: %w",
+			len(linkErrs), len(files), entry.Name, errors.Join(linkErrs...))
+	}
 	if len(tasks) == 0 {
 		return fmt.Errorf("no valid download links available for %s", entry.Name)
+	}
+	if err := os.MkdirAll(downloadedFolder, os.ModePerm); err != nil {
+		return fmt.Errorf("failed to create download directory: %s: %v", downloadedFolder, err)
 	}
 
 	maxWorkers := defaultFileDownloadWorkers
@@ -1022,9 +1152,16 @@ func (d *Downloader) processTorrentDownload(entry *storage.Entry) error {
 	p := pool.New().WithErrors().WithFirstError().WithMaxGoroutines(maxWorkers)
 	for _, task := range tasks {
 		p.Go(func() error {
+			dest := filepath.Join(downloadedFolder, task.file.Name) // checked above
+			// A file gets its final name only once it is whole, so one kept
+			// from before a restart is not fetched again.
+			if fi, err := os.Lstat(dest); err == nil && fi.Mode().IsRegular() && fi.Size() == task.file.Size {
+				progressCallback(fi.Size(), 0)
+				return nil
+			}
 			if err := d.localDownloader(
 				task.link,
-				filepath.Join(downloadedFolder, task.file.Name),
+				dest,
 				task.file.ByteRange,
 				progressCallback,
 			); err != nil {
@@ -1037,6 +1174,11 @@ func (d *Downloader) processTorrentDownload(entry *storage.Entry) error {
 	}
 
 	if err := p.Wait(); err != nil {
+		// As for NZB downloads below: a failed release leaves nothing behind,
+		// one cut short by a shutdown is kept.
+		if !(errors.Is(err, context.Canceled) && d.operationContext().Err() != nil) {
+			d.removeImportFolder(entry)
+		}
 		return fmt.Errorf("download failed: %w", err)
 	}
 	if err := d.completeEntry(entry); err != nil {
@@ -1044,6 +1186,21 @@ func (d *Downloader) processTorrentDownload(entry *storage.Entry) error {
 	}
 	d.logger.Info().Msgf("Downloaded all files for %s", entry.Name)
 	return nil
+}
+
+// entryFilePath joins a file name onto the release folder dir and refuses
+// a name that would leave it ("..", "../x", or the folder itself). Names
+// from inside an NZB are cleaned by the parser, but records stored before
+// that, and names a debrid provider sends, reach here as they are; one
+// such name would write or link over a sibling release's file.
+func (d *Downloader) entryFilePath(entry *storage.Entry, dir, name string) (string, error) {
+	dest, err := utils.Within(dir, filepath.Join(dir, name), false)
+	if err != nil {
+		d.logger.Error().Str("entry", entry.Name).Str(logger.FieldSubject, name).
+			Msg("Refusing a file name that leaves the release folder")
+		return "", fmt.Errorf("file name %q is not inside the release folder %q", name, dir)
+	}
+	return dest, nil
 }
 
 // processUsenetDownload downloads NZB files via parallel NNTP segment fetching
@@ -1055,9 +1212,17 @@ func (d *Downloader) processUsenetDownload(entry *storage.Entry) error {
 	files := entry.GetActiveFiles()
 	d.logger.Info().Msgf("Downloading %d NZB files via usenet...", len(files))
 
-	downloadedFolder := entry.DownloadPath()
+	downloadedFolder, err := entryDownloadPath(entry)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(downloadedFolder, os.ModePerm); err != nil {
 		return fmt.Errorf("failed to create download directory: %s: %v", downloadedFolder, err)
+	}
+	for _, file := range files {
+		if _, err := d.entryFilePath(entry, downloadedFolder, file.Name); err != nil {
+			return err
+		}
 	}
 
 	totalSize := int64(0)
@@ -1077,7 +1242,7 @@ func (d *Downloader) processUsenetDownload(entry *storage.Entry) error {
 	p := pool.New().WithErrors().WithFirstError()
 	for _, file := range files {
 		p.Go(func() error {
-			destPath := filepath.Join(downloadedFolder, file.Name)
+			destPath := filepath.Join(downloadedFolder, file.Name) // checked above
 			destFile, err := os.Create(destPath)
 			if err != nil {
 				return fmt.Errorf("failed to create file %s: %w", file.Name, err)
@@ -1109,9 +1274,15 @@ func (d *Downloader) processUsenetDownload(entry *storage.Entry) error {
 		})
 	}
 
-	err := p.Wait()
+	err = p.Wait()
 
 	if err != nil {
+		// The Arr sees a failed download and may never ask for its files to
+		// be removed. A download cut short by a shutdown is kept (the same
+		// test processAction uses to keep the job).
+		if !(errors.Is(err, context.Canceled) && d.operationContext().Err() != nil) {
+			d.removeImportFolder(entry)
+		}
 		return fmt.Errorf("NZB download failed: %w", err)
 	}
 
@@ -1157,6 +1328,9 @@ func (d *Downloader) detectMultiSeason(torrent *storage.Entry) (bool, []SeasonIn
 		})
 	}
 
+	// Season order, so the pack's progress follows it.
+	slices.SortFunc(seasons, func(a, b SeasonInfo) int { return cmp.Compare(a.SeasonNumber, b.SeasonNumber) })
+
 	// Only convert to multi-season if multiple season entries were actually created
 	if len(seasons) <= 1 {
 		return false, nil
@@ -1168,23 +1342,27 @@ func (d *Downloader) detectMultiSeason(torrent *storage.Entry) (bool, []SeasonIn
 }
 
 // localDownloader downloads a file with grab and retries transient failures.
-// Each attempt observes the same destination, allowing grab to resume from the
-// partial file instead of restarting a large transfer after a CDN interruption.
+// The bytes go to filename+".part", renamed to filename once the file is
+// whole. Each attempt observes that same destination, allowing grab to resume
+// from the partial file instead of restarting a large transfer after a CDN
+// interruption. A failed download removes it; one cut short by a shutdown
+// keeps it for the next start to resume.
 func (d *Downloader) localDownloader(downloadURL, filename string, byterange *[2]int64, progressCallback func(int64, int64)) error {
 	ctx := d.operationContext()
 	delay := config.DefaultRetryDelay
 	reported := int64(0)
 	var lastErr error
+	partName := filename + ".part"
 
 	for attempt := 1; attempt <= localDownloadMaxAttempts; attempt++ {
-		err := d.localDownloadAttempt(downloadURL, filename, byterange, func(completed, speed int64) {
+		err := d.localDownloadAttempt(downloadURL, partName, byterange, func(completed, speed int64) {
 			if progressCallback != nil && completed != reported {
 				progressCallback(completed-reported, speed)
 			}
 			reported = completed
 		})
 		if err == nil {
-			return nil
+			return os.Rename(partName, filename)
 		}
 		lastErr = err
 		if attempt == localDownloadMaxAttempts || !isRetryableDownloadError(err) {
@@ -1206,6 +1384,9 @@ func (d *Downloader) localDownloader(downloadURL, filename string, byterange *[2
 		}
 	}
 
+	if !(errors.Is(lastErr, context.Canceled) && ctx.Err() != nil) {
+		_ = os.Remove(partName)
+	}
 	return fmt.Errorf("local download failed after retries: %w", lastErr)
 }
 

@@ -8,6 +8,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/sirrobot01/decypharr/pkg/backup"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	json "github.com/bytedance/sonic"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/manager"
@@ -93,6 +95,11 @@ type OverlayFile struct {
 	// Repairable it ignores the coverage estimate and a terminal verdict,
 	// both of which a manual pass re-evaluates.
 	ManualRepairAllowed bool `json:"manual_repair_allowed"`
+
+	// ArrNotReferenced: the Arr reference set (cached for up to 5 minutes)
+	// does not list this copy for the file. Shown as a hint only; the list
+	// decides which copy is current from the store (overlayRowReplaced).
+	ArrNotReferenced bool `json:"arr_not_referenced,omitempty"`
 
 	// Par2Coverage is how much PAR2 recovery the release was posted with and
 	// how much one repair could use (see manager.Par2CoverageFor). Nil when
@@ -226,11 +233,25 @@ func overlayFileIsOrphan(refs map[string]map[string]string, entryName, file, nzb
 	return manager.FileSuperseded(refs, entryName, file, nzbID)
 }
 
+// overlayRowReplaced reports whether the file name now serves another
+// download than nzbID: a same-name re-grab took the slot. item is the stored
+// entry item for the row's entry name. A missing item, or a file that is
+// missing or deleted, proves nothing and keeps the row.
+func overlayRowReplaced(item *storage.EntryItem, file, nzbID string) bool {
+	if item == nil {
+		return false
+	}
+	f, err := item.GetFile(file)
+	return err == nil && f != nil && f.InfoHash != "" && f.InfoHash != nzbID
+}
+
 // handleListOverlayFiles returns every file with recorded overlay state
 // (dead segments and/or patches), across every entry - excluding records
-// whose entry no longer exists, or whose specific file slot has been
-// superseded by a re-grabbed twin (see overlayFileIsOrphan). Those are
-// "ghosts" of a repair or supersession that already happened; use
+// whose entry no longer exists, or whose file name now serves a re-grabbed
+// twin (overlayRowReplaced). Which copy is current comes from the store: the
+// Arr reference set is cached for up to 5 minutes, so right after a re-grab
+// it still names the old copy, and it does not yet name a copy imported
+// since it was built. It only sets ArrNotReferenced. Use
 // handleOverlayGCOrphans to reap the backlog already on disk.
 func (s *Server) handleListOverlayFiles(w http.ResponseWriter, r *http.Request) {
 	u := s.manager.Usenet()
@@ -287,19 +308,21 @@ func (s *Server) handleListOverlayFiles(w http.ResponseWriter, r *http.Request) 
 			lastAttempt = latestAttempts[nzbID]
 		}
 		repairState, _ := s.manager.Storage().GetPar2RepairState(nzbID)
+		item, _ := s.manager.GetEntryItem(entry.Name)
 
 		for file, fe := range manifest.Files {
 			if fe == nil {
 				continue
 			}
-			if overlayFileIsOrphan(refs, entry.Name, file, nzbID) {
+			if overlayRowReplaced(item, file, nzbID) {
 				continue
 			}
 			of := OverlayFile{
-				Entry:   entry.Name,
-				NzbID:   nzbID,
-				File:    file,
-				Verdict: string(fe.Verdict),
+				Entry:            entry.Name,
+				NzbID:            nzbID,
+				File:             file,
+				Verdict:          string(fe.Verdict),
+				ArrNotReferenced: overlayFileIsOrphan(refs, entry.Name, file, nzbID),
 			}
 
 			var fileSize int64
@@ -958,6 +981,17 @@ func (s *Server) handleOverlayResearch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Entry not found", http.StatusNotFound)
 		return
 	}
+	// The name resolves to whichever copy serves it now. When that is not
+	// the row's download, a re-grab replaced the row's copy: acting by name
+	// would clear, blocklist and re-search the replacement.
+	if req.NzbID != "" && entry.InfoHash != req.NzbID {
+		http.Error(w, manager.ErrPlaybackCopyReplaced.Error(), http.StatusConflict)
+		return
+	}
+	if req.NzbID == "" {
+		s.logger.Warn().Str("entry", req.Entry).Str("file", req.File).Str("nzb_id", entry.InfoHash).
+			Msg("Overlay re-search request has no nzb_id (a page from an older build?), so it acts on the copy the name serves now; a later release will refuse such requests")
+	}
 
 	if u := s.manager.Usenet(); u != nil {
 		if _, err := u.OverlayDeleteFile(entry.InfoHash, req.File); err != nil {
@@ -989,7 +1023,11 @@ func (s *Server) handleOverlayResearch(w http.ResponseWriter, r *http.Request) {
 		// in a multi-file selection is actioned.
 		research = svc.RepairPlaybackFileNowForBulkResearch
 	}
-	if err := research(s.manager.Context(), entry.Name, req.File); err != nil {
+	if err := research(s.manager.Context(), entry.Name, req.File, req.NzbID); err != nil {
+		if errors.Is(err, manager.ErrPlaybackCopyReplaced) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -1017,7 +1055,9 @@ type OverlayOrphanCount struct {
 // overlayOrphanScan walks every overlay record and either reaps (execute
 // true) or merely counts (execute false) whichever ones are orphaned - see
 // overlayFileIsOrphan. Shared by handleOverlayGCOrphans (the actual GC pass)
-// and handleOverlayOrphanCount (a read-only preview of the same walk).
+// and handleOverlayOrphanCount (a read-only preview of the same walk). An
+// entry read that fails for any reason but not-found ends the walk with that
+// error.
 func (s *Server) overlayOrphanScan(ctx context.Context, execute bool) (OverlayGCResult, error) {
 	result := OverlayGCResult{}
 	u := s.manager.Usenet()
@@ -1034,8 +1074,10 @@ func (s *Server) overlayOrphanScan(ctx context.Context, execute bool) (OverlayGC
 	result.RefsAvailable = refs != nil
 
 	for _, nzbID := range nzbIDs {
+		// Only a not-found answer makes the record an orphan. Any other error
+		// (a closed or unreadable database) says nothing about the entry.
 		entry, err := s.manager.GetEntry(nzbID)
-		if err != nil || entry == nil {
+		if errors.Is(err, appendstore.ErrKeyNotFound) {
 			if manifest, merr := u.OverlayManifest(nzbID); merr == nil && manifest != nil {
 				result.Checked += len(manifest.Files)
 			} else {
@@ -1049,6 +1091,9 @@ func (s *Server) overlayOrphanScan(ctx context.Context, execute bool) (OverlayGC
 			}
 			result.DeletedEntries++
 			continue
+		}
+		if err != nil {
+			return result, fmt.Errorf("overlay gc: read entry %s: %w", nzbID, err)
 		}
 
 		if refs == nil {
@@ -1081,14 +1126,20 @@ func (s *Server) overlayOrphanScan(ctx context.Context, execute bool) (OverlayGC
 }
 
 // handleOverlayGCOrphans deletes every overlay record that no longer
-// corresponds to a live, Arr-owned file - the same two checks
-// handleListOverlayFiles already applies to hide them, applied here to
-// actually reclaim the backlog already on disk from before that filter
-// existed: overlay.DeleteEntry for a whole nzbID whose backing entry is gone
+// corresponds to a live, Arr-owned file, judged against the Arr reference
+// set (handleListOverlayFiles hides only what the store shows replaced):
+// overlay.DeleteEntry for a whole nzbID whose backing entry is gone
 // entirely, overlay.DeleteFile for an individual file superseded by a
 // re-grabbed twin under the same (entry, file) slot. A manual "clean up
-// ghosts" action - never runs automatically.
+// ghosts" action - never runs automatically. Refused while the post-restore
+// hold is on: the restored database may lack entries whose records (PAR2
+// patches, pad marks) the user still wants after restoring again. The count
+// route stays available.
 func (s *Server) handleOverlayGCOrphans(w http.ResponseWriter, r *http.Request) {
+	if s.manager.PostRestoreHold() {
+		utils.JSONResponse(w, map[string]string{"error": "the post-restore hold is on; release it on the Backups page first"}, http.StatusConflict)
+		return
+	}
 	result, err := s.overlayOrphanScan(r.Context(), true)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

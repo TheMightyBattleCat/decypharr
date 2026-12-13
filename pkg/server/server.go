@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/logger"
+	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/manager"
 	"github.com/sirrobot01/decypharr/pkg/server/qbit"
 	"github.com/sirrobot01/decypharr/pkg/server/sabnzbd"
@@ -63,11 +65,20 @@ type Server struct {
 	router      *chi.Mux
 	logger      zerolog.Logger
 	manager     *manager.Manager
+	webdav      *webdav.Handler
 	stats       *stats.Collector
 	cookie      *sessions.CookieStore
 	templates   *template.Template
 	urlBase     string
 	restartFunc func()
+
+	// removeEntry removes a stored entry and its debrid placements; nil is
+	// the manager's DeleteEntry. Tests replace it to fail one removal.
+	removeEntry func(infoHash string) error
+
+	// signedOut is loaded on first use; see signedOutSet.
+	signedOutOnce sync.Once
+	signedOut     *signedOutSessions
 
 	// shownArrs is the Arr list the last settings read returned and no save
 	// has used yet. See takeShownArrs.
@@ -102,11 +113,13 @@ func New(mgr *manager.Manager) *Server {
 	))
 	cookieStore := sessions.NewCookieStore([]byte(cfg.SecretKey()))
 	cookieStore.Options = &sessions.Options{
-		Path:     "/",
-		MaxAge:   86400 * 7,
+		Path:     utils.CookiePath(cfg.URLBase),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 	}
+	// Sets the codecs' limit too (30 days by default): a cookie value older
+	// than this is refused even if a copy of it is sent again.
+	cookieStore.MaxAge(int(sessionMaxAge / time.Second))
 
 	statsCollector := stats.New(mgr)
 
@@ -118,6 +131,7 @@ func New(mgr *manager.Manager) *Server {
 		templates: templates,
 		urlBase:   cfg.URLBase,
 	}
+	s.signedOutSet() // load it now, so a bad file is logged at start
 	// Before any route: refuses state-changing requests from other sites'
 	// pages on every mount, whatever use_auth is.
 	r.Use(s.sameOriginOnly)
@@ -125,6 +139,7 @@ func New(mgr *manager.Manager) *Server {
 	qb := qbit.New(mgr)
 	sb := sabnzbd.New(mgr)
 	wd := webdav.NewHandler(mgr)
+	s.webdav = wd
 
 	routes := make(map[string]http.Handler)
 	routes["/api/v2"] = qb.Routes()
@@ -151,9 +166,6 @@ func New(mgr *manager.Manager) *Server {
 
 		r.Group(func(r chi.Router) {
 			r.Use(s.authMiddleware)
-
-			//logs
-			r.Get("/logs", s.getLogs) // deprecated, use /debug/logs
 
 			r.Route("/debug", func(r chi.Router) {
 				r.Get("/stats", s.stats.Handler())
@@ -238,13 +250,23 @@ func (s *Server) Start(ctx context.Context) error {
 	return err
 }
 
+// writeLogOpenError answers a log file that could not be opened: one that has
+// not been written yet is not found.
+func writeLogOpenError(w http.ResponseWriter, err error) {
+	if errors.Is(err, fs.ErrNotExist) {
+		http.Error(w, "No log file yet", http.StatusNotFound)
+		return
+	}
+	http.Error(w, "Error reading log file", http.StatusInternalServerError)
+}
+
 func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 	logFile := filepath.Join(logger.GetLogPath(), "decypharr.log")
 
 	// Open and read the file
 	file, err := os.Open(logFile)
 	if err != nil {
-		http.Error(w, "Error reading log file", http.StatusInternalServerError)
+		writeLogOpenError(w, err)
 		return
 	}
 	defer func(file *os.File) {
@@ -274,7 +296,7 @@ func (s *Server) getRcloneLogs(w http.ResponseWriter, r *http.Request) {
 	// Open and read the file
 	file, err := os.Open(logFile)
 	if err != nil {
-		http.Error(w, "Error reading log file", http.StatusInternalServerError)
+		writeLogOpenError(w, err)
 		return
 	}
 	defer func(file *os.File) {

@@ -63,6 +63,7 @@ func TestCLILinksPlanThenApply(t *testing.T) {
 	a := newAutoEnv(t, config.BackupAutoRecreate{})
 	id := a.snapshotID(t)
 	data := t.TempDir()
+	writeOldConfig(t, data)
 
 	code, out, e := a.runCLI(t, "restore", "--repo", a.repoDir, "--snapshot", id, "--config", data, "--only", "links", "--links-plan")
 	if code != 0 || !strings.Contains(out, "link plan written") {
@@ -132,6 +133,7 @@ func TestCLILinksApplyPrintsWarnings(t *testing.T) {
 	id := a.snapshotID(t)
 	a.svc.deps.FS = warnTimeFS{a.svc.deps.FS}
 	data := t.TempDir()
+	writeOldConfig(t, data)
 
 	code, out, e := a.runCLI(t, "restore", "--repo", a.repoDir, "--snapshot", id, "--config", data, "--only", "links", "--links-apply")
 	if code != 0 || !strings.Contains(out, "links: 2 created") {

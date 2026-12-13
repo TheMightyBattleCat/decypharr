@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
@@ -16,6 +18,8 @@ import (
 
 // mountWithRetry attempts to mount with retry logic using avast/retry-go
 func (m *Manager) mountWithRetry(ctx context.Context, maxRetries int) error {
+	m.mountMu.Lock()
+	defer m.mountMu.Unlock()
 	return retry.Do(
 		func() error {
 			return m.performMount(ctx)
@@ -47,11 +51,14 @@ func (m *Manager) performMount(ctx context.Context) error {
 		return nil
 	}
 
-	// Clean up any stale mount first
+	// Clean up any stale mount first. A failure only matters when the path
+	// is known to be still mounted; otherwise mount/mount decides.
 	if mountInfo != nil && !mountInfo.Mounted {
-		err := m.forceUnmount(ctx)
-		if err != nil {
-			return err
+		if err := m.forceUnmount(ctx); err != nil {
+			if mounted, known := isMountPoint(cfg.MountPath); known && mounted {
+				return err
+			}
+			m.logger.Debug().Err(err).Msg("Force unmount failed on a path that is not known to be mounted, mounting anyway")
 		}
 	}
 
@@ -203,7 +210,7 @@ func (m *Manager) unmount(ctx context.Context) {
 
 	// Try RC unmount first
 
-	err := m.client.Unmount(context.Background(), mountInfo.LocalPath)
+	err := m.client.Unmount(ctx, mountInfo.LocalPath)
 
 	// If RC unmount fails or server is not ready, try force unmount
 	if err != nil {
@@ -215,12 +222,53 @@ func (m *Manager) unmount(ctx context.Context) {
 	}
 
 	// Update mount info
-	mountInfo.Mounted = false
-	mountInfo.Error = ""
+	errMsg := ""
 	if err != nil {
-		mountInfo.Error = err.Error()
+		errMsg = err.Error()
 	}
+	m.setMountState(false, errMsg)
 	m.logger.Info().Msg("Unmount completed")
+}
+
+// isMountPoint reports whether path is a mount point, from
+// /proc/self/mountinfo. known is false where that file cannot be read
+// (not Linux).
+func isMountPoint(path string) (mounted, known bool) {
+	b, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return false, false
+	}
+	want := filepath.Clean(path)
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 5 {
+			continue
+		}
+		if filepath.Clean(unescapeMountinfo(f[4])) == want {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+// unescapeMountinfo undoes the octal escapes (\040 for a space and so on)
+// the kernel writes in mountinfo paths.
+func unescapeMountinfo(s string) string {
+	if !strings.Contains(s, "\\") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) {
+			if v, err := strconv.ParseUint(s[i+1:i+4], 8, 8); err == nil {
+				b.WriteByte(byte(v))
+				i += 3
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 // createConfig creates an rclone config entry for the provider

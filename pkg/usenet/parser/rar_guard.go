@@ -3,6 +3,7 @@ package parser
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/sirrobot01/decypharr/pkg/storage"
 	"github.com/sirrobot01/decypharr/pkg/usenet/types"
@@ -160,11 +161,11 @@ func volumeName(part *types.RARVolumePart, volumeInfos []storage.ArchiveVolumeIn
 // checkStreamCoversHeader compares the bytes file's articles cover with the
 // size its archive header gives. It returns how many bytes are missing, and an
 // error when that is an article or more: then articles or whole volumes are
-// absent from the geometry - a volume whose article numbers have holes or
-// duplicates, whose header could not be read, or whose parts could not be
-// placed is skipped - and the file would be served that much short, or with
-// everything after the gap shifted. Less than an article is an estimated final
-// article, served a few KB short at the tail; the caller clamps and warns.
+// absent from the geometry - a volume whose header could not be read, or
+// whose parts could not be placed, is skipped - and the file would be served
+// that much short, or with everything after the gap shifted. Less than an
+// article is an estimated final article, served a few KB short at the tail;
+// the caller clamps and warns.
 func checkStreamCoversHeader(file *RARFileEntry, streamSize, articleBytes int64) (int64, error) {
 	if file.UncompressedSize <= 0 || streamSize <= 0 || file.UncompressedSize <= streamSize {
 		return 0, nil
@@ -181,8 +182,9 @@ func checkStreamCoversHeader(file *RARFileEntry, streamSize, articleBytes int64)
 }
 
 // droppedVolumes names the group's files that did not become archive volumes:
-// their article numbers have holes or duplicates, or an article has no
-// message ID. The file's parts in them are missing from the geometry.
+// they have no articles, their article numbers have holes or duplicates, an
+// article has no message ID, or an article sizes below one byte. The file's
+// parts in them are missing from the geometry.
 func droppedVolumes(group *FileGroup, volumes []*types.Volume) []string {
 	kept := make(map[int]bool, len(volumes))
 	for _, v := range volumes {
@@ -195,4 +197,18 @@ func droppedVolumes(group *FileGroup, volumes []*types.Volume) []string {
 		}
 	}
 	return dropped
+}
+
+// checkNoDroppedVolumes fails when a file of the group did not become an
+// archive volume. The volumes are laid out end to end, so one left out shifts
+// every byte after it: a member that runs across the gap is served with the
+// wrong bytes, and in a 7z or ZIP archive every offset past it is wrong. Call
+// it before the group's files are reordered: volumes carry their indices.
+func checkNoDroppedVolumes(group *FileGroup, volumes []*types.Volume) error {
+	dropped := droppedVolumes(group, volumes)
+	if len(dropped) == 0 {
+		return nil
+	}
+	return fmt.Errorf("archive volumes %s cannot be laid out: no articles, holes or duplicates in their article numbers, a blank message ID, or an article sized below one byte; the archive would be assembled without them",
+		strings.Join(dropped, ", "))
 }

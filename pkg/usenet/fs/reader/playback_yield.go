@@ -125,6 +125,17 @@ func (sr *StreamingReader) NotePlaybackWait(d time.Duration, now time.Time) {
 	}
 }
 
+// NotePlaybackTouch records that a client read of this reader's file was
+// served from a buffer in front of the reader (the DFS mount's cache) without
+// waiting. The file is being played, so its own read-ahead must not yield.
+// Only reads that missed reached NotePlaybackWait. A film playing smoothly
+// from the mount cache therefore looked unplayed. On 2026-12-13 a film 25
+// minutes into a transcode had its read-ahead paused three times for ~30 s
+// while Plex analysed other films.
+func (sr *StreamingReader) NotePlaybackTouch(now time.Time) {
+	sr.lastPlaybackRead.Store(now.UnixNano())
+}
+
 // PlaybackStallAfter is how long a client read must wait to count as a
 // playback stall, for callers that log a wait they could not record.
 const PlaybackStallAfter = playbackStallAfter

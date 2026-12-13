@@ -94,3 +94,34 @@ func TestParseStatIsAnsweredFromAQuotaReserve(t *testing.T) {
 		t.Fatalf("parse STAT with every primary in its reserve: %v, want it answered", err)
 	}
 }
+
+// A first segment whose message ID cannot be sent is asked of no provider
+// and missing on all of them: the parse STAT reads it as a 430 from every
+// provider, not as a check that could not be made. NZB IDs are cleaned at
+// parse, so only a caller with an uncleaned ID could reach this.
+func TestParseStatReadsUnsendableMessageIDAsMissing(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+	port := serveStatOK(t)
+
+	cfg := config.Get()
+	oldUsenet := cfg.Usenet
+	cfg.Usenet = config.Usenet{
+		Providers:      []config.UsenetProvider{{Host: "127.0.0.1", Port: port, MaxConnections: 1, Priority: 1}},
+		MaxConnections: 1,
+	}
+	t.Cleanup(func() { cfg.Usenet = oldUsenet })
+	client, err := nntp.NewClient(cfg)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	p := NewParser(client, 1, zerolog.Nop())
+	err = p.statSegment(context.Background(), "<seg 1@test>")
+	if !nntp.IsArticleNotFoundError(err) || nntp.IsPartialNotFound(err) {
+		t.Fatalf("parse STAT of an unsendable ID: err = %v, want a 430 from every provider", err)
+	}
+	if err := p.statSegment(context.Background(), "<seg@test>"); err != nil {
+		t.Fatalf("parse STAT of a plain ID after it: %v", err)
+	}
+}

@@ -124,7 +124,8 @@ type fileResult struct {
 
 	// readFailed is set when the ffprobe read failed twice with no article
 	// reported missing (checkConfirmed's inconclusive end), whether or not a
-	// decode check was due. Only the sweep brake reads it.
+	// decode check was due. The sweep brake counts it, and probeEntry marks
+	// the entry dirty for it.
 	readFailed bool
 	// unverifiedCause and unverifiedDetail say what ffprobe printed, for a
 	// decoded_with_errors reason.
@@ -217,7 +218,9 @@ func (r *Repair) executeSweep(ctx context.Context, run *storage.RepairRun, opts 
 	// broken entry the Arrs have since replaced can otherwise sit here being
 	// re-probed (and re-confirmed broken) forever; drop those before probing.
 	if cfg.Source == config.RepairSourceManaged {
-		due = r.dropSupersededCandidates(due, refs, log)
+		// The clean-up deletes entries: only when this sweep may heal.
+		cleanup := cfg.CleanupSuperseded && r.autoRepairStillOn(ctx, autoRepair)
+		due = r.dropSupersededCandidates(due, refs, cleanup, log)
 	}
 
 	run.Stats.Candidates = len(due)
@@ -263,6 +266,7 @@ func (r *Repair) executeSweep(ctx context.Context, run *storage.RepairRun, opts 
 		Int("healthy", run.Stats.Healthy).
 		Int("repaired", run.Stats.Repaired).
 		Int("repair_failed", run.Stats.RepairFailed).
+		Int("brake_skipped", run.Stats.BrakeSkipped).
 		Int64("skipped_superseded_files", sc.skipped.Load()).
 		Msg("Sweep: completed")
 }
@@ -272,7 +276,9 @@ func (r *Repair) executeSweep(ctx context.Context, run *storage.RepairRun, opts 
 // from a StopSchedule firing, the run is finalized as completed (not
 // cancelled) and, when autoRepair is on, a final repair pass runs over
 // whatever this repair sweep found broken among the candidates it considered
-// (names). When autoRepair is off, nothing further happens to those entries.
+// (names): only records checked since the run started. Older broken records
+// wait for the next sweep to re-probe them. When autoRepair is off, nothing
+// further happens to those entries.
 //
 // A user-initiated StopRun already wrote RepairRunCancelled to storage before
 // calling cancel; finalizeRun preserves that status regardless of what's
@@ -296,6 +302,20 @@ func (r *Repair) finishCancelledRepairSweep(ctx context.Context, run *storage.Re
 		defer cancel()
 
 		healths, _ := r.collectBrokenHealths(names, true)
+		// Only verdicts this run reached: broken entries are due on every
+		// sweep and sort last, so the ones the stop left unreached carry an
+		// earlier sweep's verdict, which may no longer hold.
+		stale := 0
+		healths.Range(func(name string, h *storage.EntryHealth) bool {
+			if h.LastCheckedAt.Before(run.StartedAt) {
+				healths.Delete(name)
+				stale++
+			}
+			return true
+		})
+		if stale > 0 {
+			log.Info().Int("left_for_next_sweep", stale).Msg("Repair sweep: stop-schedule final pass skips broken entries this run did not re-check")
+		}
 		if healths.Size() > 0 {
 			run.Stage = storage.RepairStageRepairing
 			r.saveRun(run)
@@ -340,6 +360,7 @@ func (r *Repair) probeAndHealCandidates(ctx context.Context, run *storage.Repair
 	// run.Stats has plain int fields, so a single mutex guards every mutation
 	// and the saveRun that follows it.
 	var runMu sync.Mutex
+	arrCtx := &sweepArrContext{r: r, arrs: r.cfg().Arrs}
 
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(max(1, r.workers()))
@@ -368,6 +389,11 @@ func (r *Repair) probeAndHealCandidates(ctx context.Context, run *storage.Repair
 			// regrab claim routeAutoRepair took while probing.
 			if h.Status == storage.HealthBroken {
 				healNow := r.autoRepairStillOn(gctx, autoRepair)
+				if healNow {
+					// A managed-source sweep records broken files without
+					// their Arr; the heal needs it to delete and re-search.
+					arrCtx.fill(gctx, name, h, c.item)
+				}
 				r.finalizeBrokenEntry(gctx, run, &runMu, name, h, healNow)
 				if healNow {
 					run.MarkHealed(name)
@@ -381,6 +407,9 @@ func (r *Repair) probeAndHealCandidates(ctx context.Context, run *storage.Repair
 			}
 			if decode.unverified {
 				run.Stats.Unverified++
+			}
+			if decode.brakeSkipped {
+				run.Stats.BrakeSkipped++
 			}
 			switch h.Status {
 			case storage.HealthHealthy:
@@ -556,7 +585,11 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 
 	broken := r.brokenFiles(c, results)
 	final := rollupStatus(results)
-	unchecked := anyUsenetUnchecked(results)
+	deferred := anyReinsertDeferred(results)
+	unchecked := anyUsenetUnchecked(results) || deferred
+	brakeSkipped := anyBrakeSkipped(results)
+	// A file left unread for the brake verified nothing, as with an outage.
+	notRead := unchecked || brakeSkipped
 
 	h.Status = final
 	h.FileCount = len(names)
@@ -577,13 +610,13 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 	}
 	switch final {
 	case storage.HealthHealthy:
-		if !unchecked {
+		if !notRead {
 			h.LastOKAt = h.LastCheckedAt
 		}
 		h.FailureReason = ""
 		// A file no news server answered for was never read: a decode stamp
 		// now would let the next sweep skip its decode windows.
-		if decodeRan && !unchecked {
+		if decodeRan && !notRead {
 			h.DecodeVerifiedAt = h.LastCheckedAt
 			h.DecodeVerifiedFingerprint = currentFP
 			h.DecodeVerifiedCoverage = decodeCoverage
@@ -594,7 +627,7 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 	}
 	// An outage proves nothing either way: an entry left Unknown by it keeps
 	// its decode stamp.
-	outageOnly := final == storage.HealthUnknown && unchecked
+	outageOnly := final == storage.HealthUnknown && notRead
 	if (final != storage.HealthHealthy && !outageOnly) || reordered {
 		h.DecodeVerifiedAt = time.Time{}
 		h.DecodeVerifiedFingerprint = ""
@@ -607,22 +640,39 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 		h.Dirty = true
 		h.DirtyReason = "volumes reordered in place"
 	} else if unchecked {
-		// No news server answered for at least one file: nothing was
-		// verified for it, so the next sweep checks it again.
+		// No news server answered for at least one file, or a provider
+		// could not answer its re-insert: nothing was verified for it, so
+		// the next sweep checks it again.
 		h.NextCheckDueAt = h.LastCheckedAt
 		h.Dirty = true
 		h.DirtyReason = "no news server answered the availability check"
+		if deferred {
+			h.DirtyReason = "the provider did not answer the re-insert"
+		}
+	} else if brakeSkipped {
+		h.NextCheckDueAt = h.LastCheckedAt
+		h.Dirty = true
+		h.DirtyReason = "not checked (sweep brake holding)"
+	} else if anyReadFailed(results) {
+		// A verification read failed with no article confirmed missing: a
+		// provider that never answered may have hidden damage, so the next
+		// sweep reads it again rather than waiting the recheck interval.
+		h.NextCheckDueAt = h.LastCheckedAt
+		h.Dirty = true
+		h.DirtyReason = "verification read failed, no article confirmed missing"
 	}
 
 	r.saveHealth(h)
 	return h, entryDecode{
-		skipped:    !decodeAttempted,
-		unverified: h.IsUnverified(),
+		skipped:      !decodeAttempted,
+		unverified:   h.IsUnverified(),
+		brakeSkipped: brakeSkipped,
 	}
 }
 
 // probeCutShort reports whether the sweep's context ended before probeFiles
-// reached every file: some results are placeholders for files never probed.
+// finished every file: some results are for files never probed, or whose
+// probe the cancel interrupted.
 func probeCutShort(ctx context.Context, results []fileResult) bool {
 	if ctx == nil || ctx.Err() == nil {
 		return false
@@ -654,6 +704,9 @@ type entryDecode struct {
 	// unverified: the entry is healthy, but the probe left at least one of its
 	// files unverified (storage.EntryHealth.IsUnverified).
 	unverified bool
+	// brakeSkipped: the sweep brake held, so at least one file got the STAT
+	// check only.
+	brakeSkipped bool
 }
 
 // probeFiles fans per-file probes inside a single entry, capped at
@@ -682,7 +735,16 @@ func (r *Repair) probeFiles(ctx context.Context, c *candidate, names []string, o
 				results[i] = fileResult{name: name, reason: "context_cancelled"}
 				return nil
 			}
-			results[i] = probe(gctx, c, name, opts, skipDecode)
+			res := probe(gctx, c, name, opts, skipDecode)
+			// A check the run's stop cut short comes back inconclusive, which
+			// reads as healthy: count the file as never probed. A broken
+			// verdict stays, so its re-grab claim is still released. The
+			// per-read time limits are the checker's own and don't trip this.
+			if res.healthy && gctx.Err() != nil {
+				res.healthy = false
+				res.reason = "context_cancelled"
+			}
+			results[i] = res
 			return nil
 		})
 	}
@@ -756,7 +818,8 @@ func rollupDecode(results []fileResult, skipDecode bool) (decodeRan bool, covera
 // reconcileStickyFailed's doc comment for the full deadlock). When it
 // reports handled=true it has already fully decided this file's outcome
 // (regrabbed it, or cleared the verdict on strict evidence) - the generic
-// ffprobe re-check below is skipped for it, not run a second time.
+// ffprobe re-check below is skipped for it, not run a second time. An
+// inconclusive sample is not handled: the ffprobe check below decides.
 func (r *Repair) probeFile(ctx context.Context, c *candidate, name string, opts RepairRunOptions, skipDecode bool) fileResult {
 	file := c.item.Files[name]
 	res := fileResult{name: name}
@@ -807,6 +870,18 @@ func (r *Repair) probeFile(ctx context.Context, c *candidate, name string, opts 
 				res.healthy = false
 				res.broken = true
 				res.reason = "sweep_dead_segment"
+				return res
+			}
+
+			// Once the sweep brake holds, a verification read can change
+			// nothing: no heal follows it, and with BODYs refused each one
+			// costs its fetch retries and the ffprobe retry (about 15 s).
+			// The STAT check above has run; the file is left unread.
+			if sweepBrakeFrom(ctx).holding() {
+				res.healthy = false
+				res.reason = reasonSweepBrakeHolding
+				r.logger.Debug().Str("entry", c.name).Str("file", name).
+					Msg("Repair: sweep brake holding; STAT check only, file not read")
 				return res
 			}
 
@@ -1019,6 +1094,32 @@ func (r *Repair) probeNZBFile(ctx context.Context, entry *storage.Entry, name st
 // (usenet.ErrAvailabilityUnchecked): an outage, not a verdict.
 const reasonUsenetUnchecked = "usenet_not_checked"
 
+// reasonSweepBrakeHolding is a file whose STAT check passed after the sweep
+// brake tripped: its verification read was skipped. Not a verdict either.
+const reasonSweepBrakeHolding = "sweep_brake_holding"
+
+// anyBrakeSkipped reports whether an entry's probe skipped a file's
+// verification read because the sweep brake held.
+func anyBrakeSkipped(results []fileResult) bool {
+	for _, res := range results {
+		if res.reason == reasonSweepBrakeHolding {
+			return true
+		}
+	}
+	return false
+}
+
+// anyReadFailed reports whether an entry's probe left a healthy file whose
+// verification read failed with no article confirmed missing.
+func anyReadFailed(results []fileResult) bool {
+	for _, res := range results {
+		if res.readFailed && !res.broken {
+			return true
+		}
+	}
+	return false
+}
+
 // anyUsenetUnchecked reports whether an entry's probe left a file unchecked
 // because no news server answered.
 func anyUsenetUnchecked(results []fileResult) bool {
@@ -1083,18 +1184,20 @@ func (r *Repair) routeAutoRepair(entry *storage.Entry, res fileResult) fileResul
 }
 
 // claimSweepRegrab takes nzbID's re-grab claim for a heal the sweep (or
-// FixBroken) is about to run. A claim left by a PAR2 pass that proved the
-// release unrepairable is reclaimed instead of deferred to for ever (Set
-// clears terminal atomically); any other live claim refuses.
+// FixBroken) is about to run. The terminal mark a PAR2 pass leaves when it
+// proves the release unrepairable is reclaimed instead of deferred to for
+// ever; any live claim refuses. The stored state alone is not enough: it
+// stays terminal while a manual pass started after that verdict runs, and
+// that pass, not a re-grab, owns the release until it ends.
 func (r *Repair) claimSweepRegrab(nzbID string) bool {
 	if r.handlers.TryAcquire(nzbID, handlerRegrab) {
 		return true
 	}
-	if state, err := r.manager.storage.GetPar2RepairState(nzbID); err == nil && state != nil && state.Terminal {
-		r.handlers.Set(nzbID, handlerRegrab)
-		return true
+	state, err := r.manager.storage.GetPar2RepairState(nzbID)
+	if err != nil || state == nil || !state.Terminal {
+		return false
 	}
-	return false
+	return r.handlers.ReclaimTerminal(nzbID, handlerRegrab)
 }
 
 // claimBrokenEntry claims every release behind h's broken files for a heal,
@@ -1257,9 +1360,26 @@ func (r *Repair) probeTorrentFileByUnrestrict(ctx context.Context, entry *storag
 	return res
 }
 
+// reasonReinsertDeferred is a broken torrent file whose re-insert got no
+// answer from the provider (an outage, full download slots, a cancelled
+// request): neither healthy nor broken until a later sweep tries again.
+const reasonReinsertDeferred = "reinsert_deferred"
+
+// anyReinsertDeferred reports whether an entry's heal left a file waiting
+// for a provider that could not answer the re-insert.
+func anyReinsertDeferred(results []fileResult) bool {
+	for _, res := range results {
+		if res.reason == reasonReinsertDeferred {
+			return true
+		}
+	}
+	return false
+}
+
 // autoHealResults walks broken torrent infohashes and tries one re-insert per
 // infohash (singleflighted). On success, every file in that infohash group is
-// marked healthy.
+// marked healthy; when the provider could not answer, the group is left
+// unchecked (reasonReinsertDeferred) rather than broken.
 func (r *Repair) autoHealResults(ctx context.Context, results []fileResult, heal *healCache) {
 	byHash := make(map[string][]int)
 	for i, res := range results {
@@ -1280,6 +1400,14 @@ func (r *Repair) autoHealResults(ctx context.Context, results []fileResult, heal
 			return r.manager.ReinsertEntry(ctx, entry)
 		})
 		if err != nil {
+			if isTransientReinsertError(err) {
+				// The provider could not answer the re-insert: no
+				// verdict, so no re-grab. The next sweep tries again.
+				for _, i := range indices {
+					results[i].broken = false
+					results[i].reason = reasonReinsertDeferred
+				}
+			}
 			continue
 		}
 		for _, i := range indices {
@@ -1372,8 +1500,11 @@ func firstProtocol(results []fileResult) config.Protocol {
 // only the automatic caller is subject to r.regrabGuard, via
 // healBrokenEntryGuarded, matching repairPlaybackFileNow's own auto/manual
 // split. A manual Fix always proceeds and is never blocked by a guard trip.
-func (r *Repair) repairBroken(ctx context.Context, run *storage.RepairRun, healths *xsync.Map[string, *storage.EntryHealth], automatic bool) {
+// It returns the entries it handed to a heal with an Arr file to act on;
+// ReplaceUnverified puts the others back as they were.
+func (r *Repair) repairBroken(ctx context.Context, run *storage.RepairRun, healths *xsync.Map[string, *storage.EntryHealth], automatic bool) map[string]bool {
 	var statsMu sync.Mutex
+	acted := make(map[string]bool)
 	healths.Range(func(name string, h *storage.EntryHealth) bool {
 		if ctx != nil && ctx.Err() != nil {
 			return false
@@ -1393,6 +1524,9 @@ func (r *Repair) repairBroken(ctx context.Context, run *storage.RepairRun, healt
 				Msg("Repair: broken entry already being handled; deferring to it")
 			return true
 		}
+		if slices.ContainsFunc(h.BrokenFiles, hasArrFile) {
+			acted[name] = true
+		}
 		if automatic {
 			r.healBrokenEntryGuarded(ctx, run, &statsMu, name, h, false)
 		} else {
@@ -1405,6 +1539,7 @@ func (r *Repair) repairBroken(ctx context.Context, run *storage.RepairRun, healt
 		}
 		return true
 	})
+	return acted
 }
 
 // healWouldInterruptStream reports whether healing h now would pull a file
@@ -1485,17 +1620,14 @@ func (r *Repair) healBrokenEntryGuarded(ctx context.Context, run *storage.Repair
 			}
 		}
 	}
+	// The caller settled check-only (autoRepairStillOn); the gate asks the
+	// hold again, then the regrab guard.
 	for _, bf := range h.BrokenFiles {
 		identity := regrabIdentityKey(bf.ArrName, bf.MediaID, bf.EpisodeID, name)
-		if allowed, guardReason, firstTrip := r.regrabGuard.checkAndRecord(identity, name); !allowed {
-			logEvt := r.logger.Debug()
-			if firstTrip {
-				logEvt = r.logger.Warn()
-			}
-			logEvt.Str("entry", name).Str("file", bf.FileName).Str("reason", guardReason).
-				Msg("Repair: stopping automatic re-grab, every candidate so far shares the same missing articles")
-			if firstTrip {
-				r.markRegrabGuardTripped(name, bf.FileName, h, guardReason)
+		if v := r.manager.destructiveGate(destructiveRequest{action: "sweep heal", target: name, file: bf.FileName,
+			regrab: &regrabRequest{guard: r.regrabGuard, identity: identity, entryName: name}}); !v.allowed() {
+			if v.firstTrip {
+				r.markRegrabGuardTripped(name, bf.FileName, h, v.reason)
 			}
 			return
 		}
@@ -1508,18 +1640,21 @@ func (r *Repair) healBrokenEntryGuarded(ctx context.Context, run *storage.Repair
 	r.healBrokenEntry(ctx, run, statsMu, name, h, bulkOverride)
 }
 
-// applySweepPar2Result drops from h the broken files the sweep's PAR2 pass
-// repaired and records the repair. fixed holds the InfoHashes whose pass
-// completed, but a pass covers a whole release: only a file broken for missing
-// segments with nothing left pending in the overlay (pendingAfter, read now)
-// was repaired by it. A file broken for any other reason, or one whose pending
-// damage can't be read, stays broken and goes on to heal. credited is true
-// when it counted the entry as repaired in run; resolved is true when nothing
-// broken is left, after saving the entry healthy.
-func (r *Repair) applySweepPar2Result(run *storage.RepairRun, statsMu *sync.Mutex, name string, h *storage.EntryHealth, fixed map[string]struct{}, pendingAfter func(nzbID string) (map[string][]overlay.DeadSegment, error)) (credited, resolved bool) {
+// applySweepPar2Result drops from h the broken files the sweep's PAR2 passes
+// repaired and records the repair. warm and cold hold the InfoHashes whose
+// cache-only or fetching pass completed, but a pass covers a whole release:
+// only a file broken for missing segments with nothing left pending in the
+// overlay (pendingAfter, read now) was repaired by it. A file broken for any
+// other reason, or one whose pending damage can't be read, stays broken and
+// goes on to heal. credited is true when it counted the entry as repaired in
+// run; resolved is true when nothing broken is left, after saving the entry
+// healthy.
+func (r *Repair) applySweepPar2Result(run *storage.RepairRun, statsMu *sync.Mutex, name string, h *storage.EntryHealth, warm, cold map[string]struct{}, pendingAfter func(nzbID string) (map[string][]overlay.DeadSegment, error)) (credited, resolved bool) {
 	pendingByHash := make(map[string]map[string][]overlay.DeadSegment)
 	repaired := func(bf storage.BrokenFile) bool {
-		if _, ok := fixed[bf.InfoHash]; !ok || bf.Reason != "usenet_segment_missing" || pendingAfter == nil {
+		_, byWarm := warm[bf.InfoHash]
+		_, byCold := cold[bf.InfoHash]
+		if (!byWarm && !byCold) || bf.Reason != "usenet_segment_missing" || pendingAfter == nil {
 			return false
 		}
 		pending, read := pendingByHash[bf.InfoHash]
@@ -1536,13 +1671,17 @@ func (r *Repair) applySweepPar2Result(run *storage.RepairRun, statsMu *sync.Mute
 		return pending != nil && len(pending[bf.FileName]) == 0
 	}
 	remaining := make([]storage.BrokenFile, 0, len(h.BrokenFiles))
+	var warmFiles, coldFiles int
 	for _, bf := range h.BrokenFiles {
 		if !repaired(bf) {
 			remaining = append(remaining, bf)
+		} else if _, ok := cold[bf.InfoHash]; ok {
+			coldFiles++
+		} else {
+			warmFiles++
 		}
 	}
-	filesFixed := len(h.BrokenFiles) - len(remaining)
-	if filesFixed == 0 {
+	if warmFiles+coldFiles == 0 {
 		return false, false
 	}
 	h.BrokenFiles = remaining
@@ -1552,8 +1691,16 @@ func (r *Repair) applySweepPar2Result(run *storage.RepairRun, statsMu *sync.Mute
 	run.Stats.Repaired++
 	r.saveRun(run)
 	statsMu.Unlock()
-	r.logger.Info().Str("entry", name).Int("files_fixed", filesFixed).
-		Msg("Repair: resolved via warm PAR2 sweep (cache-only, no re-grab needed)")
+	// A merged candidate spans releases, so each kind of pass can have fixed
+	// some of its files.
+	if warmFiles > 0 {
+		r.logger.Info().Str("entry", name).Int("files_fixed", warmFiles).
+			Msg("Repair: resolved via warm PAR2 pass (cache-only)")
+	}
+	if coldFiles > 0 {
+		r.logger.Info().Str("entry", name).Int("files_fixed", coldFiles).
+			Msg("Repair: resolved via cold PAR2 pass (fetched recovery volumes)")
+	}
 
 	if len(remaining) == 0 {
 		h.Status = storage.HealthHealthy
@@ -1589,7 +1736,7 @@ func (r *Repair) healBrokenEntry(ctx context.Context, run *storage.RepairRun, st
 	// to discard this copy, so a multi-minute warm PAR2 solve per file is
 	// just a stall for a repair they don't want.
 	parRepaired := false
-	var fixed map[string]struct{}
+	var warm, cold map[string]struct{}
 	if !bulkOverride {
 		// PAR2 cannot fix a file assembled wrong at import; don't spend a
 		// pass on one.
@@ -1599,27 +1746,39 @@ func (r *Repair) healBrokenEntry(ctx context.Context, run *storage.RepairRun, st
 				damaged = append(damaged, bf)
 			}
 		}
-		fixed = r.warmSweepRepair(ctx, damaged)
+		warm = r.warmSweepRepair(ctx, damaged)
+		// A heal that joined a pass already running did not run its own
+		// cache-only pass: if that pass fetched the release's articles
+		// from the news server, say so (a pass of its own is warm).
+		cold = make(map[string]struct{})
+		for hash := range warm {
+			if _, joined := r.manager.par2Repair.joinedSweep.LoadAndDelete(hash); !joined {
+				continue
+			}
+			if snap, ok := r.manager.par2Repair.Progress(hash); ok && snap.PostedFetchBytes > 0 {
+				cold[hash] = struct{}{}
+			}
+		}
 
 		// Opt-in: a normal PAR2 pass for what the warm pass could not fix.
 		// Whatever it doesn't complete is re-grabbed below, in this sweep.
 		rest := make([]storage.BrokenFile, 0, len(damaged))
 		for _, bf := range damaged {
-			if _, ok := fixed[bf.InfoHash]; !ok {
+			if _, ok := warm[bf.InfoHash]; !ok {
 				rest = append(rest, bf)
 			}
 		}
-		for id := range r.coldSweepRepair(ctx, rest) {
-			fixed[id] = struct{}{}
+		for hash := range r.coldSweepRepair(ctx, rest) {
+			cold[hash] = struct{}{}
 		}
 	}
-	if len(fixed) > 0 {
+	if len(warm)+len(cold) > 0 {
 		var pendingAfter func(string) (map[string][]overlay.DeadSegment, error)
 		if r.manager.usenet != nil {
 			pendingAfter = r.manager.usenet.OverlayPendingRepair
 		}
 		var resolved bool
-		parRepaired, resolved = r.applySweepPar2Result(run, statsMu, name, h, fixed, pendingAfter)
+		parRepaired, resolved = r.applySweepPar2Result(run, statsMu, name, h, warm, cold, pendingAfter)
 		if resolved {
 			return
 		}
@@ -1682,7 +1841,7 @@ func (r *Repair) healBrokenEntry(ctx context.Context, run *storage.RepairRun, st
 	// Repaired counts entries whose repair genuinely did something - at least
 	// one Arr delete/blocklist/re-search call actually succeeded - not merely
 	// attempted, so a heal where every download-client call errored lands in
-	// RepairFailed instead. An entry already credited by the warm PAR2 pass
+	// RepairFailed instead. An entry already credited by a PAR2 pass
 	// above is excluded from RepairFailed here even if its Arr-side remainder
 	// comes back empty-handed - it was still repaired this run, just not by
 	// this path. Granularity stays per-entry to match Broken/Probed/Healthy:
@@ -1732,15 +1891,16 @@ type autoRepairFollowsConfigKey struct{}
 // given. The post-restore hold turns it off whatever the source, and so does
 // a tripped sweep brake (see sweepBrake).
 func (r *Repair) autoRepairStillOn(ctx context.Context, autoRepair bool) bool {
-	if !autoRepair || r.manager.PostRestoreHold() || sweepBrakeFrom(ctx).holding() {
-		return false
-	}
-	if ctx != nil {
+	if autoRepair && ctx != nil {
 		if follows, _ := ctx.Value(autoRepairFollowsConfigKey{}).(bool); follows {
-			return r.cfg().AutoRepair
+			autoRepair = r.cfg().AutoRepair
 		}
 	}
-	return true
+	if !r.manager.destructiveGate(destructiveRequest{
+		action: "sweep heal", checkOnly: true, autoRepair: autoRepair, quiet: true}).allowed() {
+		return false
+	}
+	return !sweepBrakeFrom(ctx).holding()
 }
 
 func (r *Repair) finalizeBrokenEntry(ctx context.Context, run *storage.RepairRun, statsMu *sync.Mutex, name string, h *storage.EntryHealth, autoRepair bool) {
@@ -2128,7 +2288,7 @@ func (r *Repair) enumerateArrCandidates(ctx context.Context, cfg config.RepairCo
 	g, gctx := errgroup.WithContext(ctx)
 	for _, a := range arrs {
 		g.Go(func() error {
-			sub, err := r.collectArrMediaCandidates(gctx, a, "")
+			sub, err := r.readableArrCandidates(gctx, a, "", "sweep")
 			if err != nil {
 				if errors.Is(err, context.Canceled) {
 					return err
@@ -2157,13 +2317,20 @@ func (r *Repair) collectArrMediaCandidates(ctx context.Context, a *arr.Arr, medi
 		return nil, err
 	}
 	kind := arrKindFromType(a.Type)
+	var unreadable []string
+	var firstErr error
 	for _, content := range media {
 		select {
 		case <-ctx.Done():
 			return out, ctx.Err()
 		default:
 		}
-		for entryPath, files := range collectArrFiles(content) {
+		byEntry, bad, badErr := collectArrFiles(content)
+		if firstErr == nil {
+			firstErr = badErr
+		}
+		unreadable = append(unreadable, bad...)
+		for entryPath, files := range byEntry {
 			name := filepath.Clean(filepath.Base(entryPath))
 			item, err := r.manager.GetEntryItem(name)
 			if err != nil || item == nil {
@@ -2190,7 +2357,52 @@ func (r *Repair) collectArrMediaCandidates(ctx context.Context, a *arr.Arr, medi
 			}
 		}
 	}
+	if len(unreadable) > 0 {
+		// A file not readable here may still point into decypharr: the
+		// candidates prove nothing about it, so callers that judge "not
+		// referenced" must not act on them (as for an Arr outage). Callers
+		// that only act on what they find can take the readable part with
+		// readableArrCandidates.
+		return out, &unreadableArrFilesError{
+			arr: a.Name, count: len(unreadable), first: unreadable[0], err: firstErr,
+		}
+	}
 	return out, nil
+}
+
+// unreadableArrFilesError is collectArrMediaCandidates' answer when an Arr
+// lists files that cannot be read from here. Any error from it still means
+// the listing is incomplete; this one comes with the candidates of the files
+// that could be read.
+type unreadableArrFilesError struct {
+	arr   string
+	count int
+	first string
+	err   error
+}
+
+func (e *unreadableArrFilesError) Error() string {
+	return fmt.Sprintf("%d of %s's library files cannot be read from here (first %s: %v)", e.count, e.arr, e.first, e.err)
+}
+
+func (e *unreadableArrFilesError) Unwrap() error { return e.err }
+
+// readableArrCandidates is for callers that only act on the entries they
+// find: a sweep that probes them, a fill of Arr identifiers onto broken
+// records. A few library files that cannot be read (one movie folder deleted
+// on disk while the Arr still lists it) leave the rest of the Arr's library
+// usable to them, so the unreadable files are logged and skipped, not the
+// whole Arr. Never use it to judge that a file is not referenced: a file that
+// cannot be read may still point into decypharr.
+func (r *Repair) readableArrCandidates(ctx context.Context, a *arr.Arr, mediaID, caller string) (map[string]*candidate, error) {
+	cands, err := r.collectArrMediaCandidates(ctx, a, mediaID)
+	var unreadable *unreadableArrFilesError
+	if err != nil && errors.As(err, &unreadable) {
+		r.logger.Warn().Err(err).Str("arr", a.Name).Str("caller", caller).Int("unreadable", unreadable.count).Int("entries", len(cands)).
+			Msg("Repair: some of the Arr's library files cannot be read from here; using the rest, rescan or remove those in the Arr")
+		return cands, nil
+	}
+	return cands, err
 }
 
 func mergeCandidates(dst, src map[string]*candidate) {
@@ -2359,6 +2571,14 @@ func isAlreadyClearedFileError(err error) bool {
 // entries and the user wants to act on them without paying for another
 // probe pass.
 func (r *Repair) FixBroken(ctx context.Context, names []string) (*storage.RepairRun, error) {
+	return r.fixBroken(ctx, names, nil)
+}
+
+// fixBroken is FixBroken. restore holds, by entry name, the record to put
+// back for each entry the run ends without acting on (another handler held
+// its claim, no Arr owns it, or the run stopped first), so an entry Replace
+// marked broken for this run is not left broken when nothing was done.
+func (r *Repair) fixBroken(ctx context.Context, names []string, restore map[string]replaceRestore) (*storage.RepairRun, error) {
 	if ctx == nil {
 		ctx = r.parentCtx
 	}
@@ -2402,6 +2622,9 @@ func (r *Repair) FixBroken(ctx context.Context, names []string) (*storage.Repair
 		cancel()
 		return nil, fmt.Errorf("failed to persist repair run: %w", err)
 	}
+	// The caller gets a copy: the pass below keeps writing run, and an API
+	// handler encodes what this returns.
+	snapshot := run.Snapshot()
 
 	r.runWG.Go(func() {
 		defer func() {
@@ -2421,7 +2644,9 @@ func (r *Repair) FixBroken(ctx context.Context, names []string) (*storage.Repair
 		r.filterSupersededHealths(runCtx, healths)
 		run.Stats.Cleared += before - healths.Size()
 		unowned := r.unownedBrokenHealths(healths)
-		r.repairBroken(runCtx, run, healths, false)
+		r.recordReplaceKeepRelease(healths, restore)
+		acted := r.repairBroken(runCtx, run, healths, false)
+		r.restoreUnactedReplaces(healths, acted, restore)
 		if runCtx.Err() != nil {
 			r.finalizeRun(run, storage.RepairRunCancelled, "", "context cancelled during repair")
 			return
@@ -2434,7 +2659,7 @@ func (r *Repair) FixBroken(ctx context.Context, names []string) (*storage.Repair
 			Int("repair_failed", run.Stats.RepairFailed).
 			Msg("FixBroken: completed")
 	})
-	return run, nil
+	return snapshot, nil
 }
 
 // hasArrFile reports whether bf carries what healBrokenEntry needs to delete
@@ -2463,7 +2688,7 @@ func (r *Repair) resolveBrokenArrContext(ctx context.Context, healths *xsync.Map
 		if len(pending) == 0 || ctx.Err() != nil {
 			return
 		}
-		cands, err := r.collectArrMediaCandidates(ctx, a, "")
+		cands, err := r.readableArrCandidates(ctx, a, "", "fix")
 		if err != nil {
 			r.logger.Warn().Err(err).Str("arr", a.Name).Msg("Fix: could not list the Arr's media to resolve broken files")
 			continue
@@ -2476,6 +2701,72 @@ func (r *Repair) resolveBrokenArrContext(ctx context.Context, healths *xsync.Map
 			if !slices.ContainsFunc(h.BrokenFiles, missingArrFile) {
 				delete(pending, name)
 			}
+		}
+	}
+}
+
+// sweepArrContext resolves, for a sweep that may heal, the Arr identifiers of
+// broken files probed without them (a managed-source sweep enumerates
+// storage, not the Arrs). Each eligible Arr's library is listed once per run,
+// on the first broken entry that needs it, and only its file map is kept: the
+// entry bodies stay with the probe, which releases them. An Arr whose listing
+// fails fills nothing for the whole run; library files that cannot be read
+// from here are skipped and the rest are used (readableArrCandidates).
+type sweepArrContext struct {
+	r        *Repair
+	arrs     []string
+	once     sync.Once
+	listings []sweepArrListing
+}
+
+type sweepArrListing struct {
+	name    string
+	kind    storage.ArrKind
+	entries map[string]map[string]arr.ContentFile // entry name -> file name -> Arr file
+}
+
+func (s *sweepArrContext) list(ctx context.Context) {
+	if s.r.manager == nil || s.r.manager.arr == nil {
+		return
+	}
+	for _, a := range s.r.eligibleArrs(s.arrs) {
+		if ctx.Err() != nil {
+			return
+		}
+		cands, err := s.r.readableArrCandidates(ctx, a, "", "sweep-arr-context")
+		if err != nil {
+			s.r.logger.Warn().Err(err).Str("arr", a.Name).
+				Msg("Sweep: could not list the Arr's media; its broken files are left for a manual Fix")
+			continue
+		}
+		l := sweepArrListing{name: a.Name, kind: arrKindFromType(a.Type), entries: make(map[string]map[string]arr.ContentFile, len(cands))}
+		for name, c := range cands {
+			l.entries[name] = c.contentMap
+		}
+		s.listings = append(s.listings, l)
+	}
+}
+
+// fill copies the Arr identifiers onto h's broken files that have none, for
+// the upload item serves now (see fillBrokenArrContext).
+func (s *sweepArrContext) fill(ctx context.Context, name string, h *storage.EntryHealth, item *storage.EntryItem) {
+	missingArrFile := func(bf storage.BrokenFile) bool { return !hasArrFile(bf) }
+	if h == nil || item == nil || !slices.ContainsFunc(h.BrokenFiles, missingArrFile) {
+		return
+	}
+	s.once.Do(func() { s.list(ctx) })
+	for _, l := range s.listings {
+		files := l.entries[name]
+		if files == nil {
+			continue
+		}
+		c := &candidate{name: name, item: item, arrName: l.name, arrKind: l.kind, contentMap: files}
+		if n := fillBrokenArrContext(h, c); n > 0 {
+			s.r.logger.Info().Str("entry", name).Str("arr", l.name).Int("files", n).
+				Msg("Sweep: found the Arr for broken files recorded without one")
+		}
+		if !slices.ContainsFunc(h.BrokenFiles, missingArrFile) {
+			return
 		}
 	}
 }
@@ -2590,6 +2881,9 @@ func (r *Repair) ClearBroken(ctx context.Context, names []string) (*storage.Repa
 		cancel()
 		return nil, fmt.Errorf("failed to persist repair run: %w", err)
 	}
+	// The caller gets a copy: the pass below keeps writing run, and an API
+	// handler encodes what this returns.
+	snapshot := run.Snapshot()
 
 	r.runWG.Go(func() {
 		defer func() {
@@ -2614,7 +2908,7 @@ func (r *Repair) ClearBroken(ctx context.Context, names []string) (*storage.Repa
 			Int("clear_failed", run.Stats.RepairFailed).
 			Msg("ClearBroken: completed")
 	})
-	return run, nil
+	return snapshot, nil
 }
 
 func (r *Repair) clearBroken(ctx context.Context, run *storage.RepairRun, healths *xsync.Map[string, *storage.EntryHealth]) {
@@ -2635,7 +2929,15 @@ func (r *Repair) clearBroken(ctx context.Context, run *storage.RepairRun, health
 
 		remaining := make([]storage.BrokenFile, 0, len(h.BrokenFiles))
 		for _, bf := range h.BrokenFiles {
-			if err := r.manager.RemoveTorrentFile(bf.EntryName, bf.FileName); err != nil {
+			if item, err := r.manager.storage.GetEntryItem(bf.EntryName); err == nil && item != nil && bf.InfoHash != "" {
+				if f, ok := item.Files[bf.FileName]; ok && f != nil && f.InfoHash != bf.InfoHash {
+					r.logger.Info().Str("entry", bf.EntryName).Str("file", bf.FileName).
+						Msg("ClearBroken: superseded by a newer copy; removing only the broken copy")
+				}
+			}
+			// The copy the verdict was made on, never whichever copy the
+			// name serves now: a same-name re-grab stays.
+			if err := r.manager.removeBrokenFile(bf.EntryName, bf.FileName, bf.InfoHash); err != nil {
 				if isAlreadyClearedFileError(err) {
 					run.Stats.Cleared++
 					r.saveRun(run)
@@ -2731,11 +3033,15 @@ type autoRepairOutcome struct {
 }
 
 // handleAutoDamage consults decideAutoRepairAction for source and carries
-// the action out - see HandlePlaybackFailure.
+// the action out - see HandlePlaybackFailure. With repair or Auto-repair
+// off (check-only) it does nothing, PAR2 included: playback's callers
+// already skip it then, but the next-episode pre-cache reads neither
+// setting before it gets here.
 func (r *Repair) handleAutoDamage(ctx context.Context, source RepairSource, entryName, fileName string, proximity time.Duration) (autoRepairOutcome, error) {
-	if r.manager.PostRestoreHold() {
-		r.logger.Warn().Str("entry", entryName).Msg("Automatic repair paused: the post-restore hold is on")
-		return autoRepairOutcome{reason: "post-restore hold"}, nil
+	cfg := r.cfg()
+	if v := r.manager.destructiveGate(destructiveRequest{action: "automatic repair", target: entryName, file: fileName,
+		checkOnly: true, autoRepair: cfg.Enabled && cfg.AutoRepair}); !v.allowed() {
+		return autoRepairOutcome{reason: v.refusedBy}, nil
 	}
 	entry, err := r.manager.GetEntryByName(entryName, fileName)
 	if err != nil || entry == nil || entry.InfoHash == "" || r.manager.usenet == nil {
@@ -2781,7 +3087,7 @@ func (r *Repair) handleAutoDamage(ctx context.Context, source RepairSource, entr
 		// or the gate held it back.
 		reason := ""
 		if r.manager.par2Repair != nil {
-			switch r.manager.par2Repair.enqueueUrgent(nzbID, proximity) {
+			switch r.manager.par2Repair.enqueueUrgentFrom(nzbID, proximity, source) {
 			case urgentQueued:
 				reason = "PAR2 pass queued"
 			case urgentMerged:
@@ -2840,7 +3146,16 @@ func (r *Repair) ReleaseManualAutoRepairOverride(nzbID string) {
 // kind of manual override. Automatic callers (playback-failure escalation)
 // go through HandlePlaybackFailure, which calls the gated, auto=true form
 // of repairPlaybackFileNow instead.
-func (r *Repair) RepairPlaybackFileNow(ctx context.Context, entryName, fileName string) error {
+//
+// nzbID is the download the caller's row names ("" when it names none). The
+// repair resolves the file by name, so once a re-grab took over the name it
+// would delete, blocklist and re-search the replacement; with nzbID set it
+// refuses with ErrPlaybackCopyReplaced instead, before the cooldown or any
+// Arr call.
+func (r *Repair) RepairPlaybackFileNow(ctx context.Context, entryName, fileName, nzbID string) error {
+	if err := r.refuseReplacedCopy(entryName, fileName, nzbID); err != nil {
+		return err
+	}
 	_, _, err := r.repairPlaybackFileNow(ctx, entryName, fileName, false, false)
 	return err
 }
@@ -2852,9 +3167,35 @@ func (r *Repair) RepairPlaybackFileNow(ctx context.Context, entryName, fileName 
 // repair they don't want) and bypasses the per-entry playbackRepairCooldown
 // (a selection spanning several files of one season-pack entry must action
 // every one, not collapse to the first under the 2-minute anti-churn timer).
-func (r *Repair) RepairPlaybackFileNowForBulkResearch(ctx context.Context, entryName, fileName string) error {
+func (r *Repair) RepairPlaybackFileNowForBulkResearch(ctx context.Context, entryName, fileName, nzbID string) error {
+	if err := r.refuseReplacedCopy(entryName, fileName, nzbID); err != nil {
+		return err
+	}
 	_, _, err := r.repairPlaybackFileNow(ctx, entryName, fileName, false, true)
 	return err
+}
+
+// ErrPlaybackCopyReplaced: the download a manual repair named no longer
+// serves the file under that name (a re-grab replaced it, or it is gone).
+var ErrPlaybackCopyReplaced = errors.New("this copy was replaced since the list loaded; reload")
+
+// refuseReplacedCopy returns ErrPlaybackCopyReplaced unless the file the
+// name serves still belongs to nzbID. A missing or deleted file refuses too:
+// with no match the repair would act on every Arr-known file of the entry.
+// nzbID "" checks nothing.
+func (r *Repair) refuseReplacedCopy(entryName, fileName, nzbID string) error {
+	if nzbID == "" {
+		return nil
+	}
+	item, err := r.manager.GetEntryItem(entryName)
+	if err != nil || item == nil {
+		return ErrPlaybackCopyReplaced
+	}
+	f, err := item.GetFile(fileName)
+	if err != nil || f == nil || f.InfoHash != nzbID {
+		return ErrPlaybackCopyReplaced
+	}
+	return nil
 }
 
 // repairPlaybackFileNow repairs a file that just failed playback WITHOUT
@@ -2993,17 +3334,20 @@ func (r *Repair) repairPlaybackFileNow(ctx context.Context, entryName, fileName 
 		// Manual override: always proceed, and reset the guard so a fresh
 		// automatic streak starts counting from zero after this.
 		r.regrabGuard.clear(identity)
-	} else if allowed, guardReason, firstTrip := r.regrabGuard.checkAndRecord(identity, entryName); !allowed {
-		logEvt := r.logger.Debug()
-		if firstTrip {
-			logEvt = r.logger.Warn()
+	} else if v := r.manager.destructiveGate(destructiveRequest{
+		action: "playback repair", target: entryName, file: fileName,
+		regrab: &regrabRequest{guard: r.regrabGuard, identity: identity, entryName: entryName},
+	}); !v.allowed() {
+		// The gate logged the refusal. A hold records no attempt and marks
+		// nothing (the PAR2 terminal re-grab reaches here ungated); its
+		// automatic callers settle Auto-repair themselves.
+		if v.refusedBy != gateRefusedRegrab {
+			return false, v.refusedBy, nil
 		}
-		logEvt.Str("entry", entryName).Str("file", fileName).Str("reason", guardReason).
-			Msg("playback repair: stopping automatic re-grab, every candidate so far shares the same missing articles")
-		if firstTrip {
-			r.markRegrabGuardTripped(entryName, fileName, h, guardReason)
+		if v.firstTrip {
+			r.markRegrabGuardTripped(entryName, fileName, h, v.reason)
 		}
-		return false, guardReason, nil
+		return false, v.reason, nil
 	}
 	// FileCount is the entry's total tracked file count (matching probeEntry's
 	// h.FileCount = len(names)) - finalizeEntryRepair's shouldDelete check
@@ -3077,8 +3421,15 @@ func (r *Repair) RegrabImportGrab(ctx context.Context, entry *storage.Entry, fil
 	if entry == nil || entry.InfoHash == "" {
 		return errors.New("entry is required")
 	}
-	// The NZB's own ID: a season split out of a multi-season NZB has a
-	// generated InfoHash the Arr never saw (see entryNZBID).
+	// A season split out of a multi-season pack shares the pack's grab with
+	// its sibling seasons. Blocklisting that grab would throw away the
+	// seasons that pass: the pack fails (and the Arr blocklists it) only
+	// when every season fails (see Downloader.download).
+	if parent := SplitSeasonParentID(entry); parent != "" {
+		r.logger.Info().Str("entry", entry.Name).Str("file", fileName).Str("reason", reason).Str("pack", parent).
+			Msg("Import: season rejected; not blocklisting the pack, which fails only if every season fails")
+		return nil
+	}
 	nzbID := entryNZBID(entry)
 	if r.handlers != nil {
 		if !r.handlers.TryAcquire(nzbID, handlerRegrab) {
@@ -3251,7 +3602,11 @@ func (r *Repair) RecheckEntry(ctx context.Context, entryName string, fix bool) (
 				for _, bf := range res.superseded {
 					exclude[bf.FileName] = struct{}{}
 				}
-				cleared, aerr := r.applySupersession(existing, res, r.cfg().CleanupSuperseded)
+				// A Recheck without fix only looks: it may clear the
+				// record but deletes the entry only when it may heal.
+				cleanup := r.cfg().CleanupSuperseded && fix &&
+					r.manager.destructiveGate(destructiveRequest{action: "superseded delete", target: entryName, quiet: true}).allowed()
+				cleared, aerr := r.applySupersession(existing, res, cleanup)
 				if aerr != nil {
 					r.logger.Warn().Err(aerr).Str("entry", entryName).Msg("Recheck: failed to apply supersession")
 				} else if cleared {
@@ -3341,15 +3696,45 @@ func (r *Repair) WaitRecheck(ctx context.Context, runID string, timeout time.Dur
 	return false
 }
 
+// MediaIDKind says which database a media id comes from. TMDB and TVDB ids
+// are small integers in overlapping ranges, so a number must only be looked
+// up in the kind of Arr that uses that database.
+type MediaIDKind string
+
+const (
+	// MediaIDAny is an id of unstated kind: each Arr reads it its own way.
+	MediaIDAny MediaIDKind = ""
+	// MediaIDTmdb is a movie's TMDB id, which only Radarr looks up.
+	MediaIDTmdb MediaIDKind = "tmdb"
+	// MediaIDTvdb is a series' TVDB id, which only Sonarr looks up.
+	MediaIDTvdb MediaIDKind = "tvdb"
+)
+
+// arrType returns the Arr type that looks ids of this kind up.
+func (k MediaIDKind) arrType() arr.Type {
+	switch k {
+	case MediaIDTmdb:
+		return arr.Radarr
+	case MediaIDTvdb:
+		return arr.Sonarr
+	}
+	return ""
+}
+
+// arrTypeTimeout bounds the system/status call that names an Arr's type: the
+// caller of a media recheck is waiting on it.
+const arrTypeTimeout = 5 * time.Second
+
 // RecheckMedia kicks off a recheck for every entry that an Arr's media-id
 // resolves to and returns immediately with the in-progress RepairRun. The
 // actual probing + repair runs in the background so HTTP callers don't have
-// to block. With arrName="" the first eligible Arr that resolves entries
-// wins. fix runs the same delete + re-search pass a sweep would. forceDecode
-// re-runs the expensive frame-decode verification even on entries whose decode
+// to block. With arrName="" the first eligible Arr, in config order, that
+// resolves entries wins. kind limits the lookup to the Arrs that use that
+// kind of id. fix runs the same delete + re-search pass a sweep would.
+// forceDecode re-runs the expensive frame-decode verification even on entries whose decode
 // fingerprint still matches (see RepairRunOptions.ForceDecodeVerification).
 // Honors the singleton run lock.
-func (r *Repair) RecheckMedia(ctx context.Context, arrName, mediaID string, fix, forceDecode bool) (*storage.RepairRun, error) {
+func (r *Repair) RecheckMedia(ctx context.Context, arrName, mediaID string, kind MediaIDKind, fix, forceDecode bool) (*storage.RepairRun, error) {
 	mediaID = strings.TrimSpace(mediaID)
 	if mediaID == "" {
 		return nil, errors.New("media_id is required")
@@ -3359,7 +3744,7 @@ func (r *Repair) RecheckMedia(ctx context.Context, arrName, mediaID string, fix,
 	}
 
 	// Validate arr selection synchronously so callers fail-fast on bad input.
-	arrs, err := r.resolveArrsForMedia(arrName)
+	arrs, err := r.resolveArrsForMedia(ctx, arrName, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -3391,6 +3776,9 @@ func (r *Repair) RecheckMedia(ctx context.Context, arrName, mediaID string, fix,
 		cancel()
 		return nil, fmt.Errorf("failed to persist repair run: %w", err)
 	}
+	// The caller gets a copy: the pass below keeps writing run, and an API
+	// handler encodes what this returns.
+	snapshot := run.Snapshot()
 
 	r.runWG.Go(func() {
 		defer func() {
@@ -3404,7 +3792,7 @@ func (r *Repair) RecheckMedia(ctx context.Context, arrName, mediaID string, fix,
 		}()
 		r.executeRecheckMedia(runCtx, run, arrs, arrName, mediaID, fix, forceDecode)
 	})
-	return run, nil
+	return snapshot, nil
 }
 
 // executeRecheckMedia is the body of a media recheck. Mirrors executeSweep
@@ -3418,7 +3806,7 @@ func (r *Repair) executeRecheckMedia(ctx context.Context, run *storage.RepairRun
 		if ctx.Err() != nil {
 			break
 		}
-		sub, err := r.collectArrMediaCandidates(ctx, a, mediaID)
+		sub, err := r.readableArrCandidates(ctx, a, mediaID, "recheck-media")
 		if err != nil {
 			lastErr = err
 			r.logger.Trace().Err(err).Str("arr", a.Name).Str("media_id", mediaID).Msg("RecheckMedia: GetMedia failed")
@@ -3493,7 +3881,8 @@ func (r *Repair) executeRecheckMedia(ctx context.Context, run *storage.RepairRun
 		Msg("RecheckMedia: completed")
 }
 
-func (r *Repair) resolveArrsForMedia(arrName string) ([]*arr.Arr, error) {
+func (r *Repair) resolveArrsForMedia(ctx context.Context, arrName string, kind MediaIDKind) ([]*arr.Arr, error) {
+	want := kind.arrType()
 	if arrName != "" {
 		a := r.manager.arr.Get(arrName)
 		if a == nil {
@@ -3505,13 +3894,46 @@ func (r *Repair) resolveArrsForMedia(arrName string) ([]*arr.Arr, error) {
 		if a.SkipRepair {
 			return nil, fmt.Errorf("arr %q has skip_repair set", arrName)
 		}
+		if want != "" && mediaArrType(ctx, a) != want {
+			return nil, fmt.Errorf("arr %q is not a %s instance, so it cannot look up a %s id", arrName, want, kind)
+		}
 		return []*arr.Arr{a}, nil
 	}
-	all := r.eligibleArrs(nil)
-	if len(all) == 0 {
+	var out []*arr.Arr
+	// SyncToConfig lists the Arrs in the config's order; GetAll's map order
+	// would let a different Arr answer first from one call to the next.
+	for _, c := range r.manager.arr.SyncToConfig() {
+		a := r.manager.arr.Get(c.Name)
+		if a == nil || a.Host == "" || a.Token == "" || a.SkipRepair {
+			continue
+		}
+		if want != "" && mediaArrType(ctx, a) != want {
+			continue
+		}
+		out = append(out, a)
+	}
+	if len(out) == 0 {
+		if want != "" {
+			return nil, fmt.Errorf("no eligible %s instance configured to look up a %s id", want, kind)
+		}
 		return nil, errors.New("no eligible arrs configured")
 	}
-	return all, nil
+	return out, nil
+}
+
+// mediaArrType returns a's type, asking its system/status when the name and
+// host did not say which app it is. It is Others when that does not answer.
+func mediaArrType(ctx context.Context, a *arr.Arr) arr.Type {
+	if a.Type != arr.Others {
+		return a.Type
+	}
+	ctx, cancel := context.WithTimeout(ctx, arrTypeTimeout)
+	defer cancel()
+	st, err := a.GetSystemStatus(ctx)
+	if err != nil {
+		return arr.Others
+	}
+	return arr.TypeFromAppName(st.AppName)
 }
 
 // attachArrContext walks Arrs looking for the entry's symlink targets so a
@@ -3527,7 +3949,8 @@ func (r *Repair) attachArrContext(ctx context.Context, c *candidate) {
 		}
 		kind := arrKindFromType(a.Type)
 		for _, content := range media {
-			for entryPath, files := range collectArrFiles(content) {
+			byEntry, _, _ := collectArrFiles(content)
+			for entryPath, files := range byEntry {
 				if filepath.Clean(filepath.Base(entryPath)) != c.name {
 					continue
 				}
@@ -3587,11 +4010,22 @@ func topReason(files []storage.BrokenFile) string {
 }
 
 // collectArrFiles groups Arr content files by their resolved symlink-target
-// parent directory. The parent is the on-disk entry-folder name.
-func collectArrFiles(media arr.Content) map[string][]arr.ContentFile {
-	out := make(map[string][]arr.ContentFile)
+// parent directory. The parent is the on-disk entry-folder name. A file that
+// is not a symlink, or is gone from a folder that is still there, is skipped.
+// unreadable lists the files that could not be judged from here (an
+// unmounted library, no permission, another path mapping), with the first
+// error: such a file may still point into decypharr.
+func collectArrFiles(media arr.Content) (out map[string][]arr.ContentFile, unreadable []string, firstErr error) {
+	out = make(map[string][]arr.ContentFile)
 	for _, f := range media.Files {
-		target := readSymlinkTarget(f.Path)
+		target, err := readSymlinkTarget(f.Path)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			unreadable = append(unreadable, f.Path)
+			continue
+		}
 		if target == "" {
 			continue
 		}
@@ -3601,23 +4035,36 @@ func collectArrFiles(media arr.Content) map[string][]arr.ContentFile {
 		entryPath := filepath.Clean(dir)
 		out[entryPath] = append(out[entryPath], f)
 	}
-	return out
+	return out, unreadable, firstErr
 }
 
-func readSymlinkTarget(path string) string {
+// readSymlinkTarget returns the absolute target of the symlink at path. ""
+// with no error: path is not a symlink, or it is gone while its folder is
+// still there (a file the Arr has not noticed gone yet). Any other Lstat or
+// Readlink failure, and a missing folder (the library not visible from
+// here), is an error: nothing is known about the file.
+func readSymlinkTarget(path string) (string, error) {
 	path = filepath.Clean(path)
 	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSymlink == 0 {
-		return ""
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if dir, derr := os.Stat(filepath.Dir(path)); derr == nil && dir.IsDir() {
+				return "", nil
+			}
+		}
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return "", nil
 	}
 	target, err := os.Readlink(path)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	if !filepath.IsAbs(target) {
 		target = filepath.Join(filepath.Dir(path), target)
 	}
-	return target
+	return target, nil
 }
 
 func arrKindFromType(t arr.Type) storage.ArrKind {

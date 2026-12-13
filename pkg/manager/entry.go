@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
 	"github.com/sirrobot01/decypharr/pkg/manager/virtualfolders"
@@ -21,7 +22,7 @@ const (
 	// EntryInternalFolder is the WebDAV prefix of the internal-only path
 	// <infohash>/<file> our own ffprobe checks read through (see
 	// InternalFile). It is never a group: nothing lists it.
-	EntryInternalFolder string = "__internal__"
+	EntryInternalFolder string = config.InternalFolderName
 
 	EntryKindSystem   string = "system"
 	EntryKindProvider string = "provider"
@@ -536,6 +537,11 @@ func (m *Manager) CopyEntry(entry *FileInfo, destPath string, delete bool) error
 	return fmt.Errorf("copying entries is not supported yet")
 }
 
+// RemoveTorrentFile removes filename from the folder torrentName as the
+// mount and WebDAV list it. The folder's merged item names the newest copy of
+// each file; the stored entry that owns that copy is resolved (for a season
+// split out of a pack, the season, not the pack its files point at) and only
+// that entry loses the file.
 func (m *Manager) RemoveTorrentFile(torrentName, filename string) error {
 	item, err := m.storage.GetEntryItem(torrentName)
 	if err != nil {
@@ -545,27 +551,194 @@ func (m *Manager) RemoveTorrentFile(torrentName, filename string) error {
 	if err != nil {
 		return fmt.Errorf("file %s not found in entry %s", filename, torrentName)
 	}
-	file.Deleted = true
-	item.Files[filename] = file
-
-	// Update item in storage
-	if err := m.storage.UpdateItem(item); err != nil {
-		return fmt.Errorf("failed to update entry %s: %w", torrentName, err)
+	owner := m.resolveFileOwner(torrentName, filename, file.InfoHash)
+	if owner == nil {
+		// An item row no stored entry owns: hide the file, nothing to delete.
+		file.Deleted = true
+		item.Files[filename] = file
+		if err := m.storage.UpdateItem(item); err != nil {
+			return fmt.Errorf("failed to update entry %s: %w", torrentName, err)
+		}
+		return nil
 	}
+	return m.removeOwnedFile(owner, filename)
+}
 
-	// If the torrent has no more files, delete the entire entry
-	hasFiles := false
-	for _, f := range item.Files {
-		if !f.Deleted {
-			hasFiles = true
-			break
+// RemoveEntryFile removes fileName from the stored entry infoHash only. The
+// merged item changes only when its row for the name is that entry's copy,
+// so a same-name re-grab stays served.
+func (m *Manager) RemoveEntryFile(infoHash, fileName string) error {
+	owner, err := m.GetEntry(infoHash)
+	if err != nil || owner == nil {
+		return fmt.Errorf("entry %s not found", infoHash)
+	}
+	return m.removeOwnedFile(owner, fileName)
+}
+
+// removeBrokenFile removes a file a repair verdict named: the copy the
+// verdict was made on (infoHash, the file's own InfoHash), resolved in the
+// folder the verdict listed it under. A verdict with no InfoHash recorded
+// (made before verdicts carried one) falls back to the copy the folder
+// serves now, but only while one stored entry has that folder: with a
+// same-name twin the copy it was made on is unknown, so it refuses.
+func (m *Manager) removeBrokenFile(folder, fileName, infoHash string) error {
+	if infoHash == "" {
+		if n := m.entriesNamed(folder, ""); n > 1 {
+			return fmt.Errorf("refusing to remove %s from %s: the verdict names no download and %d downloads share the name; re-check the entry", fileName, folder, n)
+		}
+		return m.RemoveTorrentFile(folder, fileName)
+	}
+	owner := m.resolveFileOwner(folder, fileName, infoHash)
+	if owner == nil {
+		return fmt.Errorf("file %s not found in entry %s", fileName, folder)
+	}
+	return m.removeOwnedFile(owner, fileName)
+}
+
+// entriesNamed counts the stored entries whose folder is folder, leaving out
+// the entry except.
+func (m *Manager) entriesNamed(folder, except string) int {
+	n := 0
+	_ = m.storage.ForEachMeta(func(meta *storage.EntryMetaInfo) error {
+		if meta.Name == folder && meta.InfoHash != except {
+			n++
+		}
+		return nil
+	})
+	return n
+}
+
+// resolveFileOwner finds the stored entry that holds fileName in folder,
+// where fileHash is the InfoHash the file record carries: the entry itself,
+// or a season split out of that pack (its files carry the pack's id). An
+// entry whose folder matches is preferred; the pack entry is taken without a
+// folder match only when no season holds the file there.
+func (m *Manager) resolveFileOwner(folder, fileName, fileHash string) *storage.Entry {
+	if fileHash == "" {
+		return nil
+	}
+	holds := func(e *storage.Entry) bool {
+		if e == nil || e.Files == nil {
+			return false
+		}
+		f, ok := e.Files[fileName]
+		return ok && f != nil
+	}
+	direct, _ := m.GetEntry(fileHash)
+	if !holds(direct) {
+		direct = nil
+	}
+	if direct != nil && direct.GetFolder() == folder {
+		return direct
+	}
+	for n := 1; n < 100; n++ {
+		h := generateSeasonHash(fileHash, n)
+		if ok, _ := m.storage.Exists(h); !ok {
+			continue
+		}
+		if season, err := m.GetEntry(h); err == nil && holds(season) && season.GetFolder() == folder {
+			return season
 		}
 	}
-	if !hasFiles {
-		m.logger.Debug().Str("entry", torrentName).Msg("Removing entry folder as it has no more files")
-		return m.DeleteEntry(file.InfoHash, true)
+	return direct
+}
+
+// entryFileLive reports whether e's file name is still served: not marked
+// deleted in e's record, nor in the merged item row that is e's copy (a
+// delete made before entry records were marked changed only the item).
+func entryFileLive(e *storage.Entry, name string, item *storage.EntryItem) bool {
+	f := e.Files[name]
+	if f == nil || f.Deleted {
+		return false
 	}
-	return nil
+	if item != nil {
+		if r, ok := item.Files[name]; ok && r != nil && r.InfoHash == f.InfoHash && r.Deleted {
+			return false
+		}
+	}
+	return true
+}
+
+// entryHasLiveFile reports whether e still serves a file. With withHash set,
+// only files whose record carries that InfoHash count.
+func (m *Manager) entryHasLiveFile(e *storage.Entry, withHash string) bool {
+	item, _ := m.storage.GetEntryItem(e.GetFolder())
+	for name, f := range e.Files {
+		if f == nil || (withHash != "" && f.InfoHash != withHash) {
+			continue
+		}
+		if entryFileLive(e, name, item) {
+			return true
+		}
+	}
+	return false
+}
+
+// splitSeasonsServing reports whether a season split out of the pack id
+// (other than except) still serves a file from it.
+func (m *Manager) splitSeasonsServing(id, except string) bool {
+	for n := 1; n < 100; n++ {
+		h := generateSeasonHash(id, n)
+		if h == except {
+			continue
+		}
+		if ok, _ := m.storage.Exists(h); !ok {
+			continue
+		}
+		if season, err := m.GetEntry(h); err == nil && season != nil && m.entryHasLiveFile(season, id) {
+			return true
+		}
+	}
+	return false
+}
+
+// removeOwnedFile marks fileName deleted in owner's record and, when the
+// merged item's row for the name is owner's copy, in the item too. An owner
+// left with no live file is deleted, unless seasons split out of it still
+// serve its files. A season's pack entry goes with its last season.
+func (m *Manager) removeOwnedFile(owner *storage.Entry, fileName string) error {
+	folder := owner.GetFolder()
+	item, _ := m.storage.GetEntryItem(folder)
+	if _, ok := owner.Files[fileName]; !ok {
+		return fmt.Errorf("file %s not found in entry %s", fileName, owner.Name)
+	}
+	if !entryFileLive(owner, fileName, item) {
+		return fmt.Errorf("file %s not found in entry %s: already deleted", fileName, owner.Name)
+	}
+	file := owner.Files[fileName]
+	file.Deleted = true
+	if err := m.storage.AddOrUpdate(owner); err != nil {
+		return fmt.Errorf("failed to update entry %s: %w", owner.Name, err)
+	}
+	if item, err := m.storage.GetEntryItem(folder); err == nil && item != nil {
+		if r, ok := item.Files[fileName]; ok && r != nil && r.InfoHash == file.InfoHash && !r.Deleted {
+			r.Deleted = true
+			if err := m.storage.UpdateItem(item); err != nil {
+				return fmt.Errorf("failed to update entry %s: %w", folder, err)
+			}
+		}
+	}
+
+	if m.entryHasLiveFile(owner, "") {
+		return nil
+	}
+	if m.splitSeasonsServing(owner.InfoHash, "") {
+		m.logger.Debug().Str("entry", owner.Name).Msg("Keeping emptied entry: its split seasons still serve its files")
+		return nil
+	}
+	m.logger.Debug().Str("entry", owner.Name).Msg("Removing entry folder as it has no more files")
+	parent := SplitSeasonParentID(owner)
+	if err := m.DeleteEntry(owner.InfoHash, true); err != nil {
+		return err
+	}
+	if parent == "" || m.splitSeasonsServing(parent, owner.InfoHash) {
+		return nil
+	}
+	if ok, _ := m.storage.Exists(parent); !ok {
+		return nil
+	}
+	m.logger.Debug().Str("entry", owner.Name).Str("parent", parent).Msg("Removing the pack entry: its last season is gone")
+	return m.DeleteEntry(parent, true)
 }
 
 func (m *Manager) getVirtualFolderChildren(virtualFolders *virtualfolders.Folders, folder string) []FileInfo {

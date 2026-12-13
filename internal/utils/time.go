@@ -11,6 +11,7 @@ import (
 
 // CachedTime provides a cached time value that updates every second.
 // This avoids expensive syscalls when time.Now() is called frequently.
+// While the updater is not running the readers ask time.Now() instead.
 type CachedTime struct {
 	unix    atomic.Int64
 	unixNs  atomic.Int64
@@ -31,6 +32,8 @@ func NewCachedTime() *CachedTime {
 
 // Start begins the background time update goroutine.
 func (ct *CachedTime) Start() {
+	// Refresh before running is set: the first tick is 500 ms away.
+	ct.update()
 	if ct.running.Swap(true) {
 		return // already running
 	}
@@ -68,18 +71,24 @@ func (ct *CachedTime) update() {
 
 // Unix returns the cached Unix timestamp (seconds since epoch).
 func (ct *CachedTime) Unix() int64 {
+	if !ct.running.Load() {
+		return time.Now().Unix()
+	}
 	return ct.unix.Load()
 }
 
 // UnixNano returns the cached Unix timestamp in nanoseconds.
 func (ct *CachedTime) UnixNano() int64 {
+	if !ct.running.Load() {
+		return time.Now().UnixNano()
+	}
 	return ct.unixNs.Load()
 }
 
 // Now returns the cached time as a time.Time value.
 // Note: This is slightly less accurate but avoids syscalls.
 func (ct *CachedTime) Now() time.Time {
-	return time.Unix(0, ct.unixNs.Load())
+	return time.Unix(0, ct.UnixNano())
 }
 
 // StartGlobalCachedTime starts the global cached time updater.

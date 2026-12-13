@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -51,6 +50,9 @@ func (p *SevenZParser) Process(ctx context.Context, group *FileGroup, passwords 
 	if len(volumes) == 0 {
 		return nil, fmt.Errorf("no volumes built from group")
 	}
+	if err := checkNoDroppedVolumes(group, volumes); err != nil {
+		return nil, err
+	}
 
 	baseSegments, volumeInfos, _ := buildBaseSegments(group)
 	if len(baseSegments) == 0 {
@@ -69,7 +71,12 @@ func (p *SevenZParser) Process(ctx context.Context, group *FileGroup, passwords 
 	defer cleanup()
 
 	// An encrypted header (7z -mhe) needs the password before anything can
-	// be listed; a plain one opens with any candidate.
+	// be listed; a plain one opens with any candidate. The library derives
+	// that key at the archive's stated cost and cannot be stopped, so a
+	// header that asks for more rounds than 7-Zip writes is refused first.
+	if cycles, ok := sevenZipHeaderKDFCycles(readerAt, size); ok && 1<<cycles > max7zKDFIterations {
+		return nil, fmt.Errorf("7z header asks for 2^%d key rounds; refused", cycles)
+	}
 	tries := passwords
 	if len(tries) == 0 {
 		tries = []string{""}
@@ -169,10 +176,7 @@ func sevenZipPlainFiles(entries []sevenzip.FileInfo, folderFiles map[int]int, pa
 			continue
 		}
 
-		name := utils.RemoveInvalidChars(filepath.Base(internal))
-		if name == "" {
-			name = path.Base(internal)
-		}
+		name := SafeFileName(filepath.Base(internal), "")
 
 		if file.Encrypted {
 			nzbFile, err := encrypted7zFile(file, folderFiles[file.FolderIndex], password, baseSegments)
@@ -457,10 +461,7 @@ func (p *SevenZParser) processRARFilesFromPositions(
 			continue
 		}
 
-		filename := utils.RemoveInvalidChars(filepath.Base(rarEntry.Name))
-		if filename == "" {
-			filename = path.Base(rarEntry.Name)
-		}
+		filename := SafeFileName(filepath.Base(rarEntry.Name), "")
 		if rarEntry.RAR4Encrypted {
 			return nil, fmt.Errorf("%s: RAR4 (RAR 2.9/3.x) encryption is not supported", rarEntry.Name)
 		}
@@ -715,6 +716,7 @@ func sliceSegmentsForRange(
 				Bytes:            overlapEnd - overlapStart + 1,
 				SegmentDataStart: relStart,
 				Group:            seg.Group,
+				PostedFile:       seg.PostedFile,
 			}
 
 			result = append(result, slicedSeg)

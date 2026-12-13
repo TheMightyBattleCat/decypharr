@@ -36,6 +36,12 @@ func (h *Handler) handleGet(current *manager.FileInfo, w http.ResponseWriter, r 
 }
 
 func (h *Handler) handleDelete(current *manager.FileInfo, w http.ResponseWriter, r *http.Request) {
+	// Not deletable: the root, the groups, version.txt and a release folder
+	// itself.
+	if !current.CanDelete() {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
 	if err := h.manager.RemoveEntry(current); err != nil {
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
@@ -51,19 +57,11 @@ func (h *Handler) handleHead(entry *manager.FileInfo, w http.ResponseWriter, r *
 	w.WriteHeader(http.StatusOK)
 }
 
-func (h *Handler) handleCopy(current *manager.FileInfo, w http.ResponseWriter, r *http.Request, delete bool) {
-	destHeader := r.Header.Get("Destination")
-	if destHeader == "" {
-		http.Error(w, "Bad Request: Missing Destination header", http.StatusBadRequest)
-		return
-	}
-	destPath := path.Clean(destHeader)
-	err := h.manager.CopyEntry(current, destPath, delete)
-	if err != nil {
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-	w.WriteHeader(http.StatusCreated) // 201 Created
+// handleCopy answers COPY and MOVE: copying entries is not supported, so
+// every item refuses them.
+func (h *Handler) handleCopy(w http.ResponseWriter) {
+	w.Header().Set("Allow", "OPTIONS, GET, HEAD, PROPFIND")
+	http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request) {
@@ -73,9 +71,6 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleDownload(info *manager.FileInfo, w http.ResponseWriter, r *http.Request) {
-	if h.isInternalBearer(r) {
-		r = r.WithContext(verificationReadContext(r.Context(), info.InfoHash(), info.Name()))
-	}
 	etag := fmt.Sprintf("\"%x-%x\"", info.ModTime().Unix(), info.Size())
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Last-Modified", info.ModTime().UTC().Format(http.TimeFormat))

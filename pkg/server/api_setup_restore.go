@@ -29,10 +29,14 @@ type setupRestoreResponse struct {
 }
 
 // setupRestoreOpen checks the wizard is still open and opens the repository.
-// Setup pages are public, so every restore call is refused once setup is done.
+// Setup pages are public, so every restore call is refused once setup is done,
+// and while an earlier restore waits for the restart.
 func (s *Server) setupRestoreOpen(w http.ResponseWriter, r *http.Request) (*setupRestoreRequest, *backup.FileRepo, bool) {
 	if err := config.Get().SetupComplete(); err == nil {
 		http.Error(w, "forbidden", http.StatusForbidden)
+		return nil, nil, false
+	}
+	if refuseWhileRestoreWaits(w) {
 		return nil, nil, false
 	}
 	var req setupRestoreRequest
@@ -98,6 +102,7 @@ func (s *Server) setupRestoreHandler(w http.ResponseWriter, r *http.Request) {
 	rep, err := backup.RestoreToDataDir(r.Context(), repo, backup.RestoreOptions{
 		SnapshotID: id, DataDir: config.GetMainPath(),
 	})
+	s.markRestoreWaiting(&rep)
 	if err != nil {
 		s.sendSetupError(w, "Restore failed", err)
 		return
@@ -133,6 +138,9 @@ func (s *Server) setupRestoreUploadHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	defer setupRestoreMu.Unlock()
+	if refuseWhileRestoreWaits(w) {
+		return
+	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, setupUploadLimit)
 	mr, err := r.MultipartReader()
@@ -185,6 +193,7 @@ func (s *Server) setupRestoreUploadHandler(w http.ResponseWriter, r *http.Reques
 	}
 
 	rep, err := backup.RestoreFromArchiveFiles(r.Context(), files, backup.ArchiveRestoreOptions{DataDir: dataDir})
+	s.markRestoreWaiting(&rep)
 	if err != nil {
 		s.sendSetupError(w, "Restore failed", err)
 		return
@@ -194,6 +203,23 @@ func (s *Server) setupRestoreUploadHandler(w http.ResponseWriter, r *http.Reques
 		out.Restored[string(c)] = n
 	}
 	writeSetupJSON(w, out)
+}
+
+// markRestoreWaiting closes the setup routes until the restart if the restore
+// wrote anything, also one that then failed part-way. If the mark cannot be
+// written the restore's own answer stands, with a warning added.
+func (s *Server) markRestoreWaiting(rep *backup.RestoreReport) {
+	wrote := false
+	for _, n := range rep.Restored {
+		wrote = wrote || n > 0
+	}
+	if !wrote {
+		return
+	}
+	if err := backup.MarkSetupRestoreWaiting(config.GetMainPath()); err != nil {
+		s.logger.Error().Err(err).Msg("could not mark the setup restore as waiting for a restart")
+		rep.Warnings = append(rep.Warnings, "Restart Decypharr now: the setup pages could not be closed until the restart")
+	}
 }
 
 func (s *Server) sendUploadError(w http.ResponseWriter, message string, err error) {

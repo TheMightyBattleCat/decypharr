@@ -3,6 +3,7 @@ package storage
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -17,8 +18,11 @@ func (s *Storage) AddOrUpdate(entry *Entry) error {
 
 	s.assignFileIDs(entry)
 
-	// Handle name index
-	s.updateEntryItem(entry)
+	// The name index goes first: if the entry write then fails, only a stale
+	// name is left, which nothing acts on and the next start drops.
+	if err := s.updateEntryItem(entry); err != nil {
+		return fmt.Errorf("failed to update name index: %w", err)
+	}
 
 	// Serialize
 	pb := EntryToProto(entry)
@@ -27,7 +31,11 @@ func (s *Storage) AddOrUpdate(entry *Entry) error {
 		return fmt.Errorf("failed to marshal entry: %w", err)
 	}
 
-	return s.entries.Put(entry.InfoHash, data, entryPutOptions(entry))
+	if err := s.entries.Put(entry.InfoHash, data, entryPutOptions(entry)); err != nil {
+		return err
+	}
+	s.entryChanged()
+	return nil
 }
 
 // BatchAddOrUpdate adds or updates multiple entries
@@ -78,9 +86,17 @@ func NewFileID() string {
 	return hex.EncodeToString(b)
 }
 
-// Exists checks if an entry exists
+// Exists reports whether an entry is stored. A missing key is a plain no; a
+// store that cannot answer (closed for a restart or a database swap) returns
+// its error, so a caller never reads "cannot tell" as "gone".
 func (s *Storage) Exists(infohash string) (bool, error) {
-	return s.entries.Exists(infohash), nil
+	if _, err := s.entries.GetMetadata(infohash); err != nil {
+		if errors.Is(err, appendstore.ErrKeyNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // Get retrieves an entry by InfoHash
@@ -98,11 +114,15 @@ func (s *Storage) Get(infohash string) (*Entry, error) {
 	return ProtoToEntry(&pb), nil
 }
 
-// List retrieves all cached entries with optional filtering
+// List retrieves all cached entries with optional filtering. Like ForEach and
+// ForEachBatch, it skips the store's own records (keys starting "__").
 func (s *Storage) List(filter func(*Entry) bool) ([]*Entry, error) {
 	var entries []*Entry
 
 	err := s.entries.ForEach(func(key string, value []byte) error {
+		if strings.HasPrefix(key, "__") {
+			return nil
+		}
 		var pb EntryProto
 		if err := proto.Unmarshal(value, &pb); err != nil {
 			return nil
@@ -120,6 +140,9 @@ func (s *Storage) List(filter func(*Entry) bool) ([]*Entry, error) {
 // ForEach iterates over entries
 func (s *Storage) ForEach(fn func(*Entry) error) error {
 	return s.entries.ForEach(func(key string, value []byte) error {
+		if strings.HasPrefix(key, "__") {
+			return nil
+		}
 		var pb EntryProto
 		if err := proto.Unmarshal(value, &pb); err != nil {
 			return nil
@@ -140,6 +163,9 @@ func (s *Storage) ForEachBatch(batchSize int, fn func([]*Entry) error) error {
 	// before the next Unmarshal, leaving the prior entry's slice untouched).
 	var pb EntryProto
 	err := s.entries.ForEach(func(key string, value []byte) error {
+		if strings.HasPrefix(key, "__") {
+			return nil
+		}
 		proto.Reset(&pb)
 		if err := proto.Unmarshal(value, &pb); err != nil {
 			return nil
@@ -175,8 +201,12 @@ type EntryMetaInfo struct {
 
 // ForEachMeta iterates over entry metadata without reading full entries from disk.
 // This is O(n) in-memory only - no disk reads, no protobuf deserialization.
+// The store's own records (keys starting "__") are not entries and are skipped.
 func (s *Storage) ForEachMeta(fn func(*EntryMetaInfo) error) error {
 	return s.entries.ForEachMetadata(func(key string, meta *appendstore.Metadata) error {
+		if strings.HasPrefix(key, "__") {
+			return nil
+		}
 		return fn(&EntryMetaInfo{
 			InfoHash: key,
 			Name:     meta.Attribute(attributeName),
@@ -238,10 +268,19 @@ func (s *Storage) MigrateMetadata() (int, error) {
 func (s *Storage) Delete(infohash string) error {
 	// get entry for cleanup
 	entry, err := s.Get(infohash)
-	if err == nil && entry != nil {
-		s.removeFromEntryItem(entry)
+	// The entry goes first: if the name index write then fails, only a
+	// stale name is left (see AddOrUpdate).
+	if err := s.entries.Delete(infohash); err != nil {
+		return err
 	}
-	return s.entries.Delete(infohash)
+	// Deferred so listeners also see the name index as it ends up.
+	defer s.entryChanged()
+	if err == nil && entry != nil {
+		if err := s.removeFromEntryItem(entry); err != nil {
+			return fmt.Errorf("failed to update name index: %w", err)
+		}
+	}
+	return nil
 }
 
 // Count returns the number of entries
@@ -250,10 +289,10 @@ func (s *Storage) Count() (int, error) {
 }
 
 // updateEntryItem updates the name index
-func (s *Storage) updateEntryItem(entry *Entry) {
+func (s *Storage) updateEntryItem(entry *Entry) error {
 	name := entry.GetFolder()
 	if name == "" {
-		return
+		return nil
 	}
 
 	var item *EntryItem
@@ -282,50 +321,64 @@ func (s *Storage) updateEntryItem(entry *Entry) {
 	item.Size = item.GetSize()
 	newFingerprint := EntryItemRepairFingerprint(item)
 	pb := EntryItemToProto(item)
-	if data, err := proto.Marshal(pb); err == nil {
-		_ = s.entryItems.Put(name, data, nil)
+	data, err := proto.Marshal(pb)
+	if err != nil {
+		return err
+	}
+	if err := s.entryItems.Put(name, data, nil); err != nil {
+		return err
 	}
 	if oldFingerprint != newFingerprint {
 		s.MarkEntryDirty(name, entry.Protocol, "entry_item_changed")
 	}
+	return nil
 }
 
 // removeFromEntryItem removes an entry from the name index
-func (s *Storage) removeFromEntryItem(entry *Entry) {
+func (s *Storage) removeFromEntryItem(entry *Entry) error {
 	name := entry.GetFolder()
 	if name == "" {
-		return
+		return nil
 	}
 
 	data, err := s.entryItems.Get(name)
 	if err != nil {
-		return
+		return nil
 	}
 
 	var pb EntryItemProto
 	if proto.Unmarshal(data, &pb) != nil {
-		return
+		return nil
 	}
 	item := ProtoToEntryItem(&pb)
 
-	for fileName := range entry.Files {
-		if f, exists := item.Files[fileName]; exists && f.InfoHash == entry.InfoHash {
+	for fileName, own := range entry.Files {
+		// A season split out of a pack has its own InfoHash while its
+		// files (and so the item's rows) carry the pack's.
+		if f, exists := item.Files[fileName]; exists && (f.InfoHash == entry.InfoHash || (own != nil && own.InfoHash != "" && f.InfoHash == own.InfoHash)) {
 			delete(item.Files, fileName)
 		}
 	}
 
 	if len(item.Files) == 0 {
-		_ = s.entryItems.Delete(name)
+		if err := s.entryItems.Delete(name); err != nil {
+			return err
+		}
 		_ = s.DeleteEntryHealth(name)
-		return
+		return nil
 	}
 
 	item.Size = item.GetSize()
 	updatedPb := EntryItemToProto(item)
-	if updatedData, err := proto.Marshal(updatedPb); err == nil {
-		_ = s.entryItems.Put(name, updatedData, nil)
+	updatedData, err := proto.Marshal(updatedPb)
+	if err != nil {
+		return err
+	}
+	if err := s.entryItems.Put(name, updatedData, nil); err != nil {
+		return err
 	}
 	s.MarkEntryDirty(name, entry.Protocol, "entry_item_changed")
+	return nil
 }
 
 // Queue operations
@@ -363,15 +416,22 @@ func (s *Storage) GetQueued(infohash string) (*Entry, error) {
 	return ProtoToEntry(&pb), nil
 }
 
-// DeleteQueued removes a queued entry
+// DeleteQueued removes a queued entry. cleanup runs only once the record is
+// deleted: a record that stays (a full disk) keeps its files.
 func (s *Storage) DeleteQueued(infohash string, cleanup func(*Entry) error) error {
 	key := strings.ToLower(infohash)
+	var entry *Entry
 	if cleanup != nil {
-		if entry, err := s.GetQueued(key); err == nil {
-			_ = cleanup(entry)
-		}
+		// Read before the delete; an unreadable record has no files to name.
+		entry, _ = s.GetQueued(key)
 	}
-	return s.queue.Delete(key)
+	if err := s.queue.Delete(key); err != nil {
+		return err
+	}
+	if entry != nil {
+		_ = cleanup(entry)
+	}
+	return nil
 }
 
 // FilterQueued returns entries matching a filter
@@ -390,27 +450,87 @@ func (s *Storage) FilterQueued(filter func(*Entry) bool) ([]*Entry, error) {
 	return entries, nil
 }
 
-// DeleteWhereQueued deletes matching queued entries
+// QueuedDeleteResult is what DeleteWhereQueuedResult did, by lower-case
+// hash. Deleted had its record deleted and its cleanup (if any) succeed.
+// Failed kept its record. CleanupFailed lost its record but its cleanup
+// failed, so its files or provider copy may remain; Err joins the failed
+// record deletes.
+type QueuedDeleteResult struct {
+	Deleted       []string
+	Failed        []string
+	CleanupFailed []CleanupFailure
+	Err           error
+}
+
+// CleanupFailure is one cleanup that failed for an entry already deleted.
+type CleanupFailure struct {
+	Entry *Entry
+	Err   error
+}
+
+// DeleteWhereQueued deletes matching queued entries. cleanup runs only for
+// entries whose record was deleted, after all the deletes: a record that
+// stays (a full disk) keeps its files. The failed deletes are returned.
 func (s *Storage) DeleteWhereQueued(predicate func(*Entry) bool, cleanup func(*Entry) error) error {
-	var keysToDelete []string
+	return s.DeleteWhereQueuedResult(predicate, cleanup).Err
+}
+
+// DeleteWhereQueuedResult is DeleteWhereQueued reporting each entry's
+// outcome, including the cleanups that failed.
+func (s *Storage) DeleteWhereQueuedResult(predicate func(*Entry) bool, cleanup func(*Entry) error) QueuedDeleteResult {
+	type match struct {
+		key   string
+		entry *Entry
+	}
+	var matches []match
 	_ = s.queue.ForEach(func(key string, value []byte) error {
 		var pb EntryProto
 		if proto.Unmarshal(value, &pb) == nil {
 			entry := ProtoToEntry(&pb)
 			if predicate == nil || predicate(entry) {
-				if cleanup != nil {
-					_ = cleanup(entry)
-				}
-				keysToDelete = append(keysToDelete, key)
+				matches = append(matches, match{key, entry})
 			}
 		}
 		return nil
 	})
 
-	for _, key := range keysToDelete {
-		_ = s.queue.Delete(key)
+	var res QueuedDeleteResult
+	var errs []error
+	var deleted []match
+	for _, m := range matches {
+		if err := s.queue.Delete(m.key); err != nil {
+			// Already gone: whoever deleted it decided about its files.
+			if !errors.Is(err, appendstore.ErrKeyNotFound) {
+				errs = append(errs, fmt.Errorf("delete queued %s: %w", m.key, err))
+				res.Failed = append(res.Failed, m.key)
+			}
+			continue
+		}
+		deleted = append(deleted, m)
 	}
-	return nil
+	for _, m := range deleted {
+		if cleanup != nil {
+			if err := cleanup(m.entry); err != nil {
+				res.CleanupFailed = append(res.CleanupFailed, CleanupFailure{Entry: m.entry, Err: err})
+				continue
+			}
+		}
+		res.Deleted = append(res.Deleted, m.key)
+	}
+	res.Err = errors.Join(errs...)
+	return res
+}
+
+// deleteKeys deletes every key from store and returns the failed deletes. A
+// key that is already gone is not a failure.
+func deleteKeys(store *appendstore.Store, keys []string) error {
+	var errs []error
+	for _, key := range keys {
+		if err := store.Delete(key); err != nil && !errors.Is(err, appendstore.ErrKeyNotFound) {
+			errs = append(errs, fmt.Errorf("delete %s: %w", key, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // UpdateWhereQueued updates matching queued entries

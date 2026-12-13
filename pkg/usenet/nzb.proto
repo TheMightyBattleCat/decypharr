@@ -13,6 +13,7 @@ message NZBSegmentProto {
   int64 end_offset = 5;
   string group = 6;
   int64 segment_data_start = 7;
+  int32 posted_file = 8; // 0 = unknown
 }
 
 // NZBFile represents a grouped file with its Segments

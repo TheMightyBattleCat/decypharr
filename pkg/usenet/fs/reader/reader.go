@@ -257,12 +257,16 @@ func (sr *StreamingReader) readAtPlain(ctx context.Context, p []byte, off int64)
 	//
 	// Playback prefetch (queued just above) already covers the warm case; this
 	// only changes the cold-span read that would otherwise serialize.
+	//
+	// pads collects the segments a partial answer left unfetched that this
+	// read zero-fills in its own buffer (see padsThisReadOnly).
 	var ensureErr error
+	pads := &readPads{}
 	fetchStart := time.Now()
 	if endSeg > startSeg {
-		ensureErr = sr.fetcher.EnsureSegmentsConcurrent(ctx, startSeg, endSeg)
+		ensureErr = sr.fetcher.ensureSegmentsConcurrent(ctx, startSeg, endSeg, pads)
 	} else {
-		ensureErr = sr.fetcher.EnsureSegments(ctx, startSeg, endSeg)
+		ensureErr = sr.fetcher.ensureSegments(ctx, startSeg, endSeg, pads)
 	}
 	// Only log the slow ones. With prefetch pipelining ahead the common case
 	// is an instant cache hit, one line per readAtPlain call - pure noise. A
@@ -292,7 +296,7 @@ func (sr *StreamingReader) readAtPlain(ctx context.Context, p []byte, off int64)
 	}
 
 	// Read data from cache
-	n, err := sr.readFromCache(ctx, p[:readLen], off, startSeg, endSeg)
+	n, err := sr.readFromCachePadding(ctx, p[:readLen], off, startSeg, endSeg, pads)
 	// A short read (readFromCache stopping at a segment stored shorter than
 	// its slot) is not a read ERROR: the bytes it did return are valid, and
 	// the caller is expected to re-issue from off+n. Fall through so those
@@ -326,14 +330,18 @@ func (sr *StreamingReader) readAtPlain(ctx context.Context, p []byte, off int64)
 // which filled the kernel page cache with mostly-unused data and caused
 // progressive performance degradation on large files.
 func (sr *StreamingReader) readFromCache(ctx context.Context, p []byte, off int64, startSeg, endSeg int) (int, error) {
+	return sr.readFromCachePadding(ctx, p, off, startSeg, endSeg, nil)
+}
+
+// readFromCachePadding is readFromCache; a segment in pads, or one whose
+// slot holds a partial answer this read pads (padsThisReadOnly), is
+// zero-filled in p alone. Nothing goes into the slot, so no other read sees
+// those zeros and the next read of the segment asks the providers again.
+// One that is on disk by now (another read fetched it) is read as usual.
+func (sr *StreamingReader) readFromCachePadding(ctx context.Context, p []byte, off int64, startSeg, endSeg int, pads *readPads) (int, error) {
 	totalRead := 0
 
 	for segIdx := startSeg; segIdx <= endSeg; segIdx++ {
-		// Wait for segment to be ready
-		if err := sr.cache.WaitForSegment(ctx, segIdx); err != nil {
-			return totalRead, err
-		}
-
 		// Calculate the intersection of the caller's range with this segment.
 		segStart := sr.cache.SegmentOffset(segIdx)
 		segEnd := sr.cache.SegmentOffset(segIdx + 1)
@@ -341,13 +349,47 @@ func (sr *StreamingReader) readFromCache(ctx context.Context, p []byte, off int6
 		readStart := max(off, segStart)
 		readEnd := min(off+int64(len(p)), segEnd)
 
-		if readStart >= readEnd {
-			continue
-		}
-
 		outOffset := readStart - off
 		segDataOffset := readStart - segStart
 		copyLen := readEnd - readStart
+
+		padHere := func() {
+			sr.logger.Debug().Int("segment", segIdx).
+				Msg("segment zero-filled for this read only: a provider gave no answer")
+			clear(p[outOffset : outOffset+copyLen])
+			totalRead += int(copyLen)
+		}
+
+		// Wait for segment to be ready. A segment this read pads is not
+		// waited on: the slot may sit Empty with no fetch under way.
+		if pads.has(segIdx) && sr.cache.GetState(segIdx) != StateOnDisk {
+			if readStart < readEnd {
+				padHere()
+			}
+			continue
+		}
+		err := sr.cache.WaitForSegment(ctx, segIdx)
+		// Another fetch found the article gone: a playback read takes the
+		// overlay decision for it (patch or pad) through Fetch, then
+		// waits for whichever read now holds the slot.
+		if deadForPlayback(ctx, err) {
+			if err = sr.fetcher.Fetch(ctx, segIdx); err == nil {
+				err = sr.cache.WaitForSegment(ctx, segIdx)
+			}
+		}
+		if err != nil {
+			if !sr.fetcher.padsThisReadOnly(ctx, err) {
+				return totalRead, noAnswerReadError(segIdx, err)
+			}
+			if readStart < readEnd {
+				padHere()
+			}
+			continue
+		}
+
+		if readStart >= readEnd {
+			continue
+		}
 
 		// Read only the needed slice directly into the output buffer.
 		// No intermediate scratch buffer — zero extra allocation, zero amplification.
@@ -361,6 +403,10 @@ func (sr *StreamingReader) readFromCache(ctx context.Context, p []byte, off int6
 			sr.logger.Warn().Int("segment", segIdx).Msg("segment data missing after wait, re-fetching")
 			sr.cache.invalidateForRefetch(segIdx)
 			if err := sr.fetcher.Fetch(ctx, segIdx); err != nil {
+				if sr.fetcher.padsThisReadOnly(ctx, err) {
+					padHere()
+					continue
+				}
 				return totalRead, fmt.Errorf("re-fetch segment %d: %w", segIdx, err)
 			}
 			n, ok = sr.cache.ReadRangeInto(segIdx, segDataOffset, copyLen, p[outOffset:outOffset+copyLen])
@@ -804,6 +850,27 @@ func (sr *StreamingReader) RefetchSegments(segIdx []int) {
 		}
 		sr.cache.invalidateForRefetch(i)
 	}
+}
+
+// RefetchPaddedSegments marks every cached segment that holds the overlay's
+// zero-fill (its padded bit set) Empty, so the next read fetches it again,
+// and returns how many it dropped. It is for a records clear: once the
+// overlay's dead/padded records for the file are gone, a pad left in this
+// cache would be streamed into the DFS again, unmarked, and kept there.
+// Unlike RefetchSegments it marks nothing patched: a clear has no patch to
+// serve, so the next fetch asks the providers.
+func (sr *StreamingReader) RefetchPaddedSegments() int {
+	if sr.fetcher == nil || sr.closed.Load() {
+		return 0
+	}
+	n := 0
+	for i := range sr.cache.SegmentCount() {
+		if sr.fetcher.isPadded(i) && sr.cache.GetState(i) == StateOnDisk {
+			sr.cache.invalidateForRefetch(i)
+			n++
+		}
+	}
+	return n
 }
 
 // Release drops from the scratch cache every segment that lies wholly inside

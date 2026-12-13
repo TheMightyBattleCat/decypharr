@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -30,7 +31,7 @@ func (c *replacementProvider) SubmitMagnet(torrent *types.Torrent) (*types.Torre
 	torrent.Files = map[string]types.File{"video.mkv": {Name: "video.mkv", Id: "file"}}
 	return torrent, nil
 }
-func (c *replacementProvider) CheckStatus(torrent *types.Torrent) (*types.Torrent, error) {
+func (c *replacementProvider) CheckStatus(_ context.Context, torrent *types.Torrent) (*types.Torrent, error) {
 	return torrent, nil
 }
 func (c *replacementProvider) DeleteTorrent(string) error { c.deletions.Add(1); return nil }

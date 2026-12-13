@@ -64,12 +64,11 @@ func (s *SABnzbd) SetConfig(cfg *config.Config) {
 			if provider.Host == "" || provider.Port == 0 {
 				continue
 			}
+			// No Username or Password: get_config answers any SABnzbd caller.
 			sabnzbdConfig.Servers = append(sabnzbdConfig.Servers, Server{
 				Name:        provider.Host,
 				Host:        provider.Host,
 				Port:        provider.Port,
-				Username:    provider.Username,
-				Password:    provider.Password,
 				Connections: provider.MaxConnections,
 				SSL:         provider.SSL,
 			})
@@ -95,6 +94,7 @@ func (s *SABnzbd) getCategories() []Category {
 			Dir:      filepath.Join(s.downloadFolder, a.Name),
 			Priority: PriorityNormal,
 		})
+		added[a.Name] = struct{}{}
 	}
 
 	// Add default categories if not already present

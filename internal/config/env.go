@@ -103,9 +103,6 @@ func (c *Config) applyEnvValues() {
 		}
 	}
 
-	if val := getEnv("SKIP_AUTO_MOVE"); val != "" {
-		c.SkipAutoMove = parseBool(val)
-	}
 	// Manager categories array
 	for i := range 100 { // Support up to 100 categories
 		key := fmt.Sprintf("CATEGORIES__%d", i)
@@ -257,6 +254,8 @@ func (c *Config) applyShareCacheEnvVars() {
 type envOverrides struct {
 	fields []envField
 	arrays []envArray
+	// carried tells Update to keep this record, made by CarryEnvOverrides.
+	carried bool
 }
 
 // envField is one value the environment set. inFile is false when the file
@@ -484,6 +483,88 @@ func (c *Config) withoutEnv() (*Config, error) {
 		return nil, err
 	}
 	return &file, nil
+}
+
+// CarryEnvOverrides keeps running's environment overrides in force on c, a
+// config holding config.json's values such as a stored settings version: the
+// overridden fields take running's values, and c's own are recorded as the
+// file values that Save writes. Auth is left as c has it.
+func (c *Config) CarryEnvOverrides(running *Config) error {
+	if running.env.empty() {
+		return nil
+	}
+	file, err := configTree(c)
+	if err != nil {
+		return err
+	}
+	live, err := configTree(c)
+	if err != nil {
+		return err
+	}
+	run, err := configTree(running)
+	if err != nil {
+		return err
+	}
+	for _, f := range running.env.fields {
+		path := f.path
+		// A list item c does not have is taken whole, so that it is not
+		// left with only its overridden fields (an Arr without a name).
+		for i, step := range path {
+			if _, isIndex := step.(int); !isIndex {
+				continue
+			}
+			if _, ok := treeGet(live, path[:i+1]); !ok {
+				path = path[:i+1]
+				break
+			}
+		}
+		if v, ok := treeGet(run, path); ok {
+			live = treePut(live, path, v)
+		}
+	}
+	data, err := stdjson.Marshal(live)
+	if err != nil {
+		return err
+	}
+	var next Config
+	if err := json.Unmarshal(data, &next); err != nil {
+		return err
+	}
+	// Diff the tree as next marshals it: a list item made above also has
+	// the fields nothing set.
+	if live, err = configTree(&next); err != nil {
+		return err
+	}
+	next.Auth = c.Auth
+	next.env = diffEnv(file, live)
+	next.env.carried = true
+	*c = next
+	return nil
+}
+
+// treePut sets the value at path, making any map or list item missing on the
+// way, and returns the tree.
+func treePut(tree any, path []any, v any) any {
+	if len(path) == 0 {
+		return v
+	}
+	switch key := path[0].(type) {
+	case string:
+		m, ok := tree.(map[string]any)
+		if !ok {
+			m = map[string]any{}
+		}
+		m[key] = treePut(m[key], path[1:], v)
+		return m
+	case int:
+		a, _ := tree.([]any)
+		for len(a) <= key {
+			a = append(a, nil)
+		}
+		a[key] = treePut(a[key], path[1:], v)
+		return a
+	}
+	return tree
 }
 
 // recordEnv re-records the overrides after a save against what was written:

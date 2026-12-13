@@ -32,6 +32,13 @@ func setBody(c *Client, host string, mibs float64) {
 	b.changedAt.Store(0)
 }
 
+// bodyScanOrder is bodyScanTurn's order. An explorer turn it takes stays
+// taken, as if the fetch it was handed to had recorded a sample.
+func (c *Client) bodyScanOrder(now time.Time) []config.UsenetProvider {
+	order, _ := c.bodyScanTurn(now, true)
+	return order
+}
+
 // freshScan takes new verdicts for this scan instead of reusing ones up to
 // bodyVerdictEvery old, so a test can change rates between scans.
 func freshScan(c *Client, now time.Time) []config.UsenetProvider {
@@ -486,4 +493,184 @@ func TestBodyScanOrderPreferFasterServersOff(t *testing.T) {
 
 	on = true
 	wantOrder(t, freshScan(c, time.Now()), "newshosting", "frugal")
+}
+
+// The re-test turn of a stale deferred primary goes to whatever acquisition
+// comes next. A STAT or a short body measures nothing, so the turn goes back
+// and the next full-size body re-tests the primary.
+func TestBodyRoutingRetestTurnNotSpentOnStatOrShortBody(t *testing.T) {
+	data := bytes.Repeat([]byte("decypharr body routing "), (bodySampleMinBytes+1<<16)/23)
+	short := []byte("a short final article")
+	slow := startFakeNNTP(t, 0)
+	fast := startFakeNNTP(t, 0)
+	for _, s := range []*fakeNNTP{slow, fast} {
+		s.bodies = map[string]string{"seg@test": yencWire(data, 0), "short@test": yencWire(short, 0)}
+	}
+	ps, pf := twoLocalProviders(t, slow, fast)
+	c := newBodyTestClient(t, []config.UsenetProvider{ps, pf})
+
+	// The priority-1 provider is deferred, then minutes pass with no traffic
+	// to it: its sample is stale and it is due one re-test.
+	setBody(c, ps.Host, 1)
+	setBody(c, pf.Host, 40)
+	wantOrder(t, freshScan(c, time.Now()), pf.Host, ps.Host)
+	b := &c.pools[ps.Host].body
+	b.sampledAt.Store(time.Now().Add(-bodyExploreAfter - time.Second).UnixNano())
+
+	ctx, cancel := context.WithTimeout(WithBodyRetest(context.Background()), 10*time.Second)
+	defer cancel()
+	if _, _, err := c.Stat(ctx, "seg@test"); err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if slow.stats.Load() != 1 {
+		t.Fatalf("STATs on the deferred provider = %d, want 1 (the STAT takes the turn)", slow.stats.Load())
+	}
+	var out bytes.Buffer
+	if err := fetchBodyRetest(c, "short@test", &out); err != nil || !bytes.Equal(out.Bytes(), short) {
+		t.Fatalf("short body: %v (%d bytes)", err, out.Len())
+	}
+	if slow.bodyReqs.Load() != 1 || fast.bodyReqs.Load() != 0 {
+		t.Fatalf("short body: BODY slow=%d fast=%d, want 1 and 0 (the turn given back after the STAT)",
+			slow.bodyReqs.Load(), fast.bodyReqs.Load())
+	}
+	if err := fetchBodyRetest(c, "seg@test", &out); err != nil || !bytes.Equal(out.Bytes(), data) {
+		t.Fatalf("full body: %v (%d bytes)", err, out.Len())
+	}
+	if slow.bodyReqs.Load() != 2 || fast.bodyReqs.Load() != 0 {
+		t.Fatalf("full body: BODY slow=%d fast=%d, want 2 and 0 (the turn given back after the short body)",
+			slow.bodyReqs.Load(), fast.bodyReqs.Load())
+	}
+	if b.samples.Load() != bodyMinSamples+1 {
+		t.Fatalf("deferred provider samples = %d, want %d (the re-test measured it)", b.samples.Load(), bodyMinSamples+1)
+	}
+	if got := b.bytesPerSec.Load(); got <= 1<<20 {
+		t.Fatalf("re-tested rate %d B/s, want the fresh loopback rate", got)
+	}
+
+	// The re-test measured it: its sample is fresh, so no further re-test,
+	// and the verdicts still current keep the next fetch on the other
+	// primary.
+	if err := fetchBodyRetest(c, "seg@test", &out); err != nil {
+		t.Fatalf("fetch after the re-test: %v", err)
+	}
+	if slow.bodyReqs.Load() != 2 || fast.bodyReqs.Load() != 1 {
+		t.Fatalf("after the re-test: BODY slow=%d fast=%d, want 2 and 1 (one re-test)",
+			slow.bodyReqs.Load(), fast.bodyReqs.Load())
+	}
+
+	// Once its hold has passed, the measured-fast provider is back at its
+	// priority position.
+	b.changedAt.Store(time.Now().Add(-bodyVerdictHold - time.Second).UnixNano())
+	c.bodyScan.Store(nil)
+	if err := fetchBodyRetest(c, "seg@test", &out); err != nil {
+		t.Fatalf("fetch after the hold: %v", err)
+	}
+	if slow.bodyReqs.Load() != 3 || fast.bodyReqs.Load() != 1 {
+		t.Fatalf("after the hold: BODY slow=%d fast=%d, want 3 and 1 (back at priority 1)",
+			slow.bodyReqs.Load(), fast.bodyReqs.Load())
+	}
+	if b.slow.Load() {
+		t.Fatal("provider still deferred after a fast re-test past the hold")
+	}
+}
+
+// A turn handed to no connection from its provider goes straight back: here
+// every slot of the deferred provider is taken, so the fetch goes to the other
+// primary, and the next acquisition still re-tests it.
+func TestBodyRoutingRetestTurnGivenBackWhenScanPicksAnother(t *testing.T) {
+	data := bytes.Repeat([]byte("decypharr body routing "), (bodySampleMinBytes+1<<16)/23)
+	slow := startFakeNNTP(t, 0)
+	fast := startFakeNNTP(t, 0)
+	for _, s := range []*fakeNNTP{slow, fast} {
+		s.bodies = map[string]string{"seg@test": yencWire(data, 0)}
+	}
+	ps, pf := twoLocalProviders(t, slow, fast)
+	c := newBodyTestClient(t, []config.UsenetProvider{ps, pf})
+	setBody(c, ps.Host, 1)
+	setBody(c, pf.Host, 40)
+	wantOrder(t, freshScan(c, time.Now()), pf.Host, ps.Host)
+	b := &c.pools[ps.Host].body
+	b.sampledAt.Store(time.Now().Add(-bodyExploreAfter - time.Second).UnixNano())
+
+	pp := c.pools[ps.Host]
+	for range ps.MaxConnections {
+		pp.slots <- struct{}{}
+	}
+	var out bytes.Buffer
+	if err := fetchBodyRetest(c, "seg@test", &out); err != nil {
+		t.Fatalf("fetch with the deferred provider full: %v", err)
+	}
+	if slow.bodyReqs.Load() != 0 || fast.bodyReqs.Load() != 1 {
+		t.Fatalf("BODY slow=%d fast=%d, want 0 and 1", slow.bodyReqs.Load(), fast.bodyReqs.Load())
+	}
+	for range ps.MaxConnections {
+		<-pp.slots
+	}
+	if err := fetchBodyRetest(c, "seg@test", &out); err != nil {
+		t.Fatalf("fetch after the slots freed: %v", err)
+	}
+	if slow.bodyReqs.Load() != 1 {
+		t.Fatalf("BODY slow=%d fast=%d, want the re-test on the deferred provider (the turn given back)",
+			slow.bodyReqs.Load(), fast.bodyReqs.Load())
+	}
+
+	// A turn taken since is not undone by an older one's give-back.
+	b.sampledAt.Store(time.Now().Add(-bodyExploreAfter - time.Second).UnixNano())
+	b.exploredAt.Store(0)
+	now := time.Now()
+	_, turn := c.bodyScanTurn(now, true)
+	if turn == nil {
+		t.Fatal("no turn for a stale deferred provider")
+	}
+	old := &bodyExploreTurn{host: ps.Host, b: b, prev: 0, at: now.Add(-time.Hour).UnixNano()}
+	old.giveBack()
+	if _, again := c.bodyScanTurn(now, true); again != nil {
+		t.Fatal("an older turn's give-back released the current one")
+	}
+}
+
+// fetchBodyRetest is fetchBody for work nobody waits on (WithBodyRetest), the
+// only kind that may re-test a deferred primary.
+func fetchBodyRetest(c *Client, id string, w *bytes.Buffer) error {
+	return c.ExecuteWithFailover(WithBodyRetest(context.Background()), func(conn *Connection) error {
+		w.Reset()
+		_, _, err := conn.StreamBodyMeta(id, w)
+		return err
+	})
+}
+
+// A request someone may be waiting on (no WithBodyRetest: a viewer's read, a
+// prefetch worker filling one) never re-tests a stale deferred primary, while
+// a burst's does. On 2026-12-13 single articles of films being opened took
+// 10.0-10.9 s while the deferred primaries held each connection 5-10 s.
+func TestBodyRoutingRetestOnlyOnUnwaitedWork(t *testing.T) {
+	data := bytes.Repeat([]byte("decypharr body routing "), (bodySampleMinBytes+1<<16)/23)
+	slow := startFakeNNTP(t, 0)
+	fast := startFakeNNTP(t, 0)
+	for _, s := range []*fakeNNTP{slow, fast} {
+		s.bodies = map[string]string{"seg@test": yencWire(data, 0)}
+	}
+	ps, pf := twoLocalProviders(t, slow, fast)
+	c := newBodyTestClient(t, []config.UsenetProvider{ps, pf})
+	setBody(c, ps.Host, 1)
+	setBody(c, pf.Host, 40)
+	wantOrder(t, freshScan(c, time.Now()), pf.Host, ps.Host)
+	b := &c.pools[ps.Host].body
+	b.sampledAt.Store(time.Now().Add(-bodyExploreAfter - time.Second).UnixNano())
+
+	var out bytes.Buffer
+	for range 3 {
+		if err := fetchBody(c, "seg@test", &out); err != nil {
+			t.Fatalf("fetch: %v", err)
+		}
+	}
+	if slow.bodyReqs.Load() != 0 || fast.bodyReqs.Load() != 3 {
+		t.Fatalf("unmarked fetches: BODY slow=%d fast=%d, want 0 and 3 (no re-test)", slow.bodyReqs.Load(), fast.bodyReqs.Load())
+	}
+	if err := fetchBodyRetest(c, "seg@test", &out); err != nil {
+		t.Fatalf("burst fetch: %v", err)
+	}
+	if slow.bodyReqs.Load() != 1 {
+		t.Fatalf("burst fetch: BODY slow=%d fast=%d, want the re-test on the deferred provider", slow.bodyReqs.Load(), fast.bodyReqs.Load())
+	}
 }

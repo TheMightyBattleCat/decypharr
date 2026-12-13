@@ -18,7 +18,10 @@ func TestImportPreservesPreparationErrors(t *testing.T) {
 	config.Reset()
 	config.SetConfigPath(t.TempDir())
 	t.Cleanup(config.Reset)
-	mgr := manager.New()
+	mgr, err := manager.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = mgr.Stop() })
 	unavailable := httptest.NewServer(http.NotFoundHandler())
 	defer unavailable.Close()

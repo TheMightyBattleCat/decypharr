@@ -172,7 +172,7 @@ class ConfigManager {
         if (teardownBox) teardownBox.checked = !!config.arr_webhook_teardown;
 
         // Load notifications config
-        this.populateNotificationSettings(config.notifications);
+        this.populateNotificationSettings(config.notifications, config.notification_events);
 
         // Load repair config
         this.populateRepairSettings(config.repair, config.arrs);
@@ -380,7 +380,33 @@ class ConfigManager {
         }
     }
 
-    populateNotificationSettings(notificationsConfig) {
+    renderNotificationEvents(events) {
+        const container = document.getElementById('notificationEvents');
+        if (!container) return;
+        const esc = window.decypharrUtils.escapeHtml;
+        const groups = new Map();
+        (events || []).forEach(info => {
+            if (!groups.has(info.group)) groups.set(info.group, []);
+            groups.get(info.group).push(info);
+        });
+        container.innerHTML = Array.from(groups, ([group, list]) => `
+            <div>
+                <h4 class="font-semibold text-sm mb-1">${esc(group)}</h4>
+                <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    ${list.map(info => `
+                    <label class="label cursor-pointer justify-start gap-2">
+                        <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
+                               name="notifications.events[]" value="${esc(info.event)}">
+                        <span class="font-medium text-sm">${esc(info.label)}</span>
+                    </label>`).join('')}
+                </div>
+            </div>`).join('');
+    }
+
+    populateNotificationSettings(notificationsConfig, eventList) {
+        this.renderNotificationEvents(eventList);
+        // Kept so a save does not drop events the page has no checkbox for.
+        this.savedNotificationEvents = notificationsConfig?.events || [];
         if (!notificationsConfig) return;
 
         // Handle enabled checkbox
@@ -794,17 +820,6 @@ class ConfigManager {
                             <div>
                                 <span class="font-medium">Download Uncached</span>
                                 <div class="label-text-alt">Download uncached files</div>
-                            </div>
-                        </label>
-                    </div>
-
-                    <div>
-                        <label class="label cursor-pointer justify-start gap-2">
-                            <input type="checkbox" class="checkbox checkbox-primary" 
-                                   name="debrid[${index}].add_samples" id="debrid[${index}].add_samples">
-                             <div>
-                                <span class=" font-medium">Add Samples</span>
-                                <div class="label-text-alt">Include sample files</div>
                             </div>
                         </label>
                     </div>
@@ -1583,7 +1598,7 @@ class ConfigManager {
                 .split(',').map(ext => ext.trim()).filter(Boolean),
             min_file_size: document.querySelector('[name="min_file_size"]').value,
             max_file_size: document.querySelector('[name="max_file_size"]').value,
-            remove_stalled_after: document.querySelector('[name="remove_stalled_after"]').value || "10m",
+            remove_stalled_after: document.querySelector('[name="remove_stalled_after"]').value,
             nzb_user_agent: document.querySelector('[name="nzb_user_agent"]').value,
             download_folder: document.querySelector('[name="download_folder"]').value,
             refresh_interval: document.querySelector('[name="refresh_interval"]').value || "30s",
@@ -1637,12 +1652,18 @@ class ConfigManager {
         const callbackElement = document.getElementById('notifications.callback_url');
 
         // Collect selected events
-        const events = [];
+        let events = [];
+        const shown = new Set();
         document.querySelectorAll('input[name="notifications.events[]"]').forEach(checkbox => {
+            shown.add(checkbox.value);
             if (checkbox.checked) {
                 events.push(checkbox.value);
             }
         });
+        events.push(...(this.savedNotificationEvents || []).filter(event => !shown.has(event)));
+        // Nothing sends repair_pending: alone in the list it would turn every
+        // notification off, while the page shows no box ticked ("all events").
+        if (events.every(event => event === 'repair_pending')) events = [];
 
         return {
             enabled: enabledElement ? enabledElement.checked : false,
@@ -1742,7 +1763,6 @@ class ConfigManager {
             const proxyInput = getField('proxy');
             const downloadUncachedInput = getField('download_uncached');
             const unpackRarInput = getField('unpack_rar');
-            const addSamplesInput = getField('add_samples');
             const userAgentInput = getField('user_agent');
             const downloadKeysTextarea = getField('download_api_keys');
             const torrentsRefreshIntervalInput = getField('torrents_refresh_interval');
@@ -1750,7 +1770,7 @@ class ConfigManager {
             const autoExpireLinksAfterInput = getField('auto_expire_links_after');
 
             if (!nameInput || !providerInput || !apiKeyInput || !rateLimitInput || !repairRateLimitInput || !downloadRateLimitInput ||
-                !minimumFreeSlotInput || !proxyInput || !downloadUncachedInput || !unpackRarInput || !addSamplesInput ||
+                !minimumFreeSlotInput || !proxyInput || !downloadUncachedInput || !unpackRarInput ||
                 !userAgentInput || !torrentsRefreshIntervalInput || !downloadLinksRefreshIntervalInput || !autoExpireLinksAfterInput) {
                 return;
             }
@@ -1766,12 +1786,13 @@ class ConfigManager {
                 proxy: proxyInput.value,
                 download_uncached: downloadUncachedInput.checked,
                 unpack_rar: unpackRarInput.checked,
-                add_samples: addSamplesInput.checked,
                 user_agent: userAgentInput.value
             };
 
-            // Handle download API keys
-            if (downloadKeysTextarea && downloadKeysTextarea.value.trim()) {
+            // Download API keys: always sent, so clearing the box clears
+            // them (an empty list means the main API key); a save keeps any
+            // key it leaves out.
+            if (downloadKeysTextarea) {
                 debrid.download_api_keys = downloadKeysTextarea.value
                     .split('\n')
                     .map(key => key.trim())

@@ -200,38 +200,52 @@ func DownloadFile(ctx context.Context, link string, options ...DownloadOptions) 
 }
 
 func getFilenameFromResponse(resp *http.Response, originalURL string) string {
-	// 1. Try Content-Disposition header
+	// 1. Try Content-Disposition header. The server picks this name, so only
+	// its last path element is kept: "../../x.nzb" names "x.nzb".
 	if cd := resp.Header.Get("Content-Disposition"); cd != "" {
 		// First try standard MIME parsing
 		if _, params, err := mime.ParseMediaType(cd); err == nil {
 			// RFC 5987: filename* takes precedence
-			if filename := params["filename*"]; filename != "" {
+			if filename := lastPathElement(params["filename*"]); filename != "" {
 				return filename
 			}
-			if filename := params["filename"]; filename != "" {
+			if filename := lastPathElement(params["filename"]); filename != "" {
 				return filename
 			}
 		}
 
 		// Manual fallback for non-compliant headers (unquoted filenames with special chars)
-		if filename := extractFilenameManual(cd); filename != "" {
+		if filename := lastPathElement(extractFilenameManual(cd)); filename != "" {
 			return filename
 		}
 	}
 
-	// 2. Fall back to URL path
+	// 2. Fall back to URL path: unescape first, so an escaped separator
+	// ("..%2F..%2Fx.nzb") cannot survive into the name.
 	if parsedURL, err := url.Parse(originalURL); err == nil {
-		if filename := filepath.Base(parsedURL.Path); filename != "." && filename != "/" {
-			// URL decode the filename
-			if decoded, err := url.QueryUnescape(filename); err == nil {
-				return decoded
-			}
+		p := parsedURL.Path
+		if decoded, err := url.QueryUnescape(p); err == nil {
+			p = decoded
+		}
+		if filename := lastPathElement(p); filename != "" {
 			return filename
 		}
 	}
 
 	// 3. Default filename
 	return "downloaded_file"
+}
+
+// lastPathElement returns the part of name after its last '/' or '\', or ""
+// when that part is empty, "." or "..".
+func lastPathElement(name string) string {
+	if i := strings.LastIndexAny(name, `/\`); i >= 0 {
+		name = name[i+1:]
+	}
+	if name == "." || name == ".." {
+		return ""
+	}
+	return name
 }
 
 // extractFilenameManual handles non-compliant Content-Disposition headers
@@ -373,4 +387,25 @@ func UserAgentOption(ua string) DownloadOptions {
 			r.Header.Set("User-Agent", ua)
 		}
 	}
+}
+
+// CookiePath is the Path of this server's cookies: the URL base with a
+// leading and a trailing slash, escaped as a browser sends it, so that other
+// apps on the same host never receive them.
+func CookiePath(urlBase string) string {
+	base := strings.Trim(urlBase, "/")
+	if base == "" {
+		return "/"
+	}
+	return (&url.URL{Path: "/" + base + "/"}).EscapedPath()
+}
+
+// RequestIsHTTPS reports whether the client reached us over TLS, either
+// directly or through a proxy that says so in X-Forwarded-Proto.
+func RequestIsHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	proto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	return strings.EqualFold(strings.TrimSpace(proto), "https")
 }

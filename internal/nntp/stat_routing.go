@@ -89,6 +89,7 @@ type statLatency struct {
 	errEOF      atomic.Int64
 	errClosed   atomic.Int64
 	errOther    atomic.Int64
+	errRefused  atomic.Int64
 	// cancelled counts windows cut short by the caller's context: the
 	// connection is closed to unblock the read, but no penalty is recorded.
 	cancelled atomic.Int64
@@ -108,6 +109,7 @@ const (
 	statCauseEOF      = "eof"      // the provider closed or reset the connection
 	statCauseClosed   = "closed"   // the connection was closed on our side mid-window
 	statCauseDesync   = "desync"
+	statCauseRefused  = "refused" // the provider refused a STAT (480, 502, ...)
 	statCauseOther    = "other"
 )
 
@@ -117,6 +119,8 @@ func statFailureCause(err error) string {
 	switch {
 	case errors.Is(err, errStatDesync):
 		return statCauseDesync
+	case errors.As(err, new(*statRefusal)):
+		return statCauseRefused
 	case errors.Is(err, os.ErrDeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
 		return statCauseTimeout
 	case errors.Is(err, net.ErrClosed):
@@ -132,7 +136,7 @@ func statFailureCause(err error) string {
 // penalties is the number of failures that recorded statErrorPenalty.
 func (s *statLatency) penalties() int64 {
 	return s.errCheckout.Load() + s.errTimeout.Load() + s.errEOF.Load() + s.errClosed.Load() +
-		s.errOther.Load() + s.desyncs.Load()
+		s.errOther.Load() + s.errRefused.Load() + s.desyncs.Load()
 }
 
 // notePenalty records statErrorPenalty against provider for a failed checkout
@@ -143,6 +147,7 @@ func (c *Client) notePenalty(provider config.UsenetProvider, cause string, err e
 		stage = "checkout"
 	}
 	if pp, ok := c.pools[provider.Host]; ok {
+		pp.health.statPenalties.add(nanotimeNow())
 		switch cause {
 		case statCauseCheckout:
 			pp.stat.errCheckout.Add(1)
@@ -154,6 +159,8 @@ func (c *Client) notePenalty(provider config.UsenetProvider, cause string, err e
 			pp.stat.errClosed.Add(1)
 		case statCauseDesync:
 			pp.stat.desyncs.Add(1)
+		case statCauseRefused:
+			pp.stat.errRefused.Add(1)
 		default:
 			pp.stat.errOther.Add(1)
 		}

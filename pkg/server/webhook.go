@@ -3,10 +3,12 @@ package server
 import (
 	"cmp"
 	"crypto/subtle"
+	stdjson "encoding/json"
 	"net/http"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	json "github.com/bytedance/sonic"
 	"github.com/sirrobot01/decypharr/internal/config"
@@ -17,8 +19,9 @@ import (
 // handleTautulli handles webhooks from Tautulli. When the payload includes a
 // tvdb/tmdb id (or a generic media_id), the repair system runs a targeted
 // recheck against that specific media — the v2 equivalent of v1's
-// "media-id-scoped repair job". When no media id is supplied the webhook
-// falls back to a full manual sweep.
+// "media-id-scoped repair job". A tmdb_id is only asked of Radarr and a
+// tvdb_id only of Sonarr; a media_id says neither, so it needs arr. When no
+// media id is supplied the webhook falls back to a full manual sweep.
 func (s *Server) handleTautulli(w http.ResponseWriter, r *http.Request) {
 	var payload struct {
 		Topic   string `json:"topic"`
@@ -47,7 +50,18 @@ func (s *Server) handleTautulli(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mediaID := strings.TrimSpace(cmp.Or(payload.MediaID, payload.TmdbID, payload.TvdbID))
+	arrName := strings.TrimSpace(payload.Arr)
+	mediaID, kind := strings.TrimSpace(payload.MediaID), manager.MediaIDAny
+	if mediaID != "" && arrName == "" {
+		http.Error(w, "media_id needs arr; without it send tmdb_id or tvdb_id", http.StatusBadRequest)
+		return
+	}
+	if mediaID == "" {
+		mediaID, kind = strings.TrimSpace(payload.TmdbID), manager.MediaIDTmdb
+	}
+	if mediaID == "" {
+		mediaID, kind = strings.TrimSpace(payload.TvdbID), manager.MediaIDTvdb
+	}
 	if mediaID == "" {
 		// No targeting → fall back to a full sweep.
 		if _, err := svc.RunNow(manager.RepairRunOptions{}); err != nil {
@@ -58,7 +72,18 @@ func (s *Server) handleTautulli(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	run, err := svc.RecheckMedia(s.manager.Context(), strings.TrimSpace(payload.Arr), mediaID, payload.Fix, payload.ForceDecode)
+	// A webhook is an automatic trigger, so check-only mode (Auto-repair
+	// off) covers it too: fix=true only repairs while the setting is on.
+	// The UI's Recheck goes through its own handler and keeps its flag.
+	fix := payload.Fix
+	if fix && !config.Get().Repair.AutoRepair {
+		fix = false
+		if tautulliWarnedCheckOnly.CompareAndSwap(false, true) {
+			s.logger.Warn().Msg("Tautulli webhook asks for fix=true but Auto-repair is off: rechecking only, nothing is deleted or re-searched")
+		}
+	}
+
+	run, err := svc.RecheckMedia(s.manager.Context(), arrName, mediaID, kind, fix, payload.ForceDecode)
 	if err != nil {
 		status := http.StatusBadRequest
 		if strings.Contains(err.Error(), "already running") {
@@ -73,7 +98,7 @@ func (s *Server) handleTautulli(w http.ResponseWriter, r *http.Request) {
 			Str("run_id", run.ID).
 			Str("arr", payload.Arr).
 			Str("media_id", mediaID).
-			Bool("fix", payload.Fix).
+			Bool("fix", fix).
 			Msg("Tautulli webhook: media recheck triggered")
 	}
 	w.WriteHeader(http.StatusOK)
@@ -122,9 +147,11 @@ type arrWebhookPayload struct {
 	EpisodeFile *arrWebhookFile `json:"episodeFile,omitempty"`
 	MovieFile   *arrWebhookFile `json:"movieFile,omitempty"`
 
-	DeletedFiles        []arrWebhookFile `json:"deletedFiles,omitempty"`
-	RenamedMovieFiles   []arrWebhookFile `json:"renamedMovieFiles,omitempty"`
-	RenamedEpisodeFiles []arrWebhookFile `json:"renamedEpisodeFiles,omitempty"`
+	// DeletedFiles is the replaced files in a Download, but a bool in
+	// MovieDelete and SeriesDelete: read it through replacedFiles.
+	DeletedFiles        stdjson.RawMessage `json:"deletedFiles,omitempty"`
+	RenamedMovieFiles   []arrWebhookFile   `json:"renamedMovieFiles,omitempty"`
+	RenamedEpisodeFiles []arrWebhookFile   `json:"renamedEpisodeFiles,omitempty"`
 }
 
 // title returns the movie or series title.
@@ -168,6 +195,19 @@ func (p *arrWebhookPayload) file() *arrWebhookFile {
 	return p.MovieFile
 }
 
+// replacedFiles returns the files a Download event replaced. It is empty for
+// every other event.
+func (p *arrWebhookPayload) replacedFiles() ([]arrWebhookFile, error) {
+	if p.EventType != "Download" || len(p.DeletedFiles) == 0 {
+		return nil, nil
+	}
+	var files []arrWebhookFile
+	if err := json.ConfigDefault.Unmarshal(p.DeletedFiles, &files); err != nil {
+		return nil, err
+	}
+	return files, nil
+}
+
 // webhookTokenMatches reports whether the request's ?token= query parameter
 // equals the configured webhook_token, compared in constant time. It is false
 // when no webhook_token is configured.
@@ -195,12 +235,17 @@ func (s *Server) tautulliAuth(next http.Handler) http.Handler {
 	})
 }
 
-// arrWebhookWarnOnce logs the unauthenticated-endpoint warning at most once
-// per process, the first time the endpoint is actually hit with no token
-// configured - not at startup, since config can change without a restart via
-// /api/config, and re-checking here always reflects the current value.
-var arrWebhookWarnedUnauthenticated bool
-var arrWebhookWarnedDeleteNoToken bool
+// These keep each no-token warning to once per process. It is logged the first
+// time the endpoint is actually hit with no token configured - not at startup,
+// since config can change without a restart via /api/config, and re-checking
+// per request always reflects the current value. Atomic because requests run
+// concurrently.
+var arrWebhookWarnedUnauthenticated atomic.Bool
+var arrWebhookWarnedDeleteNoToken atomic.Bool
+
+// tautulliWarnedCheckOnly keeps the "fix=true downgraded to check-only"
+// warning to once per process.
+var tautulliWarnedCheckOnly atomic.Bool
 
 // handleRefreshWebhookToken generates a new Arr webhook token and saves it,
 // for the settings page's Generate/Refresh Token action.
@@ -265,8 +310,7 @@ func (s *Server) handleArrWebhook(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Invalid or missing token", http.StatusUnauthorized)
 			return
 		}
-	} else if !arrWebhookWarnedUnauthenticated {
-		arrWebhookWarnedUnauthenticated = true
+	} else if arrWebhookWarnedUnauthenticated.CompareAndSwap(false, true) {
 		s.logger.Warn().Msg("Arr webhook: no webhook_token configured - /webhooks/arr accepts any request")
 	}
 
@@ -300,8 +344,7 @@ func (s *Server) handleArrWebhook(w http.ResponseWriter, r *http.Request) {
 	if config.Get().WebhookToken == "" {
 		// Any caller can reach this route without a token, so a delete
 		// notice is not trusted to remove a download.
-		if !arrWebhookWarnedDeleteNoToken {
-			arrWebhookWarnedDeleteNoToken = true
+		if arrWebhookWarnedDeleteNoToken.CompareAndSwap(false, true) {
 			s.logger.Warn().Msg("Arr webhook: file delete ignored, no webhook_token configured")
 		}
 		w.WriteHeader(http.StatusOK)
@@ -362,9 +405,10 @@ func (p *arrWebhookPayload) reapNotices() (notices []manager.PlexReapNotice, nud
 		if f := p.file(); f != nil {
 			current = f.Path
 		}
-		if p.IsUpgrade && len(p.DeletedFiles) > 0 {
-			stale := make([]string, 0, len(p.DeletedFiles))
-			for _, f := range p.DeletedFiles {
+		// handleArrReapWebhook logs a list that does not decode.
+		if deleted, _ := p.replacedFiles(); p.IsUpgrade && len(deleted) > 0 {
+			stale := make([]string, 0, len(deleted))
+			for _, f := range deleted {
 				if f.Path != "" {
 					stale = append(stale, f.Path)
 				}
@@ -396,6 +440,10 @@ func (p *arrWebhookPayload) reapNotices() (notices []manager.PlexReapNotice, nud
 
 // handleArrReapWebhook feeds a Download or Rename event to the Plex reaper.
 func (s *Server) handleArrReapWebhook(p *arrWebhookPayload) {
+	deleted, err := p.replacedFiles()
+	if err != nil {
+		s.logger.Warn().Err(err).Msg("Arr webhook: deletedFiles not understood, replaced files not queued")
+	}
 	notices, nudgeDir := p.reapNotices()
 	reaper := s.manager.PlexReaper()
 	for _, n := range notices {
@@ -405,7 +453,7 @@ func (s *Server) handleArrReapWebhook(p *arrWebhookPayload) {
 		reaper.NudgeFolder(nudgeDir)
 	}
 	s.logger.Info().Str("arr_event_type", p.EventType).Bool("is_upgrade", p.IsUpgrade).
-		Int("deleted_files", len(p.DeletedFiles)).
+		Int("deleted_files", len(deleted)).
 		Int("renamed_files", len(p.RenamedMovieFiles)+len(p.RenamedEpisodeFiles)).
 		Int("reap_notices", len(notices)).Str("title", p.title()).
 		Str("download_id", p.DownloadID).Msg("Arr webhook: processed")

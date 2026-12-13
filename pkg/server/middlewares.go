@@ -14,6 +14,18 @@ import (
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The session cookie's path ends in a slash, so a browser sends none
+		// for the URL base without it: send the client to the base with the
+		// slash before looking for a session.
+		if s.isBareURLBase(r) {
+			rel := "/"
+			if r.URL.RawQuery != "" {
+				rel += "?" + r.URL.RawQuery
+			}
+			s.redirect(w, r, rel, http.StatusMovedPermanently)
+			return
+		}
+
 		// Check if setup is needed
 		cfg := config.Get()
 		if !cfg.UseAuth {
@@ -27,7 +39,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			if isAPI {
 				s.sendJSONError(w, "Authentication setup required", http.StatusUnauthorized)
 			} else {
-				http.Redirect(w, r, "/register", http.StatusSeeOther)
+				s.redirect(w, r, "/register", http.StatusSeeOther)
 			}
 			return
 		}
@@ -43,7 +55,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		if isAPI {
 			s.sendJSONError(w, "Authentication required. Please provide a valid API token in the Authorization header (Bearer <token>) or authenticate via session cookies.", http.StatusUnauthorized)
 		} else {
-			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			s.redirect(w, r, "/login", http.StatusSeeOther)
 		}
 	})
 }
@@ -82,7 +94,9 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 // validSession reports whether r carries a session cookie that is valid for
 // the stored credentials. A session is valid only for the credentials it
 // logged in under: saving the credentials again (a new password, a new API
-// token) changes their session version.
+// token, Sign out everywhere) changes their session version. It must also
+// carry a session id that has not signed out; a cookie from before session
+// ids has none and must log in again.
 func (s *Server) validSession(r *http.Request, cfg *config.Config) bool {
 	if s.cookie == nil {
 		return false
@@ -90,8 +104,10 @@ func (s *Server) validSession(r *http.Request, cfg *config.Config) bool {
 	session, err := s.cookie.Get(r, "auth-session")
 	auth, ok := session.Values["authenticated"].(bool)
 	version, hasVersion := session.Values["auth_version"].(string)
+	sid, hasSID := session.Values["sid"].(string)
 	currentAuth := cfg.GetAuth()
-	return err == nil && ok && auth && hasVersion && currentAuth != nil && version == currentAuth.SessionVersion
+	return err == nil && ok && auth && hasVersion && currentAuth != nil && version == currentAuth.SessionVersion &&
+		hasSID && sid != "" && !s.signedOutSet().has(sid)
 }
 
 // setupAuthMiddleware guards the setup wizard's write routes. They are public
@@ -114,6 +130,22 @@ func (s *Server) setupAuthMiddleware(next http.Handler) http.Handler {
 		}
 		s.sendJSONError(w, "Authentication required: a login is already set up", http.StatusUnauthorized)
 	})
+}
+
+// redirect sends the client to rel, a path below the URL base.
+func (s *Server) redirect(w http.ResponseWriter, r *http.Request, rel string, code int) {
+	base := strings.TrimSuffix(s.urlBase, "/")
+	http.Redirect(w, r, base+"/"+strings.TrimPrefix(rel, "/"), code)
+}
+
+// isBareURLBase reports whether r is a GET or HEAD for the URL base without
+// its trailing slash. With the base at the root there is no such path.
+func (s *Server) isBareURLBase(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	bare := strings.TrimSuffix(s.urlBase, "/")
+	return bare != "" && r.URL.Path == bare
 }
 
 // trimURLBase returns r's path with the URL base trimmed off.
@@ -174,6 +206,10 @@ func changesState(method, path string) bool {
 		return !readOnly
 	case under("/webdav"):
 		return !readOnly && method != "PROPFIND"
+	case under("/register"), under("/login"):
+		// The sign-in and first-run pages: /register reads a form body,
+		// which another site can post without a preflight.
+		return !readOnly
 	}
 	return false
 }
@@ -230,23 +266,25 @@ func (s *Server) sendJSONError(w http.ResponseWriter, message string, statusCode
 func (s *Server) setupRedirectMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cfg := config.Get()
+		// Every comparison is against the path below the URL base.
+		path := s.trimURLBase(r)
 
 		// Skip setup check for setup-related routes
-		if strings.HasPrefix(r.URL.Path, "/setup") ||
-			strings.HasPrefix(r.URL.Path, "/api/setup") ||
-			strings.HasPrefix(r.URL.Path, "/api/login") ||
-			strings.HasPrefix(r.URL.Path, "/api/logout") ||
-			strings.HasPrefix(r.URL.Path, "/api/config") ||
-			strings.HasPrefix(r.URL.Path, "/assets") ||
-			strings.HasPrefix(r.URL.Path, "/images") ||
-			r.URL.Path == "/version" {
+		if strings.HasPrefix(path, "/setup") ||
+			strings.HasPrefix(path, "/api/setup") ||
+			strings.HasPrefix(path, "/api/login") ||
+			strings.HasPrefix(path, "/api/logout") ||
+			strings.HasPrefix(path, "/api/config") ||
+			strings.HasPrefix(path, "/assets") ||
+			strings.HasPrefix(path, "/images") ||
+			path == "/version" {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// With a login stored, the owner can still sign in and open the
-		// settings page to undo a config that stopped validating; both stay
-		// behind the login.
-		if (r.URL.Path == "/login" || r.URL.Path == "/settings") && cfg.UseAuth && !cfg.NeedsAuth() {
+		// With a login stored, the owner can still sign in (and out) and
+		// open the settings page to undo a config that stopped validating;
+		// all stay behind the login.
+		if (path == "/login" || path == "/logout" || path == "/settings") && cfg.UseAuth && !cfg.NeedsAuth() {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -257,7 +295,7 @@ func (s *Server) setupRedirectMiddleware(next http.Handler) http.Handler {
 			if isAPI {
 				s.sendJSONError(w, fmt.Sprintf("[error] %s Setup wizard must be completed first. Please visit /setup", err), http.StatusServiceUnavailable)
 			} else {
-				http.Redirect(w, r, "/setup", http.StatusSeeOther)
+				s.redirect(w, r, "/setup", http.StatusSeeOther)
 			}
 			return
 		}

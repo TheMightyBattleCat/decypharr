@@ -1,8 +1,11 @@
 package usenet
 
 import (
+	"encoding/binary"
 	"testing"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
@@ -595,5 +598,93 @@ func TestNZBCodecV2RoundTripsVolumeOrderVerified(t *testing.T) {
 	}
 	if prev.ContentHash != nzb.ContentHash || prev.Files[0].VolumeOrderVerified {
 		t.Errorf("old blob decoded as ContentHash %q, verified %v", prev.ContentHash, prev.Files[0].VolumeOrderVerified)
+	}
+}
+
+// postedFileSampleNZB is a two-file record whose second file is an
+// extracted member spanning two posted volumes (PostedFile 1 and 2).
+func postedFileSampleNZB() *storage.NZB {
+	nzb := sampleNZBWithPar2()
+	nzb.Files[0].Segments[0].PostedFile = 1
+	nzb.Files = append(nzb.Files, storage.NZBFile{
+		Name: "member.mkv",
+		Size: 300,
+		Segments: []storage.NZBSegment{
+			{Number: 5, MessageID: "<v1p5@example>", Bytes: 100, EndOffset: 99, SegmentDataStart: 20, PostedFile: 1},
+			{Number: 1, MessageID: "<v2p1@example>", Bytes: 100, StartOffset: 100, EndOffset: 199, PostedFile: 2},
+			{Number: 2, MessageID: "<v2p2@example>", Bytes: 100, StartOffset: 200, EndOffset: 299, PostedFile: 2},
+		},
+	})
+	return nzb
+}
+
+// Each segment's posted file survives a save and load, in the v2 codec
+// and in the legacy protobuf record.
+func TestNZBCodecV2RoundTripsPostedFile(t *testing.T) {
+	nzb := postedFileSampleNZB()
+	data, err := encodeNZBV2(nzb)
+	if err != nil {
+		t.Fatalf("encodeNZBV2: %v", err)
+	}
+	got, err := decodeNZB(data)
+	if err != nil {
+		t.Fatalf("decodeNZB: %v", err)
+	}
+	legacy, err := proto.Marshal(nzbToProto(nzb))
+	if err != nil {
+		t.Fatalf("proto.Marshal: %v", err)
+	}
+	fromProto, err := decodeNZB(legacy)
+	if err != nil {
+		t.Fatalf("decodeNZB(legacy): %v", err)
+	}
+	for _, dec := range []struct {
+		name string
+		nzb  *storage.NZB
+	}{{"v2", got}, {"protobuf", fromProto}} {
+		for i := range nzb.Files {
+			for j, want := range nzb.Files[i].Segments {
+				if g := dec.nzb.Files[i].Segments[j]; g != want {
+					t.Errorf("%s: file %d segment %d = %+v, want %+v", dec.name, i, j, g, want)
+				}
+			}
+		}
+	}
+}
+
+// A record saved before segments carried their posted file has no
+// posted-file column: it decodes with every PostedFile 0 (unknown) and
+// everything else intact.
+func TestNZBCodecV2DecodesSegmentsWithoutPostedFileAsUnknown(t *testing.T) {
+	nzb := postedFileSampleNZB()
+	segMeta, msgIDs := encodeSegments(nzb)
+	total := 0
+	for i := range nzb.Files {
+		total += len(nzb.Files[i].Segments)
+	}
+	// The column is the last thing in segMeta, one byte per segment for
+	// indexes below 128: what was written before it existed ends before it.
+	old := segMeta[:len(segMeta)-total]
+
+	hc := zstdEnc.EncodeAll(encodeHeader(nzb), nil)
+	sc := zstdEnc.EncodeAll(old, nil)
+	blob := []byte{codecMagicV2}
+	blob = binary.AppendUvarint(blob, uint64(len(hc)))
+	blob = append(blob, hc...)
+	blob = binary.AppendUvarint(blob, uint64(len(sc)))
+	blob = append(blob, sc...)
+	blob = append(blob, zstdEnc.EncodeAll(msgIDs, nil)...)
+
+	got, err := decodeNZBV2(blob)
+	if err != nil {
+		t.Fatalf("decodeNZBV2 on a record without the column: %v", err)
+	}
+	for i := range nzb.Files {
+		for j, want := range nzb.Files[i].Segments {
+			want.PostedFile = 0
+			if g := got.Files[i].Segments[j]; g != want {
+				t.Errorf("file %d segment %d = %+v, want %+v", i, j, g, want)
+			}
+		}
 	}
 }

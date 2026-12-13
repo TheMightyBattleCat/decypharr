@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -34,9 +35,11 @@ type AllDebrid struct {
 	noPeerRetryBackoff    []time.Duration
 	client                *request.Client
 	repairClient          *request.Client
-	Profile               *types.Profile `json:"profile"`
-	logger                zerolog.Logger
-	config                config.Debrid
+	// profileMu guards profile.
+	profileMu sync.Mutex
+	profile   *types.Profile
+	logger    zerolog.Logger
+	config    config.Debrid
 }
 
 func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*AllDebrid, error) {
@@ -54,6 +57,7 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*AllDebrid,
 		request.WithRateLimiter(ratelimits["main"]),
 		request.WithMaxRetries(cfg.Retries),
 		request.WithRetryableStatus(http.StatusTooManyRequests, http.StatusBadGateway),
+		request.WithSkipTLSVerify(dc.TLSSkipVerify),
 	}
 	if dc.Proxy != "" {
 		opts = append(opts, request.WithProxy(dc.Proxy))
@@ -63,6 +67,7 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*AllDebrid,
 		request.WithRateLimiter(ratelimits["repair"]),
 		request.WithMaxRetries(4),
 		request.WithRetryableStatus(http.StatusTooManyRequests),
+		request.WithSkipTLSVerify(dc.TLSSkipVerify),
 	}
 	if dc.Proxy != "" {
 		repairOpts = append(repairOpts, request.WithProxy(dc.Proxy))
@@ -189,6 +194,10 @@ func (ad *AllDebrid) addTorrentFile(torrent *types.Torrent) (*types.Torrent, err
 		return nil, fmt.Errorf("alldebrid API error: Status: %d", resp.StatusCode)
 	}
 
+	if data.Status != "success" || data.Error != nil {
+		return nil, envelopeError(data.Status, data.Error)
+	}
+
 	files := data.Data.Files
 	if len(files) == 0 {
 		return nil, fmt.Errorf("error adding torrent file: no files returned")
@@ -212,6 +221,10 @@ func (ad *AllDebrid) addMagnetLink(torrent *types.Torrent) (*types.Torrent, erro
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("alldebrid API error: Status: %d", resp.StatusCode)
+	}
+
+	if data.Status != "success" || data.Error != nil {
+		return nil, envelopeError(data.Status, data.Error)
 	}
 
 	magnets := data.Data.Magnets
@@ -290,6 +303,10 @@ func (ad *AllDebrid) GetTorrent(torrentId string) (*types.Torrent, error) {
 		return nil, fmt.Errorf("alldebrid API error: Status: %d", resp.StatusCode)
 	}
 
+	if res.Status != "success" || res.Error != nil {
+		return nil, envelopeError(res.Status, res.Error)
+	}
+
 	data, err := findMagnet(res.Data.Magnets, torrentId)
 	if err != nil {
 		return nil, err
@@ -335,6 +352,10 @@ func (ad *AllDebrid) updateTorrent(t *types.Torrent) (int, error) {
 		return 0, fmt.Errorf("alldebrid API error: Status: %d", resp.StatusCode)
 	}
 
+	if res.Status != "success" || res.Error != nil {
+		return 0, envelopeError(res.Status, res.Error)
+	}
+
 	data, err := findMagnet(res.Data.Magnets, t.Id)
 	if err != nil {
 		return 0, err
@@ -371,6 +392,25 @@ func (ad *AllDebrid) UpdateTorrent(t *types.Torrent) error {
 	return err
 }
 
+// envelopeError types an error AllDebrid reports in the body of a 2xx
+// answer. Only an unknown magnet id says the torrent is gone; an AUTH_*
+// code is an auth error; anything else (maintenance, rate limits, codes
+// not listed here) is transient.
+func envelopeError(status string, e *errorResponse) error {
+	if e == nil {
+		return customerror.NewProviderTransientError(fmt.Errorf("alldebrid returned status %q", status))
+	}
+	err := fmt.Errorf("alldebrid API error %s: %s", e.Code, e.Message)
+	switch {
+	case e.Code == "MAGNET_INVALID_ID":
+		return fmt.Errorf("%w: %w", customerror.TorrentNotFoundError, err)
+	case strings.HasPrefix(e.Code, "AUTH_"):
+		return fmt.Errorf("%w: %w: %w", customerror.ProviderAuthError, customerror.ProviderTransientError, err)
+	default:
+		return customerror.NewProviderTransientError(err)
+	}
+}
+
 func findMagnet(magnets Magnets, torrentId string) (magnetInfo, error) {
 	for _, magnet := range magnets {
 		if strconv.Itoa(magnet.Id) == torrentId {
@@ -381,14 +421,14 @@ func findMagnet(magnets Magnets, torrentId string) (magnetInfo, error) {
 	return magnetInfo{}, customerror.TorrentNotFoundError
 }
 
-func (ad *AllDebrid) CheckStatus(torrent *types.Torrent) (*types.Torrent, error) {
+func (ad *AllDebrid) CheckStatus(ctx context.Context, torrent *types.Torrent) (*types.Torrent, error) {
 	if torrent == nil {
 		return nil, fmt.Errorf("torrent is required")
 	}
 
 	statusCode, err := ad.updateTorrent(torrent)
 	if err != nil {
-		return torrent, err
+		return torrent, customerror.NewProviderTransientError(err)
 	}
 
 	if statusCode == allDebridNoPeerStatusCode {
@@ -566,6 +606,10 @@ func (ad *AllDebrid) GetTorrents() ([]*types.Torrent, error) {
 		return torrents, fmt.Errorf("alldebrid API error: Status: %d", resp.StatusCode)
 	}
 
+	if res.Status != "success" || res.Error != nil {
+		return torrents, envelopeError(res.Status, res.Error)
+	}
+
 	cfg := config.Get()
 
 	for _, magnet := range res.Data.Magnets {
@@ -655,9 +699,13 @@ func (ad *AllDebrid) GetAvailableSlots() (int, error) {
 }
 
 func (ad *AllDebrid) GetProfile() (*types.Profile, error) {
-	if ad.Profile != nil {
-		return ad.Profile, nil
+	ad.profileMu.Lock()
+	if ad.profile != nil {
+		cp := *ad.profile
+		ad.profileMu.Unlock()
+		return &cp, nil
 	}
+	ad.profileMu.Unlock()
 	var res UserProfileResponse
 
 	resp, err := ad.doRequest(context.Background(), ad.client, "/user", nil, &res)
@@ -694,8 +742,11 @@ func (ad *AllDebrid) GetProfile() (*types.Profile, error) {
 	} else {
 		profile.Type = "free"
 	}
-	ad.Profile = profile
-	return profile, nil
+	ad.profileMu.Lock()
+	ad.profile = profile
+	ad.profileMu.Unlock()
+	cp := *profile
+	return &cp, nil
 }
 
 func (ad *AllDebrid) AccountManager() *account.Manager {

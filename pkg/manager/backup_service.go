@@ -2,10 +2,12 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"runtime/debug"
 	"sort"
 
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/pkg/backup"
 	"github.com/sirrobot01/decypharr/pkg/notifications"
@@ -28,11 +30,20 @@ func (m *Manager) initBackup() {
 	}
 	d.Alerts = m.backupAlerts
 	d.Scheduler = m.scheduler
+	d.OnHoldReleased = m.resumeHeldDeletes
 	svc := backup.NewService(d)
 	m.wireBackupServices(svc)
 	m.backupSvc = svc
 	m.SetBackup(svc)
 	backup.SetPreActionHook(svc.PreAction)
+}
+
+// resumeHeldDeletes runs the deferred deletes the post-restore hold kept
+// back. m.repair is read at call time: initBackup does not own it.
+func (m *Manager) resumeHeldDeletes() {
+	if m.repair != nil {
+		m.repair.resumeIdleDeletes()
+	}
 }
 
 // backupAlerts says whether a backup alert would reach anyone: notifications
@@ -46,7 +57,7 @@ func (m *Manager) backupAlerts() backup.AlertState {
 	case !n.IsEnabled():
 		return backup.AlertState{Reason: "no Discord webhook or callback URL is set up"}
 	case !n.IsEventEnabled(config.EventBackupFailed) && !n.IsEventEnabled(config.EventBackupStale):
-		return backup.AlertState{Reason: "the backup events are not among the enabled notification events"}
+		return backup.AlertState{Reason: "the backup events are not among the enabled notification events: tick Backup Failed or Backup Stale under Settings → General → Notifications"}
 	}
 	return backup.AlertState{Deliverable: true}
 }
@@ -183,18 +194,29 @@ func (m *Manager) backupRescan(ctx context.Context, arrName string, itemID int) 
 // backupEntryLookup answers the link classifier from the database alone.
 type backupEntryLookup struct{ st *storage.Storage }
 
-func (l backupEntryLookup) EntryExists(entry string) bool {
-	_, err := l.st.GetEntryItem(entry)
-	return err == nil
+// item reads an entry folder's record. Only a not-found answer gives a nil
+// item with no error: a closed store or a failed read says nothing about
+// whether the entry exists.
+func (l backupEntryLookup) item(entry string) (*storage.EntryItem, error) {
+	item, err := l.st.GetEntryItem(entry)
+	if errors.Is(err, appendstore.ErrKeyNotFound) {
+		return nil, nil
+	}
+	return item, err
 }
 
-func (l backupEntryLookup) FileInEntry(entry, file string) bool {
-	item, err := l.st.GetEntryItem(entry)
-	if err != nil {
-		return false
+func (l backupEntryLookup) EntryExists(entry string) (bool, error) {
+	item, err := l.item(entry)
+	return item != nil, err
+}
+
+func (l backupEntryLookup) FileInEntry(entry, file string) (bool, error) {
+	item, err := l.item(entry)
+	if item == nil {
+		return false, err
 	}
 	_, err = item.GetFile(file)
-	return err == nil
+	return err == nil, nil
 }
 
 // EntryID is the info hash of the entry's first file by name.
