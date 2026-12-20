@@ -621,7 +621,7 @@ func (c *Client) executeWithFailover(ctx context.Context, exclusions providerExc
 	// connect: that is no answer about the article.
 	var notFound error
 	// refused holds the providers that refused the command (481/482,
-	// 502, 480, 451, 500/501): no answer about the article, so a 430 from
+	// 502, 480, a bare 451, 500/501): no answer about the article, so a 430 from
 	// another provider is not one every provider gave.
 	var refused []config.UsenetProvider
 	// noAnswer holds the providers whose last outcome for this article was

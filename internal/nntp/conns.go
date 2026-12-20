@@ -658,7 +658,7 @@ func (c *Connection) GetArticle(messageID string) (*Article, error) {
 	}
 
 	if resp.Code != 220 {
-		return nil, classifyNNTPError(resp.Code, resp.Message)
+		return nil, classifyArticleReply(resp.Code, resp.Message)
 	}
 
 	return c.parseArticle(messageID, resp.Lines)
@@ -716,7 +716,11 @@ func (c *Connection) requestBody(messageID string, idle time.Duration) (nntpyenc
 		if strayReply(res.StatusCode, 222) {
 			return res, c.outOfStep("BODY", messageID, res.Message)
 		}
-		return res, classifyNNTPError(res.StatusCode, res.Message)
+		if _, other := replyForOtherArticle(messageID, res.Message); other && res.StatusCode == 451 {
+			// A 451 is read as not-found only for the article it names.
+			return res, c.outOfStep("BODY", messageID, res.Message)
+		}
+		return res, classifyArticleReply(res.StatusCode, res.Message)
 	}
 	if _, other := replyForOtherArticle(messageID, res.Message); other {
 		// Another article's body, already read in full: it passes its own
@@ -816,7 +820,7 @@ func (c *Connection) GetBody(messageID string) ([]byte, error) {
 	}
 
 	if code != 222 {
-		return nil, classifyNNTPError(code, string(message))
+		return nil, classifyArticleReply(code, string(message))
 	}
 
 	// Set read deadline to prevent hanging on stalled servers
@@ -953,7 +957,7 @@ func (c *Connection) GetHead(messageID string) ([]byte, error) {
 	}
 
 	if resp.Code != 221 {
-		return nil, classifyNNTPError(resp.Code, resp.Message)
+		return nil, classifyArticleReply(resp.Code, resp.Message)
 	}
 
 	// Read the header data using textproto
@@ -1062,7 +1066,8 @@ func (c *Connection) Stat(messageID string) (articleNumber int, echoedID string,
 	if strayReply(resp.Code, 223) {
 		return 0, "", c.outOfStep("STAT", messageID, fmt.Sprintf("%d %s", resp.Code, resp.Message))
 	}
-	if resp.Code == 223 {
+	if resp.Code == 223 || resp.Code == 451 {
+		// A 451 is read as not-found, so it too must name the article asked.
 		if _, other := replyForOtherArticle(messageID, resp.Message); other {
 			return 0, "", c.outOfStep("STAT", messageID, fmt.Sprintf("%d %s", resp.Code, resp.Message))
 		}
@@ -1072,7 +1077,7 @@ func (c *Connection) Stat(messageID string) (articleNumber int, echoedID string,
 
 func parseStatResponse(resp Response) (articleNumber int, echoedID string, err error) {
 	if resp.Code != 223 {
-		return 0, "", classifyNNTPError(resp.Code, resp.Message)
+		return 0, "", classifyArticleReply(resp.Code, resp.Message)
 	}
 
 	fields := strings.Fields(resp.Message)
@@ -1095,7 +1100,8 @@ var errStatDesync = errors.New("STAT pipeline replies out of step with commands"
 // statRefusal is a provider's refusal (480, 481, 482, 502, 400, 503 and
 // the like) read in a STAT slot of a pipelined window: the provider is
 // turning the session away, not answering out of step. Reply is the
-// refusal as classifyNNTPError made it, for noteRefusal.
+// refusal as classifyArticleReply made it, for noteRefusal. A 451 naming
+// the article asked is not one: it reads as not-found (classifyArticleReply).
 type statRefusal struct {
 	Reply  *Error
 	At, Of int // the slot that held it (1-based) and the window's size
@@ -1120,7 +1126,8 @@ func (r *statRefusal) Unwrap() error { return r.Reply }
 // not-found, a 223 echoing a message ID other than asked, or a transport
 // error fails the whole window as a connection error. The connection is
 // then unusable and the caller must release it. A 4xx/5xx refusal in a
-// STAT slot (any but 430/423 and 500) fails it the same way, wrapping a
+// STAT slot (any but 430/423, a 451 naming the article asked, and 500)
+// fails it the same way, wrapping a
 // *statRefusal instead of errStatDesync: the provider turned the session
 // away, the replies did not slip. A message ID badCommandArg
 // refuses fails the window with errBadCommandArg before anything is
@@ -1184,7 +1191,9 @@ func (c *Connection) StatBatch(messageIDs []string) ([]StatResult, time.Duration
 		}
 		now := time.Now()
 		_, _, statErr := parseStatResponse(resp)
-		if statErr == nil {
+		if statErr == nil || resp.Code == 451 {
+			// A 451 is read as not-found (classifyArticleReply), so like a
+			// 223 it must name the article asked.
 			if echoed, other := replyForOtherArticle(asked[i], resp.Message); other {
 				return fail(fmt.Errorf("%w: reply %d/%d was for %s, asked %s", errStatDesync, i+1, len(results), echoed, asked[i]))
 			}

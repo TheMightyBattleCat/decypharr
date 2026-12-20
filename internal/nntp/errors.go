@@ -214,6 +214,23 @@ func classifyNNTPError(code int, message string) *Error {
 	}
 }
 
+// classifyArticleReply classifies a failed reply to an article command
+// (ARTICLE, HEAD, BODY, STAT). A 451 that echoes a message ID is an answer
+// about that article - the provider does not hold it - and is read as
+// not-found like a 430. super.newsgroupdirect.com answers "451 0 <id>" to
+// STAT, HEAD and BODY for articles it has dropped (a production install,
+// 2026-12-20: every such ID was 430 on eweka, while live articles got
+// 223/222 on the same session and the session stayed in step). Read as a
+// refusal it failed whole STAT windows, benched the provider with a dial
+// cooldown on every dead segment, and kept a dead article from ever
+// settling as missing. A bare 451 stays a refusal.
+func classifyArticleReply(code int, message string) *Error {
+	if code == 451 && echoedMessageID(message) != "" {
+		return &Error{Type: ErrorTypeArticleNotFound, Code: code, Message: message}
+	}
+	return classifyNNTPError(code, message)
+}
+
 func IsArticleNotFoundError(err error) bool {
 	var nntpErr *Error
 	if errors.As(err, &nntpErr) {

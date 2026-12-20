@@ -155,6 +155,10 @@ func (s *fakeNNTP) serve(conn net.Conn) {
 		case strings.HasPrefix(line, "BODY "):
 			s.bodyReqs.Add(1)
 			id := strings.Trim(strings.TrimPrefix(line, "BODY "), "<>")
+			if s.refuse[id] != "" {
+				_, _ = w.WriteString(s.refuse[id] + "\r\n")
+				break
+			}
 			body, ok := s.bodies[id]
 			if !ok {
 				_, _ = w.WriteString("430 no such article\r\n")
