@@ -161,13 +161,13 @@ func TestFixBrokenWithNothingBrokenIsRejected(t *testing.T) {
 }
 
 func TestUnownedSummary(t *testing.T) {
-	if got := unownedSummary(nil); got != "" {
+	if got := unownedSummary(nil, nil); got != "" {
 		t.Fatalf("unownedSummary(nil) = %q, want empty", got)
 	}
-	if got := unownedSummary([]string{"A"}); !strings.HasPrefix(got, "A: ") {
+	if got := unownedSummary([]string{"A"}, nil); !strings.HasPrefix(got, "A: ") {
 		t.Fatalf("unownedSummary(one) = %q", got)
 	}
-	if got := unownedSummary([]string{"A", "B"}); !strings.HasPrefix(got, "2 entries") || !strings.Contains(got, "first: A") {
+	if got := unownedSummary([]string{"A", "B"}, nil); !strings.HasPrefix(got, "2 entries") || !strings.Contains(got, "first: A") {
 		t.Fatalf("unownedSummary(two) = %q", got)
 	}
 }

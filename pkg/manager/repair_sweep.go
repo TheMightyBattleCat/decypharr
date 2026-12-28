@@ -2636,14 +2636,14 @@ func (r *Repair) fixBroken(ctx context.Context, names []string, restore map[stri
 			r.mu.Unlock()
 			cancel()
 		}()
-		r.resolveBrokenArrContext(runCtx, healths)
+		unread := r.resolveBrokenArrContext(runCtx, healths)
 		// Drop or trim any candidate the Arrs no longer reference before
 		// acting on it - "Fix" must never blocklist or re-search on behalf
 		// of a file the Arr already replaced with a working copy.
 		before := healths.Size()
 		r.filterSupersededHealths(runCtx, healths)
 		run.Stats.Cleared += before - healths.Size()
-		unowned := r.unownedBrokenHealths(healths)
+		unowned := r.unownedBrokenHealths(healths, unread)
 		r.recordReplaceKeepRelease(healths, restore)
 		acted := r.repairBroken(runCtx, run, healths, false)
 		r.restoreUnactedReplaces(healths, acted, restore)
@@ -2651,7 +2651,7 @@ func (r *Repair) fixBroken(ctx context.Context, names []string, restore map[stri
 			r.finalizeRun(run, storage.RepairRunCancelled, "", "context cancelled during repair")
 			return
 		}
-		r.finalizeRun(run, storage.RepairRunCompleted, unownedSummary(unowned), "")
+		r.finalizeRun(run, storage.RepairRunCompleted, unownedSummary(unowned, unread), "")
 		r.logger.Info().
 			Str("run_id", run.ID).
 			Int("candidates", run.Stats.Candidates).
@@ -2674,8 +2674,9 @@ func hasArrFile(bf storage.BrokenFile) bool {
 // managed-source sweep, a tripped regrab guard), and healBrokenEntry skips a
 // file with no Arr file id, so Fix used to do nothing for such an entry.
 // Each eligible Arr's library is listed once, and only when a candidate needs
-// it.
-func (r *Repair) resolveBrokenArrContext(ctx context.Context, healths *xsync.Map[string, *storage.EntryHealth]) {
+// it. It returns the names of the Arrs that could not be listed: a file left
+// without an Arr may belong to one of those.
+func (r *Repair) resolveBrokenArrContext(ctx context.Context, healths *xsync.Map[string, *storage.EntryHealth]) (unread []string) {
 	missingArrFile := func(bf storage.BrokenFile) bool { return !hasArrFile(bf) }
 	pending := make(map[string]*storage.EntryHealth)
 	healths.Range(func(name string, h *storage.EntryHealth) bool {
@@ -2686,10 +2687,11 @@ func (r *Repair) resolveBrokenArrContext(ctx context.Context, healths *xsync.Map
 	})
 	for _, a := range r.eligibleArrs(nil) {
 		if len(pending) == 0 || ctx.Err() != nil {
-			return
+			return unread
 		}
 		cands, err := r.readableArrCandidates(ctx, a, "", "fix")
 		if err != nil {
+			unread = append(unread, a.Name)
 			r.logger.Warn().Err(err).Str("arr", a.Name).Msg("Fix: could not list the Arr's media to resolve broken files")
 			continue
 		}
@@ -2703,6 +2705,7 @@ func (r *Repair) resolveBrokenArrContext(ctx context.Context, healths *xsync.Map
 			}
 		}
 	}
+	return unread
 }
 
 // sweepArrContext resolves, for a sweep that may heal, the Arr identifiers of
@@ -2811,12 +2814,16 @@ func fillBrokenArrContext(h *storage.EntryHealth, c *candidate) int {
 
 // unownedBrokenHealths returns, sorted, the entries in healths that Fix cannot
 // act on because none of their broken files has an Arr file, logging each.
-func (r *Repair) unownedBrokenHealths(healths *xsync.Map[string, *storage.EntryHealth]) []string {
+// unread names the Arrs that could not be listed (resolveBrokenArrContext).
+func (r *Repair) unownedBrokenHealths(healths *xsync.Map[string, *storage.EntryHealth], unread []string) []string {
+	msg := "Fix: no Arr owns this entry's broken files; nothing to delete or re-search"
+	if len(unread) > 0 {
+		msg = "Fix: could not check which Arr owns this entry's broken files; nothing done"
+	}
 	var out []string
 	healths.Range(func(name string, h *storage.EntryHealth) bool {
 		if !slices.ContainsFunc(h.BrokenFiles, hasArrFile) {
-			r.logger.Warn().Str("entry", name).Str("reason", h.FailureReason).
-				Msg("Fix: no Arr owns this entry's broken files; nothing to delete or re-search")
+			r.logger.Warn().Str("entry", name).Str("reason", h.FailureReason).Strs("unread_arrs", unread).Msg(msg)
 			out = append(out, name)
 		}
 		return true
@@ -2826,7 +2833,16 @@ func (r *Repair) unownedBrokenHealths(healths *xsync.Map[string, *storage.EntryH
 }
 
 // unownedSummary is the run error recorded for entries Fix could not act on.
-func unownedSummary(names []string) string {
+// With an Arr that could not be listed (unread) it does not claim that no Arr
+// owns them.
+func unownedSummary(names, unread []string) string {
+	if len(names) > 0 && len(unread) > 0 {
+		subject := names[0]
+		if len(names) > 1 {
+			subject = fmt.Sprintf("%d entries (first: %s)", len(names), names[0])
+		}
+		return fmt.Sprintf("%s: could not read %s to find the owner, nothing re-searched; run Fix again once it answers", subject, strings.Join(unread, ", "))
+	}
 	switch len(names) {
 	case 0:
 		return ""
@@ -3020,8 +3036,9 @@ func (r *Repair) HandlePrecacheDamage(ctx context.Context, entryName, fileName s
 }
 
 // autoRepairOutcome is what handleAutoDamage did. retry marks a no-op that
-// a later call can get past: another handler holds the entry for now, or
-// the entry's playback-repair cooldown is running. Either lasts minutes;
+// a later call can get past: another handler holds the entry for now, the
+// entry's playback-repair cooldown is running, or an Arr could not be read
+// (then the error is ErrArrLookupFailed). Each lasts minutes;
 // playback escalation re-fires by itself, pre-cache has to ask again. regrab
 // marks an outcome that went down the re-grab path (as opposed to queueing
 // PAR2), so a caller knows a replacement is on its way.
@@ -3105,9 +3122,10 @@ func (r *Repair) handleAutoDamage(ctx context.Context, source RepairSource, entr
 }
 
 // regrabOutcome wraps repairPlaybackFileNow's results; its cooldown refusal
-// is the retryable one.
+// and a failed Arr lookup are the retryable ones.
 func (r *Repair) regrabOutcome(acted bool, reason string, err error) (autoRepairOutcome, error) {
-	return autoRepairOutcome{acted: acted, regrab: true, reason: reason, retry: strings.HasPrefix(reason, reasonWithinCooldown)}, err
+	retry := strings.HasPrefix(reason, reasonWithinCooldown) || errors.Is(err, ErrArrLookupFailed)
+	return autoRepairOutcome{acted: acted, regrab: true, reason: reason, retry: retry}, err
 }
 
 // reasonWithinCooldown prefixes repairPlaybackFileNow's cooldown refusal.
@@ -3174,6 +3192,10 @@ func (r *Repair) RepairPlaybackFileNowForBulkResearch(ctx context.Context, entry
 	_, _, err := r.repairPlaybackFileNow(ctx, entryName, fileName, false, true)
 	return err
 }
+
+// ErrArrLookupFailed: no Arr that answered owns the entry, but at least one
+// could not be read, so its owner is unknown rather than absent.
+var ErrArrLookupFailed = errors.New("could not check which Arr owns it")
 
 // ErrPlaybackCopyReplaced: the download a manual repair named no longer
 // serves the file under that name (a re-grab replaced it, or it is gone).
@@ -3274,8 +3296,22 @@ func (r *Repair) repairPlaybackFileNow(ctx context.Context, entryName, fileName 
 	// to delete + re-search. This is the same lookup the probe uses, minus any
 	// verification.
 	c := &candidate{name: entryName, item: item}
-	r.attachArrContext(runCtx, c)
+	lookupErr := r.attachArrContext(runCtx, c)
 	if len(c.contentMap) == 0 || c.arrName == "" {
+		if lookupErr != nil {
+			// Automatic retries are spaced from now, not from before the
+			// lookup: a lookup that times out takes as long as the cooldown
+			// lasts, and the next one would follow at once on an Arr that
+			// is already struggling. A manual click may ask again.
+			if auto {
+				r.playbackRepairMu.Lock()
+				r.lastPlaybackRepair[cooldownKey] = time.Now()
+				r.playbackRepairMu.Unlock()
+			}
+			r.logger.Warn().Err(lookupErr).Str("entry", entryName).Str("file", fileName).
+				Msg("Repair: could not read every Arr to find the entry's owner; not re-grabbed")
+			return false, "", fmt.Errorf("%w: entry %q: %w", ErrArrLookupFailed, entryName, lookupErr)
+		}
 		return false, "", fmt.Errorf("no Arr owns entry %q; cannot re-acquire", entryName)
 	}
 
@@ -3621,7 +3657,10 @@ func (r *Repair) RecheckEntry(ctx context.Context, entryName string, fix bool) (
 
 		sc := &supersessionContext{refs: refs}
 		if fix {
-			r.attachArrContext(runCtx, c)
+			if err := r.attachArrContext(runCtx, c); err != nil && c.arrName == "" {
+				r.logger.Warn().Err(err).Str("entry", entryName).
+					Msg("Recheck: could not read every Arr to find the entry's owner; a broken file may not be re-searched")
+			}
 		}
 		heal := newHealCache()
 		final, _ := r.probeEntry(runCtx, runID, c, heal, RepairRunOptions{Recheck: true}, fix, sc)
@@ -3937,14 +3976,19 @@ func mediaArrType(ctx context.Context, a *arr.Arr) arr.Type {
 }
 
 // attachArrContext walks Arrs looking for the entry's symlink targets so a
-// single-entry fix can reach back into the Arr that owns the file.
-func (r *Repair) attachArrContext(ctx context.Context, c *candidate) {
+// single-entry fix can reach back into the Arr that owns the file. The error
+// joins the Arrs that could not be read: when c is left without an Arr, a
+// nil error means no Arr owns the entry, anything else that the owner is
+// unknown.
+func (r *Repair) attachArrContext(ctx context.Context, c *candidate) error {
+	var errs []error
 	for _, a := range r.eligibleArrs(nil) {
 		if ctx.Err() != nil {
-			return
+			return errors.Join(append(errs, ctx.Err())...)
 		}
 		media, err := a.GetMedia(ctx, "")
 		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", a.Name, err))
 			continue
 		}
 		kind := arrKindFromType(a.Type)
@@ -3967,6 +4011,7 @@ func (r *Repair) attachArrContext(ctx context.Context, c *candidate) {
 			}
 		}
 	}
+	return errors.Join(errs...)
 }
 
 // === helpers ===

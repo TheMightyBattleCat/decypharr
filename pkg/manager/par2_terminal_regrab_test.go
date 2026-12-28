@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -24,6 +25,9 @@ import (
 func TestPar2TerminalRegrabSkipsFilesThePassPatched(t *testing.T) {
 	servers, fx := newP2eEnv(t, 2)
 	h := newP2eHarness(t, servers[0], fx, "p2e-terminal-regrab")
+	// The Arr below answers 404, so the re-grab leaves a retry waiting.
+	h.p.ctx, h.p.cancel = context.WithCancel(context.Background())
+	t.Cleanup(h.p.Stop)
 	f1, f2 := fx.posted[0], fx.posted[1]
 	// The immediate re-grab of a pass playback asked for needs every
 	// automatic repair setting on.

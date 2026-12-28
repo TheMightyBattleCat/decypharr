@@ -1018,9 +1018,9 @@ func (m *Manager) repairStreamedFailure(nzoID, entryName, file string) {
 	if !cfg.Enabled || !cfg.AutoRepair || !cfg.RepairOnPlaybackFailure {
 		return
 	}
-	// A busy handler or the entry's cooldown is retried while the viewer is
-	// still on the file: its padded reads no longer fail, so nothing else
-	// would ask again.
+	// A busy handler, the entry's cooldown or an Arr that did not answer is
+	// retried while the viewer is still on the file: its padded reads no
+	// longer fail, so nothing else would ask again.
 	deadline := time.Now().Add(streamedFailureRetryFor)
 	for {
 		attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
@@ -1032,7 +1032,7 @@ func (m *Manager) repairStreamedFailure(nzoID, entryName, file string) {
 		if out.acted {
 			m.streamedRepaired.Store(key, time.Now())
 		}
-		if err != nil || !out.retry || time.Now().After(deadline) {
+		if !out.retry || time.Now().After(deadline) {
 			return
 		}
 		select {

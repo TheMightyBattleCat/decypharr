@@ -663,8 +663,8 @@ func (p *Precache) dropReadiness(key string) {
 }
 
 // precacheRepairRetryInterval is how often awaitPrecacheRepair asks again
-// after a retryable no-op (another handler owns the entry, or its cooldown
-// is running - see autoRepairOutcome.retry).
+// after a retryable no-op (another handler owns the entry, its cooldown is
+// running, or an Arr could not be read - see autoRepairOutcome.retry).
 const precacheRepairRetryInterval = 30 * time.Second
 
 // precacheRepairResult is how awaitPrecacheRepair's wait ended.

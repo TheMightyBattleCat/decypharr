@@ -2427,7 +2427,8 @@ func (p *Par2Repair) pendingAfterPass(nzbID, entryName string, prePass map[strin
 // terminal-handling comment above). Purely best-effort - any skip or
 // failure here just means the sweep backstop still applies, so a failed
 // re-grab is logged at Debug; a skip the settings ask for is logged once at
-// Info.
+// Info. One failure is asked again: an Arr that could not be read (see
+// retryTerminalRegrab).
 //
 // It obeys the settings every automatic re-grab does: nothing unless the
 // repair service and auto_repair are on. A pass a viewer's playback asked
@@ -2452,15 +2453,8 @@ func (p *Par2Repair) regrabOnTerminal(entry *storage.Entry, entryName string, pe
 	if p.repair == nil || entry == nil {
 		return
 	}
-	cfg := config.Get().Repair
-	if !cfg.Enabled || !cfg.AutoRepair {
-		p.logger.Info().Str("entry", entryName).Bool("repair_enabled", cfg.Enabled).Bool("auto_repair", cfg.AutoRepair).
-			Msg("par2 repair: terminal verdict on urgent lane; no immediate re-grab, automatic repair is off")
-		return
-	}
-	if _, precache := p.precacheOnly.Load(entry.InfoHash); !precache && !cfg.RepairOnPlaybackFailure {
-		p.logger.Info().Str("entry", entryName).
-			Msg("par2 repair: terminal verdict on urgent lane; no immediate re-grab, repair on playback failure is off (the sweep decides)")
+	_, precache := p.precacheOnly.Load(entry.InfoHash)
+	if !p.terminalRegrabAllowed(entryName, precache) {
 		return
 	}
 
@@ -2496,15 +2490,112 @@ func (p *Par2Repair) regrabOnTerminal(entry *storage.Entry, entryName string, pe
 	// this path - its own TryAcquire(handlerRegrab) could never win against
 	// the running PAR2 job, so it logged "already being handled" and did
 	// nothing.
-	for _, fileName := range files {
+	if unread := p.regrabTerminalFiles(entryName, files); len(unread) > 0 {
+		p.wg.Go(func() { p.retryTerminalRegrab(entry.InfoHash, entryName, unread, precache) })
+	}
+}
+
+// terminalRegrabAllowed applies the repair settings to an immediate re-grab
+// (see regrabOnTerminal), logging a refusal. precache: only a pre-cache burst
+// asked for the pass.
+func (p *Par2Repair) terminalRegrabAllowed(entryName string, precache bool) bool {
+	cfg := config.Get().Repair
+	if !cfg.Enabled || !cfg.AutoRepair {
+		p.logger.Info().Str("entry", entryName).Bool("repair_enabled", cfg.Enabled).Bool("auto_repair", cfg.AutoRepair).
+			Msg("par2 repair: terminal verdict on urgent lane; no immediate re-grab, automatic repair is off")
+		return false
+	}
+	if !precache && !cfg.RepairOnPlaybackFailure {
+		p.logger.Info().Str("entry", entryName).
+			Msg("par2 repair: terminal verdict on urgent lane; no immediate re-grab, repair on playback failure is off (the sweep decides)")
+		return false
+	}
+	return true
+}
+
+// regrabTerminalFiles re-grabs files and returns those still to do because an
+// Arr did not answer. The lookup is per entry, so the first unanswered one
+// ends the round: the other files would only wait on the same Arr again. The
+// caller holds the entry's handler claim.
+func (p *Par2Repair) regrabTerminalFiles(entryName string, files []string) (unread []string) {
+	for i, fileName := range files {
 		p.logger.Info().Str("entry", entryName).Str("file", fileName).Int("files", len(files)).
 			Msg("par2 repair: terminal verdict on urgent lane; initiating immediate regrab")
-		if _, reason, rerr := p.repair.repairPlaybackFileNow(p.ctx, entryName, fileName, true, true); rerr != nil {
-			p.logger.Debug().Err(rerr).Str("entry", entryName).Str("file", fileName).Msg("par2 repair: immediate regrab did not proceed")
+		_, reason, err := p.repair.repairPlaybackFileNow(p.ctx, entryName, fileName, true, true)
+		if err != nil {
+			p.logger.Debug().Err(err).Str("entry", entryName).Str("file", fileName).Msg("par2 repair: immediate regrab did not proceed")
 		} else if reason != "" {
 			p.logger.Debug().Str("entry", entryName).Str("file", fileName).Str("reason", reason).Msg("par2 repair: immediate regrab skipped")
 		}
+		if errors.Is(err, ErrArrLookupFailed) {
+			return files[i:]
+		}
 	}
+	return nil
+}
+
+// How often, and how many times, retryTerminalRegrab asks again. The lookup
+// lists every Arr's whole library, so a struggling Arr is given time.
+var (
+	par2ArrRetryEvery = 5 * time.Minute
+	par2ArrRetryMax   = 6
+)
+
+// retryTerminalRegrab repeats regrabOnTerminal for files whose Arr did not
+// answer; before, one timeout left them broken until the next sweep. It runs
+// after the pass has ended, so each attempt takes the entry's re-grab claim
+// (a running pass or re-grab wins), re-reads the settings, and drops a file
+// that was repaired or replaced meanwhile. Out of attempts, the sweep decides.
+func (p *Par2Repair) retryTerminalRegrab(nzbID, entryName string, files []string, precache bool) {
+	ctx := p.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.logger.Info().Str("entry", entryName).Int("files", len(files)).Dur("retry_in", par2ArrRetryEvery).
+		Msg("par2 repair: an Arr did not answer; the re-grab will be tried again")
+	for range par2ArrRetryMax {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(par2ArrRetryEvery):
+		}
+		if !p.terminalRegrabAllowed(entryName, precache) {
+			return
+		}
+		release, ok := p.repair.handlers.TryAcquireRegrab(nzbID)
+		if !ok {
+			continue
+		}
+		files = p.regrabTerminalFiles(entryName, p.stillNeedsRegrab(nzbID, entryName, files))
+		release()
+		if len(files) == 0 {
+			return
+		}
+	}
+	p.logger.Warn().Str("entry", entryName).Int("files", len(files)).Int("attempts", par2ArrRetryMax).
+		Msg("par2 repair: the Arrs still do not answer; the re-grab is left to the next sweep")
+}
+
+// stillNeedsRegrab keeps the files nzbID still serves that still have damage.
+func (p *Par2Repair) stillNeedsRegrab(nzbID, entryName string, files []string) []string {
+	var pending map[string][]overlay.DeadSegment
+	known := false
+	if p.manager.usenet != nil {
+		var err error
+		pending, err = p.manager.usenet.OverlayPendingRepair(nzbID)
+		known = err == nil
+	}
+	var out []string
+	for _, f := range files {
+		if p.repair.refuseReplacedCopy(entryName, f, nzbID) != nil {
+			continue
+		}
+		if _, damaged := pending[f]; known && !damaged {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
 }
 
 // par2MatchFromCache reconstructs par2.MatchFiles' output from the persisted

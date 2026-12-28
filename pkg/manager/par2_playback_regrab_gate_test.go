@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -120,6 +121,9 @@ type terminalRegrabFixture struct {
 func newTerminalRegrabFixture(t *testing.T) *terminalRegrabFixture {
 	t.Helper()
 	p, _ := newTestPar2Repair(t)
+	// The Arr below answers 404, so a re-grab leaves a retry waiting.
+	p.ctx, p.cancel = context.WithCancel(context.Background())
+	t.Cleanup(p.Stop)
 	logs := &p2eLogBuf{}
 	p.logger = zerolog.New(logs).Level(zerolog.DebugLevel)
 	calls := &atomic.Int32{}
