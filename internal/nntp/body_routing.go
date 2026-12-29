@@ -2,6 +2,7 @@ package nntp
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -394,4 +395,75 @@ func bodyRetestAllowed(ctx context.Context) bool {
 	}
 	v, _ := ctx.Value(bodyRetestCtxKey{}).(bool)
 	return v
+}
+
+type lateHostsCtxKey struct{}
+
+// WithLateHosts marks ctx as a request for an article of a file the named
+// providers lack many articles of. The connection scan tries them after the
+// other primaries that are not measured slow - see orderLate. They keep their
+// tier, so no backup is asked before them, and when the primaries ahead of
+// them have no free connection they are used rather than waited out.
+func WithLateHosts(ctx context.Context, hosts []string) context.Context {
+	if len(hosts) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, lateHostsCtxKey{}, hosts)
+}
+
+// lateHostsFrom returns the providers ctx asks to try late (WithLateHosts).
+func lateHostsFrom(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	v, _ := ctx.Value(lateHostsCtxKey{}).([]string)
+	return v
+}
+
+// orderLate is order with the primaries named by late moved to just after the
+// last primary that is neither late nor deferred, keeping their own order.
+// Primaries measured slow stay behind them and backups keep their places. It
+// returns order itself when no late primary comes before such a primary, and
+// while Prefer Faster Servers is off: the scan is then plain priority order.
+func (c *Client) orderLate(order []config.UsenetProvider, late []string) []config.UsenetProvider {
+	if len(late) == 0 || !c.bodyRoutingOn() {
+		return order
+	}
+	// movable: a late primary still at its priority position. A deferred one
+	// is behind the fast primaries already.
+	deferred := func(p config.UsenetProvider) bool {
+		pp := c.pools[p.Host]
+		return pp != nil && pp.body.slow.Load()
+	}
+	movable := make([]bool, len(order))
+	lastFast, firstLate := -1, -1
+	for i, p := range order {
+		if p.Backup || deferred(p) {
+			continue
+		}
+		if slices.Contains(late, p.Host) {
+			movable[i] = true
+			if firstLate < 0 {
+				firstLate = i
+			}
+			continue
+		}
+		lastFast = i
+	}
+	if firstLate < 0 || lastFast < firstLate {
+		return order
+	}
+	out := make([]config.UsenetProvider, 0, len(order))
+	var moved []config.UsenetProvider
+	for i, p := range order {
+		if i < lastFast && movable[i] {
+			moved = append(moved, p)
+			continue
+		}
+		out = append(out, p)
+		if i == lastFast {
+			out = append(out, moved...)
+		}
+	}
+	return out
 }

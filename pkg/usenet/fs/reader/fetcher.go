@@ -339,6 +339,10 @@ type SegmentFetcher struct {
 	foreignHosts   []string
 	foreignHostsMu sync.Mutex
 
+	// misses keeps which providers have lacked this file's articles, so one
+	// that lacks many is asked after the others - see missRouter.
+	misses missRouter
+
 	// Background prefetch
 	prefetchCh     chan int
 	prefetchQueued []atomic.Uint64 // one deduplication bit per segment
@@ -749,6 +753,12 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 		brokenOff := brokenOffTriesFrom(ctx)
 		avoid := append(sf.timedOutHosts(segIdx), brokenOff.hosts()...)
 		avoid = append(avoid, sf.foreignBodyHosts()...)
+		// A provider that lacks many of this file's articles goes after the
+		// other fast ones. The odd fetch that asks it in its normal place
+		// again is never one a viewer is waiting on.
+		downloadCtx = nntp.WithLateHosts(downloadCtx, sf.misses.lateHosts(!isPlaybackRead(ctx)))
+		var missedOn []string // providers that answered not-found
+		var servedBy string
 		execStart := time.Now()
 		err = sf.client.ExecuteWithFailoverAvoiding(downloadCtx, avoid, func(conn *nntp.Connection) (tryErr error) {
 			connStart := time.Now()
@@ -756,6 +766,13 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 				took := time.Since(connStart)
 				phases.onConn += took
 				phases.noteTry(conn.Host(), took, tryErr)
+				var nntpErr *nntp.Error
+				switch {
+				case tryErr == nil:
+					servedBy = conn.Host()
+				case errors.As(tryErr, &nntpErr) && nntpErr.Type == nntp.ErrorTypeArticleNotFound:
+					missedOn = append(missedOn, conn.Host())
+				}
 			}()
 
 			stopCancel := context.AfterFunc(downloadCtx, func() {
@@ -857,6 +874,9 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 			return nil
 		})
 		phases.exec = time.Since(execStart)
+		if err == nil {
+			sf.noteArticleAnswers(missedOn, servedBy)
+		}
 		// A stored message ID that cannot be sent (white space or a
 		// control character, from a record stored before NZB IDs were
 		// cleaned) is missing, for this segment only.

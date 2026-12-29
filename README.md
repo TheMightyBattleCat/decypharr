@@ -245,6 +245,8 @@ This fork still starts from your priority order, but it measures the servers and
   the queue. Playback, imports and pre-cache go to the faster servers first.
 - A server that has been moved back is tested again every so often, and gets its place back when it
   recovers. It has to stay fast for a while first, so the order does not flip back and forth.
+- A server that lacks many of one file's articles is asked after the other fast servers for that file only,
+  so reads do not wait on it to say "not found" for each one.
 - While every server is performing well, nothing changes: your priority order is used exactly as set.
 - Backup servers are never promoted. They are still only used for articles no primary has, so a block
   account is not spent on things your unlimited account could have served.

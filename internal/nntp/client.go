@@ -1265,10 +1265,16 @@ func (c *Client) getAnyAvailableConnection(ctx context.Context, exclusions provi
 
 	// Phase 1: Non-blocking scan - try to get a free slot from any provider
 	// within the target tier. Priority order, except that a primary measured
-	// far slower than the others is tried after them (body_routing.go).
+	// far slower than the others is tried after them, and so is one that
+	// lacks many articles of the file being fetched (body_routing.go).
 	eligibleCount := 0
 	var scanErr error
 	order, turn := c.bodyScanTurn(time.Now(), bodyRetestAllowed(ctx))
+	if turn == nil {
+		// Not on the one fetch that re-measures a slow primary: that one has
+		// to reach it at its priority position.
+		order = c.orderLate(order, lateHostsFrom(ctx))
+	}
 	defer func() {
 		// The explorer turn went to no connection from its provider.
 		if turn != nil {
